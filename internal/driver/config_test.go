@@ -343,3 +343,35 @@ func TestParseMountInfo(t *testing.T) {
 		t.Error("unmounted path reported mounted")
 	}
 }
+
+func TestWaitWriteLockReleased(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ImageName)
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(w, true); err != nil {
+		t.Fatal(err)
+	}
+	if waitWriteLockReleased(p, 50*time.Millisecond) {
+		t.Error("held write lock reported released")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = w.Close()
+	}()
+	if !waitWriteLockReleased(p, 5*time.Second) {
+		t.Error("released write lock not noticed")
+	}
+	r, _ := os.Open(p)
+	defer func() { _ = r.Close() }()
+	if err := lockFile(r, false); err != nil {
+		t.Fatal(err)
+	}
+	if !waitWriteLockReleased(p, 50*time.Millisecond) {
+		t.Error("a read lock blocked the wait for the write lock")
+	}
+}

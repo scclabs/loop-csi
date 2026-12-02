@@ -823,12 +823,40 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 	// never touched).
 	n.detachLoops(v.Image, log)
 	if rw {
+		// The loop device drops its reference to the image asynchronously:
+		// the last fput of a file held by a kernel worker is deferred. Wait
+		// for the write lock to go, so that a successful unpublish means
+		// another node or DeleteVolume can take the volume right away.
+		if !waitWriteLockReleased(v.Image, lockReleaseTimeout) {
+			log.Info("Write lock still held after detach; other users retry until the kernel releases it",
+				"timeout", lockReleaseTimeout.String())
+		}
 		if err := removeLease(v.Lease, n.NodeID); err != nil {
 			log.Error(err, "Failed to remove lease")
 		}
 	}
 	n.forget(id)
 	return nil
+}
+
+// lockReleaseTimeout bounds how long unpublish waits for the kernel to close
+// the image file of a detached loop device.
+const lockReleaseTimeout = 10 * time.Second
+
+// waitWriteLockReleased polls until nobody holds a write lock on image. It
+// reports false on timeout; errors (a missing image) count as released.
+func waitWriteLockReleased(image string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		held, exclusive, err := probeLock(image)
+		if err != nil || !held || !exclusive {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func (n *NodeServer) detachLoops(image string, log logr.Logger) {
