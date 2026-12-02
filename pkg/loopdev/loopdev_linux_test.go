@@ -43,9 +43,9 @@ func sectors(t *testing.T, d *Device) int64 {
 // TestLinuxAttach needs root and a directory on a filesystem with O_DIRECT
 // (see hack/loop-csi-e2e.sh).
 func TestLinuxAttach(t *testing.T) {
-	dir := os.Getenv("DEVBOX_LOOP_E2E_POOL")
+	dir := os.Getenv("LOOP_CSI_E2E_POOL")
 	if dir == "" || os.Geteuid() != 0 {
-		t.Skip("needs root and DEVBOX_LOOP_E2E_POOL")
+		t.Skip("needs root and LOOP_CSI_E2E_POOL")
 	}
 	img := filepath.Join(dir, fmt.Sprintf("loopdev-%d.img", os.Getpid()))
 	if err := os.WriteFile(img, nil, 0o600); err != nil {
@@ -56,7 +56,7 @@ func TestLinuxAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d, h, err := Attach(img, Options{})
+	d, h, err := attachPath(img, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,8 +70,8 @@ func TestLinuxAttach(t *testing.T) {
 	if err != nil || len(found) != 1 || found[0].Path != d.Path {
 		t.Fatalf("FindByBackingFile = %+v, %v", found, err)
 	}
-	if st, err := Status(d.Path); err != nil || !st.DirectIO {
-		t.Errorf("Status = %+v, %v", st, err)
+	if !found[0].DirectIO {
+		t.Errorf("FindByBackingFile reports a buffered device: %+v", found[0])
 	}
 
 	if err := os.Truncate(img, 128<<20); err != nil {
@@ -98,13 +98,38 @@ func TestLinuxAttach(t *testing.T) {
 		t.Fatalf("device survived close and detach: %+v", found)
 	}
 
-	ro, h2, err := Attach(img, Options{ReadOnly: true, DirectIO: DirectIOPreferred})
+	ro, h2, err := attachPath(img, Options{ReadOnly: true, DirectIO: DirectIOPreferred})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = h2.Close() }()
 	flag, err := os.ReadFile(fmt.Sprintf("/sys/block/loop%d/ro", ro.Number))
 	if err != nil || strings.TrimSpace(string(flag)) != "1" {
 		t.Errorf("read-only attach: /sys/block/loop%d/ro = %q, %v", ro.Number, flag, err)
 	}
+	_ = h2.Close()
+
+	// KeepBound: the device survives its last opener and needs Detach.
+	kb, h3, err := attachPath(img, Options{ReadOnly: true, DirectIO: DirectIOOff, KeepBound: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h3.Close()
+	if found, _ := FindByBackingFile(img); len(found) != 1 || found[0].Path != kb.Path {
+		t.Fatalf("KeepBound device did not survive close: %+v", found)
+	}
+	if err := Detach(kb.Path); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := FindByBackingFile(img); len(found) != 0 {
+		t.Fatalf("KeepBound device survived Detach: %+v", found)
+	}
+}
+
+func attachPath(path string, opts Options) (*Device, *os.File, error) {
+	f, err := OpenBacking(path, opts.ReadOnly, opts.DirectIO != DirectIOOff)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return AttachFile(f, opts)
 }

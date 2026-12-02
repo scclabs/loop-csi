@@ -120,8 +120,11 @@ func writeFileAtomic(path string, data []byte) error {
 	return os.Rename(name, path)
 }
 
-// readBootID identifies the current kernel boot, so a lease written by this
-// node before a crash is recognised as stale.
+// readBootID identifies the current kernel boot. It is recorded in the lease
+// for operators only: it tells a lease left behind by a crash or reboot from
+// one renewed by the running node. Freshness never depends on it; a lease
+// written by this node is never foreign (the OFD lock already proved nobody
+// else holds the image).
 func readBootID() string {
 	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {

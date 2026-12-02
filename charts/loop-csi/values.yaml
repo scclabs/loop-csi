@@ -27,6 +27,17 @@ imagePullSecrets: []
 #     path: /mnt/vast/loop-csi
 pools: []
 
+# The driver refuses pools that are not on nfs, gpfs, ceph or lustre: a pool
+# path that exists but whose shared filesystem is not mounted would otherwise
+# put volumes on one node's local disk. Set true only for tests and
+# single-node clusters.
+allowUnsharedPools: false
+
+# CSIDriver fsGroupPolicy. File lets kubelet apply a pod's fsGroup to the
+# ext4 filesystem of read-write volumes (read-only publishes are skipped).
+# None leaves ownership to the workload.
+fsGroupPolicy: File
+
 # One StorageClass per entry.
 # Example:
 #   - name: shared-loop-vast
@@ -45,9 +56,12 @@ snapshotClass:
   name: loop-csi-snapclass
   # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
   strategy: auto
-  # Allow non-atomic copy of a mounted image. Safe only when the caller freezes
-  # the filesystem around CreateSnapshot (e.g. FIFREEZE/FITHAW).
-  allowLiveCopy: true
+  # Allow a non-atomic copy of an image that is mounted read-write. Safe only
+  # when the caller freezes the filesystem around CreateSnapshot (for example
+  # FIFREEZE/FITHAW from the workload's node); otherwise the snapshot can be
+  # torn. Without it, snapshots of read-write volumes are refused with
+  # FailedPrecondition and retried until the volume is unpublished.
+  allowLiveCopy: false
   deletionPolicy: Delete
 
 kubeletDir: /var/lib/kubelet
@@ -63,6 +77,11 @@ sidecars:
   resizer: registry.k8s.io/sig-storage/csi-resizer:v1.14.0
   snapshotter: registry.k8s.io/sig-storage/csi-snapshotter:v8.3.0
   nodeDriverRegistrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
+  livenessProbe: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+
+# livenessprobe sidecar port (/healthz) for the controller and node pods. The
+# node plugin reports unhealthy when /dev/loop-control cannot be opened.
+healthPort: 9808
 
 controller:
   priorityClassName: system-cluster-critical

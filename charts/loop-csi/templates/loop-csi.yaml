@@ -18,7 +18,7 @@ spec:
   # or snapshots from any node.
   attachRequired: false
   podInfoOnMount: false
-  fsGroupPolicy: None
+  fsGroupPolicy: {{ .Values.fsGroupPolicy | default "File" }}
   volumeLifecycleModes:
     - Persistent
 ---
@@ -135,6 +135,20 @@ spec:
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
             {{- end }}
+            {{- if .Values.allowUnsharedPools }}
+            - --allow-unshared-pools
+            {{- end }}
+          ports:
+            - name: healthz
+              containerPort: {{ .Values.healthPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false
@@ -151,6 +165,14 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+        - name: liveness-probe
+          image: {{ .Values.sidecars.livenessProbe }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=:{{ .Values.healthPort }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
         - name: csi-provisioner
           image: {{ .Values.sidecars.provisioner }}
           args:
@@ -245,11 +267,25 @@ spec:
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
             {{- end }}
+            {{- if .Values.allowUnsharedPools }}
+            - --allow-unshared-pools
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          ports:
+            - name: healthz
+              containerPort: {{ .Values.healthPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
           securityContext:
             # Loop devices, mount(2) and FITRIM need host device access and
             # CAP_SYS_ADMIN. Only this node agent is privileged; workload pods
@@ -268,6 +304,14 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.node.resources | nindent 12 }}
+        - name: liveness-probe
+          image: {{ .Values.sidecars.livenessProbe }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=:{{ .Values.healthPort }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
         - name: node-driver-registrar
           image: {{ .Values.sidecars.nodeDriverRegistrar }}
           args:
@@ -357,6 +401,6 @@ driver: {{ $driver }}
 deletionPolicy: {{ .deletionPolicy | default "Delete" }}
 parameters:
   snapshotStrategy: {{ .strategy | default "auto" | quote }}
-  allowLiveCopy: {{ ternary "true" "false" (ne (toString .allowLiveCopy) "false") | quote }}
+  allowLiveCopy: {{ ternary "true" "false" (eq (toString .allowLiveCopy) "true") | quote }}
 {{- end }}
 {{- end }}

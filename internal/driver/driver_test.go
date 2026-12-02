@@ -55,7 +55,8 @@ type fakeHost struct {
 type fakeLoop struct {
 	image string
 	file  *os.File
-	held  int // open handles + mounts
+	held  int  // open handles + mounts
+	keep  bool // KeepBound: no autoclear
 }
 
 func newFakeHost() *fakeHost {
@@ -92,7 +93,7 @@ func (h *fakeHost) release(dev string) {
 		return
 	}
 	lp.held--
-	if lp.held <= 0 {
+	if lp.held <= 0 && !lp.keep {
 		_ = lp.file.Close()
 		delete(h.loops, dev)
 	}
@@ -113,8 +114,8 @@ func (h *fakeHost) Attach(f *os.File, opts loopdev.Options) (*loopdev.Device, io
 	}
 	dev := fmt.Sprintf("/dev/loop%d", h.next)
 	h.next++
-	h.loops[dev] = &fakeLoop{image: f.Name(), file: os.NewFile(uintptr(fd), f.Name()), held: 1}
-	h.record("attach %s %s", dev, filepath.Base(filepath.Dir(f.Name())))
+	h.loops[dev] = &fakeLoop{image: f.Name(), file: os.NewFile(uintptr(fd), f.Name()), held: 1, keep: opts.KeepBound}
+	h.record("attach %s %s keep=%v", dev, filepath.Base(filepath.Dir(f.Name())), opts.KeepBound)
 	dio := !h.noDIO && !h.gpfsUnsafe && opts.DirectIO != loopdev.DirectIOOff
 	return &loopdev.Device{Path: dev, DirectIO: dio, BackingFile: f.Name()}, loopHandle{h, dev}, nil
 }
@@ -272,7 +273,7 @@ func newEnv(t *testing.T) *env {
 	pool := Pool{Name: testPoolShared, Path: t.TempDir()}
 	pools, _ := NewPools([]Pool{pool})
 	e := &env{t: t, pool: pool, pools: pools, runner: &fakeRunner{t: t}, now: time.Now()}
-	e.ctrl = &ControllerServer{Pools: pools, Runner: e.runner, Log: logr.Discard(), Now: func() time.Time { return e.now }}
+	e.ctrl = &ControllerServer{Pools: pools, Runner: e.runner, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true}
 	return e
 }
 
@@ -281,7 +282,7 @@ func (e *env) node(name string) (*NodeServer, *fakeHost) {
 	h := newFakeHost()
 	n := &NodeServer{
 		NodeID: name, Pools: e.pools, StateDir: filepath.Join(e.t.TempDir(), name), Host: h, Runner: e.runner,
-		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now },
+		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true,
 	}
 	if err := n.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
@@ -344,6 +345,8 @@ func TestCreateVolumeIdempotent(t *testing.T) {
 	if _, err := e.create("pvc-a", 2<<30, nil); err != nil {
 		t.Fatalf("repeat CreateVolume: %v", err)
 	}
+	_, err = e.create("pvc-a", 3<<30, nil)
+	wantCode(t, err, codes.AlreadyExists, "CreateVolume with a larger capacity")
 	if e.runner.ran("mkfs.ext4") != 1 {
 		t.Errorf("mkfs ran %d times", e.runner.ran("mkfs.ext4"))
 	}
@@ -447,8 +450,11 @@ func TestRawPublishBlocksWriter(t *testing.T) {
 	if ha.mounts[ta] != volumeDir(e.pool, "pvc-a") || !ha.readOnly[ta] {
 		t.Errorf("raw publish mounted %q ro=%v", ha.mounts[ta], ha.readOnly[ta])
 	}
-	if ha.has("attach") {
-		t.Error("raw publish attached a loop device")
+	if !ha.has("attach /dev/loop0 pvc-a keep=true") || ha.has("mount ") {
+		t.Errorf("raw publish should hold the lock with an unmounted KeepBound device: %v", ha.calls)
+	}
+	if held, excl, _ := probeLock(imagePath(e.pool, "pvc-a")); !held || excl {
+		t.Errorf("raw publish lock held=%v exclusive=%v", held, excl)
 	}
 	wantCode(t, publish(b, vol, tb, false), codes.FailedPrecondition, "writer during raw read")
 	if err := unpublish(a, vol, ta); err != nil {
@@ -458,8 +464,113 @@ func TestRawPublishBlocksWriter(t *testing.T) {
 	if err := unpublish(a, vol, ta2); err != nil {
 		t.Fatal(err)
 	}
+	if !ha.has("detach /dev/loop0") {
+		t.Errorf("raw teardown did not detach the lock holder: %v", ha.calls)
+	}
 	if err := publish(b, vol, tb, false); err != nil {
 		t.Fatalf("writer after raw readers left: %v", err)
+	}
+}
+
+func TestRawLockSurvivesPluginRestart(t *testing.T) {
+	e := newEnv(t)
+	vol, _ := e.create("pvc-a", 0, nil)
+	vol.VolumeContext[ParamReadOnlyMode] = string(ReadOnlyRaw)
+	a, ha := e.node(testNodeA)
+	ta := filepath.Join(t.TempDir(), "a")
+	if err := publish(a, vol, ta, true); err != nil {
+		t.Fatal(err)
+	}
+	// The plugin process dies: only the kernel's device keeps the lock.
+	restarted := &NodeServer{
+		NodeID: testNodeA, Pools: e.pools, StateDir: a.StateDir, Host: ha, Runner: e.runner,
+		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true,
+	}
+	if err := restarted.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if held, excl, _ := probeLock(imagePath(e.pool, "pvc-a")); !held || excl {
+		t.Fatalf("raw lock after restart held=%v exclusive=%v", held, excl)
+	}
+	if n := strings.Count(strings.Join(ha.calls, "\n"), "attach "); n != 1 {
+		t.Errorf("recovery attached another lock holder (%d attaches): %v", n, ha.calls)
+	}
+	if err := unpublish(restarted, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	if held, _, _ := probeLock(imagePath(e.pool, "pvc-a")); held {
+		t.Error("raw lock held after unpublish")
+	}
+}
+
+func TestReadersDoNotBlockCopies(t *testing.T) {
+	e := newEnv(t)
+	vol, _ := e.create("pvc-a", 0, nil)
+	a, _ := e.node(testNodeA)
+	ta := filepath.Join(t.TempDir(), "a")
+	if err := publish(a, vol, ta, true); err != nil { // read-only mount
+		t.Fatal(err)
+	}
+	if _, err := e.ctrl.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-ro", SourceVolumeId: vol.GetVolumeId(), Parameters: map[string]string{ParamSnapshotStrategy: "copy"}}); err != nil {
+		t.Fatalf("copy snapshot of a read-only published volume: %v", err)
+	}
+	if _, err := e.create("pvc-clone", 0, &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+		Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: vol.GetVolumeId()}}}); err != nil {
+		t.Fatalf("clone of a read-only published volume: %v", err)
+	}
+	_, err := e.ctrl.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()})
+	wantCode(t, err, codes.FailedPrecondition, "delete while published read-only")
+	// Using a here also keeps its fake loop device (and the lock) reachable
+	// until the checks above ran.
+	if err := unpublish(a, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ctrl.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()}); err != nil {
+		t.Fatalf("delete after unpublish: %v", err)
+	}
+}
+
+func TestUnsharedPoolRefused(t *testing.T) {
+	e := newEnv(t)
+	e.ctrl.AllowUnsharedPools = false
+	_, err := e.create("pvc-a", 0, nil)
+	wantCode(t, err, codes.FailedPrecondition, "CreateVolume on a local directory")
+	if _, err := os.Stat(volumeDir(e.pool, "pvc-a")); !os.IsNotExist(err) {
+		t.Error("CreateVolume left a directory in an unshared pool")
+	}
+	_, err = e.ctrl.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "shared/pvc-a"})
+	wantCode(t, err, codes.FailedPrecondition, "DeleteVolume on an unmounted pool")
+
+	e.ctrl.AllowUnsharedPools = true
+	vol, err := e.create("pvc-a", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := e.node(testNodeA)
+	a.AllowUnsharedPools = false
+	wantCode(t, publish(a, vol, filepath.Join(t.TempDir(), "a"), false), codes.FailedPrecondition, "publish from an unshared pool")
+}
+
+func TestHeartbeatStopsBeforeLeaseRemoval(t *testing.T) {
+	e := newEnv(t)
+	vol, _ := e.create("pvc-a", 0, nil)
+	a, _ := e.node(testNodeA)
+	a.Now = nil // real clock for the ticker-driven heartbeat
+	a.LeaseInterval = time.Millisecond
+	for i := range 20 {
+		target := filepath.Join(t.TempDir(), fmt.Sprint(i))
+		if err := publish(a, vol, target, false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+		if err := unpublish(a, vol, target); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+		if l, _ := readLease(leasePath(e.pool, "pvc-a")); l != nil {
+			t.Fatalf("iteration %d: a heartbeat rewrote the lease after unpublish: %+v", i, l)
+		}
 	}
 }
 
@@ -725,9 +836,43 @@ func TestVolumeStatsCondition(t *testing.T) {
 	if r := get(); r.GetVolumeCondition().GetAbnormal() || r.GetUsage()[0].GetUsed() != 40 {
 		t.Errorf("healthy stats = %+v", r)
 	}
+	// The lease has not been renewed for longer than the TTL.
+	e.now = e.now.Add(DefaultLeaseTTL + time.Second)
+	if r := get(); !r.GetVolumeCondition().GetAbnormal() || !strings.Contains(r.GetVolumeCondition().GetMessage(), "lease") {
+		t.Errorf("stale lease not reported abnormal: %+v", r.GetVolumeCondition())
+	}
 	ha.readOnly[target] = true // ext4 errors=remount-ro fired
-	if r := get(); !r.GetVolumeCondition().GetAbnormal() {
+	if r := get(); !r.GetVolumeCondition().GetAbnormal() || !strings.Contains(r.GetVolumeCondition().GetMessage(), "read-only") {
 		t.Error("read-only remount not reported abnormal")
+	}
+}
+
+func TestRawVolumeStatsReportImage(t *testing.T) {
+	e := newEnv(t)
+	vol, _ := e.create("pvc-a", 0, nil)
+	vol.VolumeContext[ParamReadOnlyMode] = string(ReadOnlyRaw)
+	a, _ := e.node(testNodeA)
+	target := filepath.Join(t.TempDir(), "a")
+	if err := publish(a, vol, target, true); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.NodeGetVolumeStats(context.Background(), &csi.NodeGetVolumeStatsRequest{VolumeId: vol.GetVolumeId(), VolumePath: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := r.GetUsage()
+	if len(u) != 1 || u[0].GetTotal() != MinVolumeSize || u[0].GetUsed() > u[0].GetTotal() || u[0].GetUsed()+u[0].GetAvailable() != u[0].GetTotal() {
+		t.Errorf("raw stats = %+v", u)
+	}
+}
+
+func TestProbeReady(t *testing.T) {
+	id := &IdentityServer{Ready: func() error { return fmt.Errorf("no /dev/loop-control") }}
+	_, err := id.Probe(context.Background(), &csi.ProbeRequest{})
+	wantCode(t, err, codes.FailedPrecondition, "probe with a failing readiness check")
+	id.Ready = nil
+	if r, err := id.Probe(context.Background(), &csi.ProbeRequest{}); err != nil || !r.GetReady().GetValue() {
+		t.Fatalf("Probe = %+v, %v", r, err)
 	}
 }
 

@@ -132,6 +132,14 @@ func TestParseParams(t *testing.T) {
 			t.Errorf("ParseVolumeParams(%v) succeeded", bad)
 		}
 	}
+	// A node reading a volume context written by a newer controller ignores
+	// keys it does not know, but still validates the ones it does.
+	if c, err := parseVolumeContext(map[string]string{"futureKey": "1", ParamDirectIO: "off"}); err != nil || c.DirectIO != loopdev.DirectIOOff {
+		t.Errorf("parseVolumeContext with an unknown key = %+v, %v", c, err)
+	}
+	if _, err := parseVolumeContext(map[string]string{ParamDirectIO: "yes"}); err == nil {
+		t.Error("parseVolumeContext accepted a bad directIO")
+	}
 	const testTrue = "true"
 	s, err := ParseSnapshotParams(map[string]string{ParamSnapshotStrategy: "cephfs-snapdir", ParamAllowLiveCopy: testTrue})
 	if err != nil || s.Strategy != StrategyCephSnapDir || !s.AllowLiveCopy {

@@ -79,6 +79,10 @@ type Options struct {
 	DirectIO DirectIOMode
 	// ReadOnly attaches the device read-only.
 	ReadOnly bool
+	// KeepBound omits LO_FLAGS_AUTOCLEAR: the device, and the reference it
+	// holds on the backing file (and therefore any OFD lock on it), outlives
+	// every opener until it is detached explicitly.
+	KeepBound bool
 }
 
 // Device is one attached loop device.

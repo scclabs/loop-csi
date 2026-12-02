@@ -37,27 +37,18 @@ const (
 	attachRetries = 16
 )
 
-// Attach opens backing and binds it to a free loop device. See AttachFile.
-func Attach(backing string, opts Options) (*Device, *os.File, error) {
-	file, err := OpenBacking(backing, opts.ReadOnly, opts.DirectIO != DirectIOOff)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = file.Close() }()
-	return AttachFile(file, opts)
-}
-
 // AttachFile binds an open backing file to a free loop device. The kernel
 // takes its own reference to the file's open file description, so OFD and
 // flock locks taken on file stay held for as long as the device is bound,
 // even after the caller closes file or exits.
 //
-// The device is created with LO_FLAGS_AUTOCLEAR, so it detaches itself when
-// the last opener goes away: if the caller closes the returned device file
-// before a mount takes a reference, the device is released, and after a
-// successful mount the device lives exactly as long as the mount. The
-// returned device file must be closed by the caller once the device is
-// mounted (or on failure).
+// Unless opts.KeepBound is set, the device is created with
+// LO_FLAGS_AUTOCLEAR, so it detaches itself when the last opener goes away: if
+// the caller closes the returned device file before a mount takes a
+// reference, the device is released, and after a successful mount the device
+// lives exactly as long as the mount. The returned device file must be closed
+// by the caller once the device is mounted (or on failure). A KeepBound device
+// stays bound, and keeps its reference to the backing file, until Detach.
 func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 	if opts.BlockSize == 0 {
 		opts.BlockSize = DefaultBlockSize
@@ -175,6 +166,16 @@ func hasODirectFlag(f *os.File) (bool, error) {
 	return flags&unix.O_DIRECT != 0, nil
 }
 
+// Available reports whether loop devices can be allocated: /dev/loop-control
+// exists and opens read-write.
+func Available() error {
+	ctl, err := os.OpenFile(loopControl, os.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", loopControl, err)
+	}
+	return ctl.Close()
+}
+
 func getFree() (int, error) {
 	ctl, err := os.OpenFile(loopControl, os.O_RDWR, 0)
 	if err != nil {
@@ -210,7 +211,10 @@ func openLoop(num int, readOnly bool) (*os.File, error) {
 }
 
 func configure(dev, backing *os.File, opts Options, dio bool) error {
-	flags := uint32(unix.LO_FLAGS_AUTOCLEAR)
+	var flags uint32
+	if !opts.KeepBound {
+		flags |= unix.LO_FLAGS_AUTOCLEAR
+	}
 	if opts.ReadOnly {
 		flags |= unix.LO_FLAGS_READ_ONLY
 	}
@@ -241,7 +245,10 @@ func configureLegacy(dev, backing *os.File, opts Options, dio bool) error {
 		_ = unix.IoctlSetInt(fd, unix.LOOP_CLR_FD, 0)
 		return fmt.Errorf("%s: %w", step, err)
 	}
-	info := &unix.LoopInfo64{Flags: unix.LO_FLAGS_AUTOCLEAR}
+	info := &unix.LoopInfo64{}
+	if !opts.KeepBound {
+		info.Flags = unix.LO_FLAGS_AUTOCLEAR
+	}
 	setFileName(info, backing.Name())
 	if err := unix.IoctlLoopSetStatus64(fd, info); err != nil {
 		return fail("LOOP_SET_STATUS64", err)
@@ -294,25 +301,6 @@ func SetCapacity(devPath string) error {
 		return fmt.Errorf("LOOP_SET_CAPACITY %s: %w", devPath, err)
 	}
 	return nil
-}
-
-// Status reads the live state of devPath.
-func Status(devPath string) (*Device, error) {
-	f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", devPath, err)
-	}
-	defer func() { _ = f.Close() }()
-	info, err := unix.IoctlLoopGetStatus64(int(f.Fd()))
-	if err != nil {
-		return nil, fmt.Errorf("LOOP_GET_STATUS64 %s: %w", devPath, err)
-	}
-	return &Device{
-		Path:        devPath,
-		Number:      int(info.Number),
-		DirectIO:    info.Flags&unix.LO_FLAGS_DIRECT_IO != 0,
-		BackingFile: backingFileOf(int(info.Number)),
-	}, nil
 }
 
 // FindByBackingFile lists the loop devices whose backing file is the same

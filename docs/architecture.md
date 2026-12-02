@@ -23,8 +23,8 @@ Every configured pool (`--pool=<name>=<path>`) must be mounted at the exact same
 
 Because the underlying pool is `ReadWriteMany`, `loop-csi` enforces single-writer exclusivity at three independent layers:
 
-1. **OFD Lock on `disk.img` (`F_OFD_SETLK`)**: `NodePublishVolume` acquires `F_WRLCK` (or `F_RDLCK` for read-only) on the open file description of `disk.img` and hands that locked fd directly to the Linux `loop` driver (`LOOP_CONFIGURE`). Because OFD locks are bound to the kernel `struct file` rather than process PID, the cross-node lock remains held across `loop-csi` DaemonSet restarts and releases automatically via `LO_FLAGS_AUTOCLEAR` on unmount.
-2. **Heartbeat Lease (`disk.img.lease`)**: Renewed atomically every `leaseInterval` (default `10s`) with `leaseTTL` (default `45s`). Blocks concurrent writers or readers even if the underlying storage protocol drops lock state on server failover. Requires NTP/chrony clock sync across nodes.
+1. **OFD Lock on `disk.img` (`F_OFD_SETLK`)**: `NodePublishVolume` acquires `F_WRLCK` (or `F_RDLCK` for read-only) on the open file description of `disk.img` and hands that locked fd directly to the Linux `loop` driver (`LOOP_CONFIGURE`). Because OFD locks are bound to the kernel `struct file` rather than process PID, the cross-node lock remains held across `loop-csi` DaemonSet restarts and releases automatically via `LO_FLAGS_AUTOCLEAR` on unmount. Raw read-only publishes have no mount to keep the device open, so their loop device is bound without autoclear and detached explicitly on unpublish.
+2. **Heartbeat Lease (`disk.img.lease`)**: Renewed atomically every `leaseInterval` (default `10s`) with `leaseTTL` (default `45s`). Blocks concurrent writers or readers even if the underlying storage protocol drops lock state on server failover. Requires NTP/chrony clock sync across nodes. Unpublish stops the heartbeat goroutine and waits for it before removing the lease, so a late renewal cannot recreate it. When renewals keep failing for longer than `leaseTTL`, `NodeGetVolumeStats` reports the volume abnormal. The recorded `bootID` is for operators only.
 3. **`ext4` Multi-Mount Protection (`mmp`)**: Enabled by default (`mkfs.ext4 -O mmp -E mmp_update_interval=5`, configurable via `mmp: "false"`).
 
 ## 3. Publish Modes (`Publish-Only` CSI Node)
@@ -33,7 +33,16 @@ Because the underlying pool is `ReadWriteMany`, `loop-csi` enforces single-write
 
 - **Read-Write (`ModeReadWrite`)**: Acquires `F_WRLCK` → checks lease → runs `e2fsck -p` if superblock `Errors` is set → attaches loop device (`4096` block size, `LO_FLAGS_DIRECT_IO` verified via `LOOP_GET_STATUS64` readback, `LO_FLAGS_AUTOCLEAR`) → mounts `ext4` (`noatime,errors=remount-ro,noinit_itable`) → grows filesystem via `resize2fs` if image grew → bind-mounts to target.
 - **Read-Only Mount (`readOnlyMode: mount`, default)**: Acquires `F_RDLCK` → checks lease → attaches read-only loop device → mounts `ext4` with `ro,noload,noatime` → read-only bind-mount to target.
-- **Read-Only Raw (`readOnlyMode: raw`)**: Acquires `F_RDLCK` → checks lease → read-only bind-mounts the volume directory itself (exposing `disk.img` without attaching a loop device). Designed for unprivileged userspace `ext4` readers such as `devbox-commit`.
+- **Read-Only Raw (`readOnlyMode: raw`)**: Acquires `F_RDLCK` → checks lease → binds a read-only, buffered loop device without autoclear (it only holds the lock; nothing mounts it) → read-only bind-mounts the volume directory itself (exposing `disk.img` as a file). Designed for unprivileged userspace `ext4` readers such as `devbox-commit`.
+
+The superblock is read only after the lock is taken, and before any new publish the node re-checks that the pool is on a shared filesystem. The node accepts unknown volume-context keys (a newer controller during a rolling upgrade); the controller still rejects unknown StorageClass parameters.
+
+## 3a. Controller Checks
+
+- `CreateVolume` is idempotent only for a compatible capacity: an existing volume smaller than `required` or larger than `limit` returns `AlreadyExists`.
+- Snapshots and clones are refused only while the source is mounted read-write (exclusive lock or a fresh foreign lease), unless `allowLiveCopy` is set. Read-only `mount`/`raw` readers hold a shared lock and do not block copies.
+- `DeleteVolume` is refused while any lock or fresh lease exists.
+- Every pool operation re-checks the pool filesystem and returns `FailedPrecondition` if the shared filesystem is not mounted. Expected refusals (`FailedPrecondition`, `Aborted`, `AlreadyExists`) are logged at info level.
 
 ## 4. Storage Backend Compatibility Matrix
 
