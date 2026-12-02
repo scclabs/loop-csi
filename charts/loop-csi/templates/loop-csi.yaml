@@ -1,0 +1,362 @@
+{{- $ns := .Values.namespaceOverride | default .Release.Namespace }}
+{{- $name := include "loop-csi.fullname" . }}
+{{- $driver := .Values.driverName | default "loop.csi.scclabs.dev" }}
+{{- $kubelet := .Values.kubeletDir }}
+{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- if not .Values.pools }}
+{{- fail "pools must list at least one pool (name and path)" }}
+{{- end }}
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ $driver }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  # Single-writer is enforced by the node plugin (OFD lock, lease, ext4 MMP),
+  # so no attach step is needed and read-only consumers can open stopped disks
+  # or snapshots from any node.
+  attachRequired: false
+  podInfoOnMount: false
+  fsGroupPolicy: None
+  volumeLifecycleModes:
+    - Persistent
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-node
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+---
+# Permissions of csi-provisioner, csi-resizer and csi-snapshotter.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-controller
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims/status"]
+    verbs: ["patch", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "csinodes", "volumeattachments", "volumeattributesclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots", "volumesnapshotclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-controller
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-controller
+    namespace: {{ $ns }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: controller
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: controller
+      {{- include "loop-csi.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: controller
+        {{- include "loop-csi.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}-controller
+      {{- with .Values.controller.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: driver
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --mode=controller
+            - --driver-name={{ $driver }}
+            - --endpoint=unix:///csi/csi.sock
+            - --lease-ttl={{ .Values.leaseTTL }}
+            - --log-level={{ .Values.logLevel }}
+            {{- range .Values.pools }}
+            - --pool={{ .name }}={{ .path }}
+            {{- end }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            {{- range .Values.pools }}
+            - name: pool-{{ .name }}
+              mountPath: {{ .path }}
+              mountPropagation: HostToContainer
+            {{- end }}
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+        - name: csi-provisioner
+          image: {{ .Values.sidecars.provisioner }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --leader-election-namespace={{ $ns }}
+            - --timeout={{ .Values.operationTimeout }}
+            - --v=2
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-resizer
+          image: {{ .Values.sidecars.resizer }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --leader-election-namespace={{ $ns }}
+            - --v=2
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-snapshotter
+          image: {{ .Values.sidecars.snapshotter }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --leader-election-namespace={{ $ns }}
+            - --timeout={{ .Values.operationTimeout }}
+            - --v=2
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+        {{- range .Values.pools }}
+        - name: pool-{{ .name }}
+          hostPath:
+            path: {{ .path }}
+            type: Directory
+        {{- end }}
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}-node
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: node
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: node
+      {{- include "loop-csi.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: node
+        {{- include "loop-csi.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}-node
+      {{- with .Values.node.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: driver
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --mode=node
+            - --driver-name={{ $driver }}
+            - --endpoint=unix://{{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            - --state-dir={{ $kubelet }}/plugins/{{ $driver }}
+            - --lease-interval={{ .Values.leaseInterval }}
+            - --lease-ttl={{ .Values.leaseTTL }}
+            - --log-level={{ .Values.logLevel }}
+            {{- range .Values.pools }}
+            - --pool={{ .name }}={{ .path }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            # Loop devices, mount(2) and FITRIM need host device access and
+            # CAP_SYS_ADMIN. Only this node agent is privileged; workload pods
+            # never see a block device.
+            privileged: true
+          volumeMounts:
+            - name: kubelet-dir
+              mountPath: {{ $kubelet }}
+              mountPropagation: Bidirectional
+            - name: dev
+              mountPath: /dev
+            {{- range .Values.pools }}
+            - name: pool-{{ .name }}
+              mountPath: {{ .path }}
+              mountPropagation: HostToContainer
+            {{- end }}
+          resources:
+            {{- toYaml .Values.node.resources | nindent 12 }}
+        - name: node-driver-registrar
+          image: {{ .Values.sidecars.nodeDriverRegistrar }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            - --v=2
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+      volumes:
+        - name: kubelet-dir
+          hostPath:
+            path: {{ $kubelet }}
+            type: Directory
+        - name: plugin-dir
+          hostPath:
+            path: {{ $kubelet }}/plugins/{{ $driver }}
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: {{ $kubelet }}/plugins_registry
+            type: Directory
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        {{- range .Values.pools }}
+        - name: pool-{{ .name }}
+          hostPath:
+            path: {{ .path }}
+            type: Directory
+        {{- end }}
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        {{- toYaml .Values.node.tolerations | nindent 8 }}
+{{- range .Values.storageClasses }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "loop-csi.labels" $ | nindent 4 }}
+  {{- if .isDefaultClass }}
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+  {{- end }}
+provisioner: {{ $driver }}
+allowVolumeExpansion: true
+reclaimPolicy: {{ .reclaimPolicy | default "Delete" }}
+volumeBindingMode: Immediate
+parameters:
+  pool: {{ .pool | quote }}
+  {{- $dio := "required" }}
+  {{- if hasKey . "directIO" }}
+  {{- if eq (kindOf .directIO) "bool" }}
+  {{- $dio = ternary "required" "off" .directIO }}
+  {{- else if .directIO }}
+  {{- $dio = toString .directIO }}
+  {{- end }}
+  {{- end }}
+  directIO: {{ $dio | quote }}
+  readOnlyMode: {{ .readOnlyMode | default "mount" | quote }}
+  trimOnUnmount: {{ ternary "true" "false" (ne (toString .trimOnUnmount) "false") | quote }}
+  {{- with .trimMinLength }}
+  trimMinLength: {{ . | quote }}
+  {{- end }}
+  {{- if eq (toString .mmp) "false" }}
+  mmp: "false"
+  {{- end }}
+{{- end }}
+{{- with .Values.snapshotClass }}
+{{- if .create }}
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "loop-csi.labels" $ | nindent 4 }}
+driver: {{ $driver }}
+deletionPolicy: {{ .deletionPolicy | default "Delete" }}
+parameters:
+  snapshotStrategy: {{ .strategy | default "auto" | quote }}
+  allowLiveCopy: {{ ternary "true" "false" (ne (toString .allowLiveCopy) "false") | quote }}
+{{- end }}
+{{- end }}

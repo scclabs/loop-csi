@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          GOOS=linux go vet ./...
+          go test -race ./...
+          GOOS=linux go build ./...
+      - name: Helm Lint
+        run: |
+          helm lint charts/loop-csi --set pools[0].name=shared --set pools[0].path=/mnt/shared/loop-csi
+          helm template loop-csi charts/loop-csi \
+            --set pools[0].name=shared --set pools[0].path=/mnt/shared/loop-csi \
+            --set storageClasses[0].name=shared-loop --set storageClasses[0].pool=shared >/dev/null

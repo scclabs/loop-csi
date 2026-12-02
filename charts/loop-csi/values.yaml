@@ -1,0 +1,84 @@
+# Default values for loop-csi.
+#
+# loop-csi serves ReadWriteOnce volumes as sparse ext4 images (disk.img) on a
+# shared filesystem (IBM Storage Scale / GPFS, VAST NFS, CephFS) and mounts
+# them on nodes through Linux loop devices.
+
+nameOverride: ""
+fullnameOverride: ""
+namespaceOverride: ""
+
+# CSI driver name and StorageClass provisioner.
+# Override only when migrating from an existing installation with another name.
+driverName: loop.csi.scclabs.dev
+
+image:
+  repository: ghcr.io/scclabs/loop-csi
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Shared-filesystem directories volumes are created in. Each pool must be
+# mounted at the exact same path on every node running the node DaemonSet and
+# on the node running the controller Deployment before pods start.
+# Example:
+#   - name: vast
+#     path: /mnt/vast/loop-csi
+pools: []
+
+# One StorageClass per entry.
+# Example:
+#   - name: shared-loop-vast
+#     pool: vast
+#     directIO: required       # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
+#     readOnlyMode: mount      # mount (default: ro ext4 loop mount) | raw (ro bind-mount of disk.img dir for userspace readers like devbox-commit)
+#     trimOnUnmount: true      # FITRIM before unmount to punch holes
+#     trimMinLength: "1048576"
+#     mmp: true                # ext4 multi-mount protection
+#     reclaimPolicy: Delete
+#     isDefaultClass: false
+storageClasses: []
+
+snapshotClass:
+  create: true
+  name: loop-csi-snapclass
+  # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
+  strategy: auto
+  # Allow non-atomic copy of a mounted image. Safe only when the caller freezes
+  # the filesystem around CreateSnapshot (e.g. FIFREEZE/FITHAW).
+  allowLiveCopy: true
+  deletionPolicy: Delete
+
+kubeletDir: /var/lib/kubelet
+leaseInterval: 10s
+leaseTTL: 45s
+# CreateVolume from a snapshot and CreateSnapshot copy the image when the
+# underlying filesystem has no reflink.
+operationTimeout: 600s
+logLevel: info
+
+sidecars:
+  provisioner: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
+  resizer: registry.k8s.io/sig-storage/csi-resizer:v1.14.0
+  snapshotter: registry.k8s.io/sig-storage/csi-snapshotter:v8.3.0
+  nodeDriverRegistrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
+
+controller:
+  priorityClassName: system-cluster-critical
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+
+node:
+  priorityClassName: system-node-critical
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
