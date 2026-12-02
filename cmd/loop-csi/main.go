@@ -37,6 +37,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/scclabs/loop-csi/internal/driver"
+	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
 
 // version is set with -ldflags "-X main.version=...".
@@ -69,6 +70,7 @@ func main() {
 		nodeID     string
 		stateDir   string
 		logLevel   string
+		allowLocal bool
 		pools      poolFlags
 		node       driver.NodeServer
 	)
@@ -86,6 +88,10 @@ func main() {
 	flag.DurationVar(&node.LeaseTTL, "lease-ttl", driver.DefaultLeaseTTL,
 		"How long a lease without renewal blocks other nodes.")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error.")
+	flag.BoolVar(&allowLocal, "allow-unshared-pools", false,
+		"Accept pools that are not on a shared filesystem (nfs, gpfs, ceph, lustre). "+
+			"Only for tests and single-node clusters: without the check, a missing mount "+
+			"puts volumes on a node's local disk.")
 	flag.Parse()
 
 	if stateDir == "" {
@@ -102,7 +108,8 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	if err := run(logr.NewContext(ctx, log), driverName, mode, endpoint, nodeID, stateDir, pools, &node); err != nil {
+	err = run(logr.NewContext(ctx, log), driverName, mode, endpoint, nodeID, stateDir, pools, allowLocal, &node)
+	if err != nil {
 		log.Error(err, "Exiting")
 		os.Exit(1)
 	}
@@ -126,6 +133,7 @@ func run(
 	ctx context.Context,
 	driverName, mode, endpoint, nodeID, stateDir string,
 	list poolFlags,
+	allowLocal bool,
 	node *driver.NodeServer,
 ) error {
 	log := logr.FromContextOrDiscard(ctx)
@@ -136,15 +144,23 @@ func run(
 	if err != nil {
 		return err
 	}
+	// A pool that is not mounted yet is reported, not fatal: every operation
+	// on it re-checks and is refused until the mount appears, and the other
+	// pools keep working.
 	for _, p := range pools {
-		if st, err := os.Stat(p.Path); err != nil || !st.IsDir() {
-			return fmt.Errorf("pool %s path %s is not a directory: %v", p.Name, p.Path, err)
+		if err := driver.CheckPool(p, allowLocal); err != nil {
+			log.Error(err, "Pool is not usable; operations on it are refused until it is fixed", "pool", p.Name)
 		}
 	}
 	identity := &driver.IdentityServer{Name: driverName, Version: version}
 	switch mode {
 	case "controller":
-		ctrl := &driver.ControllerServer{Pools: pools, LeaseTTL: node.LeaseTTL, Log: log.WithName("controller")}
+		ctrl := &driver.ControllerServer{
+			Pools:              pools,
+			LeaseTTL:           node.LeaseTTL,
+			Log:                log.WithName("controller"),
+			AllowUnsharedPools: allowLocal,
+		}
 		return driver.Serve(ctx, endpoint, identity, ctrl, nil)
 	case "node":
 		if nodeID == "" {
@@ -156,6 +172,8 @@ func run(
 		}
 		node.NodeID = nodeID
 		node.Pools = pools
+		node.AllowUnsharedPools = allowLocal
+		identity.Ready = loopdev.Available
 		node.StateDir = stateDir
 		node.Host = host
 		node.Log = log.WithName("node")

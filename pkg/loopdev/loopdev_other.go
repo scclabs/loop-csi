@@ -26,8 +26,8 @@ import (
 // ErrUnsupported is returned on platforms without loop devices.
 var ErrUnsupported = errors.New("loop devices are only supported on Linux")
 
-// Attach is not supported outside Linux.
-func Attach(string, Options) (*Device, *os.File, error) { return nil, nil, ErrUnsupported }
+// Available reports that loop devices are not supported outside Linux.
+func Available() error { return ErrUnsupported }
 
 // AttachFile is not supported outside Linux.
 func AttachFile(*os.File, Options) (*Device, *os.File, error) { return nil, nil, ErrUnsupported }
@@ -46,9 +46,6 @@ func Detach(string) error { return ErrUnsupported }
 
 // SetCapacity is not supported outside Linux.
 func SetCapacity(string) error { return ErrUnsupported }
-
-// Status is not supported outside Linux.
-func Status(string) (*Device, error) { return nil, ErrUnsupported }
 
 // FindByBackingFile is not supported outside Linux.
 func FindByBackingFile(string) ([]Device, error) { return nil, ErrUnsupported }

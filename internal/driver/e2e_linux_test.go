@@ -52,9 +52,6 @@ const (
 func TestE2ERealKernel(t *testing.T) {
 	poolDir := os.Getenv("LOOP_CSI_E2E_POOL")
 	if poolDir == "" {
-		poolDir = os.Getenv("DEVBOX_LOOP_E2E_POOL")
-	}
-	if poolDir == "" {
 		t.Skip("LOOP_CSI_E2E_POOL is not set")
 	}
 	if os.Geteuid() != 0 {
@@ -67,9 +64,9 @@ func TestE2ERealKernel(t *testing.T) {
 	}
 	pools, _ := NewPools([]Pool{{Name: testPoolE2E, Path: poolDir}})
 	log := testr.New(t)
-	ctrl := &ControllerServer{Pools: pools, Log: log}
+	ctrl := &ControllerServer{Pools: pools, Log: log, AllowUnsharedPools: true}
 	newNode := func(name string) *NodeServer {
-		n := &NodeServer{NodeID: name, Pools: pools, StateDir: filepath.Join(t.TempDir(), name), Host: LinuxHost{}, LeaseInterval: time.Second, Log: log.WithName(name)}
+		n := &NodeServer{NodeID: name, Pools: pools, StateDir: filepath.Join(t.TempDir(), name), Host: LinuxHost{}, LeaseInterval: time.Second, Log: log.WithName(name), AllowUnsharedPools: true}
 		if err := n.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -176,7 +173,12 @@ func e2ePopulateVolume(t *testing.T, ta string) string {
 func e2eTestMMPGuard(t *testing.T, img string) {
 	t.Helper()
 	t.Run("MMP", func(t *testing.T) {
-		dev, h, err := loopdev.Attach(img, loopdev.Options{DirectIO: loopdev.DirectIOOff})
+		f, err := loopdev.OpenBacking(img, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev, h, err := loopdev.AttachFile(f, loopdev.Options{DirectIO: loopdev.DirectIOOff})
+		_ = f.Close()
 		if err != nil {
 			t.Fatal(err)
 		}

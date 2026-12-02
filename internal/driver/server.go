@@ -29,6 +29,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -39,6 +41,9 @@ type IdentityServer struct {
 	// DefaultDriverName.
 	Name    string
 	Version string
+	// Ready, when set, is checked by Probe; an error reports the plugin not
+	// ready (and fails the livenessprobe sidecar).
+	Ready func() error
 }
 
 // GetPluginInfo returns the driver name.
@@ -61,6 +66,11 @@ func (i *IdentityServer) GetPluginCapabilities(context.Context, *csi.GetPluginCa
 
 // Probe reports readiness.
 func (i *IdentityServer) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+	if i.Ready != nil {
+		if err := i.Ready(); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
 	return &csi.ProbeResponse{Ready: wrapperspb.Bool(true)}, nil
 }
 
@@ -109,6 +119,10 @@ func logInterceptor(log logr.Logger) grpc.UnaryServerInterceptor {
 		resp, err := handler(ctx, req)
 		l := log.WithValues("method", info.FullMethod, "duration", time.Since(start).Round(time.Millisecond).String())
 		switch {
+		case expectedRefusal(err):
+			// Kubelet and the sidecars retry these until the volume is free;
+			// they are not failures of the driver.
+			l.Info("CSI call refused", "code", status.Code(err).String(), "reason", status.Convert(err).Message())
 		case err != nil:
 			l.Error(err, "CSI call failed")
 		case isQuiet(info.FullMethod):
@@ -118,6 +132,14 @@ func logInterceptor(log logr.Logger) grpc.UnaryServerInterceptor {
 		}
 		return resp, err
 	}
+}
+
+func expectedRefusal(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.Aborted, codes.AlreadyExists:
+		return true
+	}
+	return false
 }
 
 func isQuiet(method string) bool {

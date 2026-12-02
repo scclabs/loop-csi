@@ -36,6 +36,7 @@ package driver
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -47,8 +48,6 @@ import (
 const (
 	// DefaultDriverName is the default CSI driver name and StorageClass provisioner.
 	DefaultDriverName = "loop.csi.scclabs.dev"
-	// DriverName is an alias for DefaultDriverName.
-	DriverName = DefaultDriverName
 
 	// ImageName is the ext4 image inside a volume directory.
 	ImageName = "disk.img"
@@ -140,6 +139,49 @@ func (p Pools) Resolve(name string) (Pool, error) {
 		return Pool{}, fmt.Errorf("pool %q is not configured on this driver", name)
 	}
 	return pool, nil
+}
+
+// Filesystem magics (statfs f_type) of the shared filesystems a pool may live
+// on. A pool on anything else is almost always a missing mount: the hostPath
+// mount point exists on the node's local disk, and volumes created there would
+// be invisible to every other node.
+const (
+	nfsSuperMagic    = 0x6969
+	gpfsSuperMagic   = 0x47504653
+	cephSuperMagic   = 0x00C36400
+	lustreSuperMagic = 0x0BD00BD0
+)
+
+var sharedFSNames = map[int64]string{
+	nfsSuperMagic:    "nfs",
+	gpfsSuperMagic:   "gpfs",
+	cephSuperMagic:   "ceph",
+	lustreSuperMagic: "lustre",
+}
+
+// CheckPool verifies that a pool directory exists and sits on a shared
+// filesystem. allowUnshared skips the filesystem check (tests, single-node
+// clusters).
+func CheckPool(p Pool, allowUnshared bool) error {
+	st, err := os.Stat(p.Path)
+	if err != nil {
+		return fmt.Errorf("pool %s: %w", p.Name, err)
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("pool %s path %s is not a directory", p.Name, p.Path)
+	}
+	magic, err := fsMagic(p.Path)
+	if err != nil {
+		return fmt.Errorf("pool %s: %w", p.Name, err)
+	}
+	if allowUnshared {
+		return nil
+	}
+	if _, ok := sharedFSNames[magic]; !ok {
+		return fmt.Errorf("pool %s path %s is on filesystem type %#x, not a shared filesystem (nfs, gpfs, ceph, lustre); "+
+			"is the shared filesystem mounted there? (--allow-unshared-pools overrides this check)", p.Name, p.Path, magic)
+	}
+	return nil
 }
 
 // ValidateName checks a volume or snapshot name chosen by the CO. Names are
@@ -271,8 +313,10 @@ const (
 	// general-purpose workloads.
 	ReadOnlyMount ReadOnlyMode = "mount"
 	// ReadOnlyRaw bind-mounts the volume directory read-only so the workload
-	// sees disk.img as a regular file without attaching a loop device. Used by
-	// unprivileged userspace ext4 readers such as devbox-commit.
+	// sees disk.img as a regular file and never mounts the filesystem. Used by
+	// unprivileged userspace ext4 readers such as devbox-commit. The node
+	// still binds a read-only loop device without autoclear, only so that the
+	// kernel holds the shared lock across plugin restarts.
 	ReadOnlyRaw ReadOnlyMode = "raw"
 )
 
@@ -321,6 +365,18 @@ func isInjectedParam(key string) bool {
 // rejected so typos do not silently fall back to defaults; keys added by the
 // CSI sidecars (see injectedParamPrefixes) are ignored.
 func ParseVolumeParams(in map[string]string) (VolumeParams, error) {
+	return parseVolumeParams(in, true)
+}
+
+// parseVolumeContext reads the parameters back from a volume context at
+// publish time. Unknown keys are ignored there: the controller already
+// validated the StorageClass, and a newer controller may add keys an older
+// node plugin does not know during a rolling upgrade.
+func parseVolumeContext(in map[string]string) (VolumeParams, error) {
+	return parseVolumeParams(in, false)
+}
+
+func parseVolumeParams(in map[string]string, strict bool) (VolumeParams, error) {
 	out := VolumeParams{
 		DirectIO:      loopdev.DirectIORequired,
 		TrimOnUnmount: true,
@@ -344,7 +400,7 @@ func ParseVolumeParams(in map[string]string) (VolumeParams, error) {
 		case ParamReadOnlyMode:
 			out.ReadOnlyMode, err = ParseReadOnlyMode(v)
 		default:
-			if !isInjectedParam(k) {
+			if strict && !isInjectedParam(k) {
 				err = fmt.Errorf("unknown parameter")
 			}
 		}

@@ -17,7 +17,9 @@ In clusters with a shared parallel filesystem but without distributed block stor
 - **Direct I/O verification & GPFS guard**: Enforces 4 KiB logical block size and `LO_FLAGS_DIRECT_IO` readback check (`directIO: required | preferred | "off"`), with `statfs(0x47504653)` runtime guard preventing `O_DIRECT` kernel panic (`mmfs26` `dioRdWr`) on IBM Storage Scale.
 - **Configurable read-only publish (`readOnlyMode`)**:
   - `mount` (default): Attaches a read-only loop device and mounts `ext4` with `ro,noload,noatime` for general-purpose workloads.
-  - `raw`: Bind-mounts the volume directory read-only under `F_RDLCK` so unprivileged userspace `ext4` readers (such as `devbox-commit`) can inspect `disk.img` without attaching a loop device.
+  - `raw`: Bind-mounts the volume directory read-only under `F_RDLCK` so unprivileged userspace `ext4` readers (such as `devbox-commit`) can inspect `disk.img` without the filesystem being mounted. The `F_RDLCK` is held by a read-only loop device bound without autoclear, so it survives node plugin restarts like the other modes.
+- **Pool guard**: Pools must sit on `nfs`, `gpfs`, `ceph` or `lustre` (`statfs` magic). A pool directory whose shared filesystem is not mounted is refused instead of silently putting volumes on a node's local disk (`allowUnsharedPools: true` overrides this for tests).
+- **Health**: Volume stats report a read-write volume abnormal when its filesystem was remounted read-only or its lease has not been renewed within `leaseTTL`. The node `Probe` fails when `/dev/loop-control` is unusable; both pods run the `livenessprobe` sidecar.
 - **Snapshots & Clones**: Supports `auto` (`FICLONE` reflink with sparse copy fallback), `reflink`, `copy`, and `cephfs-snapdir` (`.snap/<name>`).
 - **Space reclamation**: Batched `FITRIM` on unmount (`trimOnUnmount: true`) rather than live `-o discard`.
 
@@ -56,8 +58,14 @@ snapshotClass:
   create: true
   name: loop-csi-snapclass
   strategy: auto
-  allowLiveCopy: true
+  # Only when the caller freezes the filesystem around CreateSnapshot.
+  # Otherwise snapshots of read-write volumes wait until they are unpublished.
+  allowLiveCopy: false
 ```
+
+Read-only publishes (`mount` and `raw`) do not block snapshots or clones; only a read-write mount (or a fresh lease of another node) does. `DeleteVolume` is refused while any publish exists.
+
+`fsGroupPolicy` defaults to `File`, so a pod's `fsGroup` is applied to read-write volumes.
 
 > **IBM Storage Scale (GPFS)**: Set `directIO: "off"` (or `preferred`) on GPFS pools and verify your host kernel is not affected by IBM APAR `IJ60020`.
 
@@ -71,3 +79,5 @@ make build            # Static Linux binary -> bin/loop-csi
 make helm-lint        # Lint and template charts/loop-csi
 make test-e2e-linux   # Real Linux kernel loop E2E in privileged Docker
 ```
+
+Cluster verification (`hack/loop-csi-cluster-verify.sh`), benchmarks (`hack/loop-csi-bench.sh`) and the latest results on GPFS and VAST are described in [docs/testing.md](docs/testing.md).

@@ -64,6 +64,9 @@ type ControllerServer struct {
 	LeaseTTL time.Duration
 	Log      logr.Logger
 	Now      func() time.Time
+	// AllowUnsharedPools skips the check that pools are on a shared
+	// filesystem (tests and single-node clusters only).
+	AllowUnsharedPools bool
 
 	volLock keyedMutex
 }
@@ -106,30 +109,53 @@ func (c *ControllerServer) ControllerGetCapabilities(context.Context, *csi.Contr
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: out}, nil
 }
 
-// inUse reports why a volume must not be deleted, cloned or copied live: a
-// lock on its image (a read-write mount or a raw reader) or a fresh lease.
-func (c *ControllerServer) inUse(p Pool, name string) (string, error) {
+// pool resolves a pool name and checks that its shared filesystem is
+// mounted.
+func (c *ControllerServer) pool(name string, code codes.Code) (Pool, error) {
+	p, err := c.Pools.Resolve(name)
+	if err != nil {
+		return Pool{}, status.Error(code, err.Error())
+	}
+	if err := CheckPool(p, c.AllowUnsharedPools); err != nil {
+		return Pool{}, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return p, nil
+}
+
+// volumeUse says who is using a volume's image.
+type volumeUse struct {
+	// why is empty when nobody uses the image.
+	why string
+	// writer is set when the image may change underneath a copy: a
+	// read-write mount (exclusive lock) or a fresh lease.
+	writer bool
+}
+
+// inUse reports who holds a volume: a lock on its image (a read-write mount,
+// or a read-only mount or raw reader) or a fresh lease. Deleting needs the
+// volume unused; cloning and copying only need it free of writers.
+func (c *ControllerServer) inUse(p Pool, name string) (volumeUse, error) {
 	held, exclusive, err := probeLock(imagePath(p, name))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return volumeUse{}, nil
 	}
 	if err != nil {
-		return "", err
+		return volumeUse{}, err
 	}
-	if held {
-		if exclusive {
-			return "mounted read-write", nil
-		}
-		return "read by a raw (commit) publish", nil
+	if held && exclusive {
+		return volumeUse{why: "mounted read-write", writer: true}, nil
 	}
 	l, err := readLease(leasePath(p, name))
 	if err != nil {
-		return "", err
+		return volumeUse{}, err
 	}
 	if l != nil && l.Fresh(c.now(), c.leaseTTL()) {
-		return "leased by node " + l.Node, nil
+		return volumeUse{why: "leased by node " + l.Node, writer: true}, nil
 	}
-	return "", nil
+	if held {
+		return volumeUse{why: "published read-only (ro mount or raw reader)"}, nil
+	}
+	return volumeUse{}, nil
 }
 
 // CreateVolume creates an empty image or copies a snapshot or volume.
@@ -150,9 +176,9 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	pool, err := c.Pools.Resolve(params.Pool)
+	pool, err := c.pool(params.Pool, codes.InvalidArgument)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 	params.Pool = pool.Name
 	size, err := RoundSize(req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes())
@@ -166,6 +192,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	unlock := c.volLock.Lock(id.String())
 	defer unlock()
 	log := c.Log.WithValues("volumeID", id.String())
+	img := imagePath(pool, name)
 
 	src := req.GetVolumeContentSource()
 	meta := volumeMeta{Name: name, Pool: pool.Name, Created: c.now().UTC()}
@@ -180,6 +207,15 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		if existing.SourceSnapshot != meta.SourceSnapshot || existing.SourceVolume != meta.SourceVolume {
 			return nil, status.Errorf(codes.AlreadyExists, "volume %s exists with a different content source", id)
 		}
+		st, err := os.Stat(img)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		required, limit := req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes()
+		if st.Size() < required || (limit > 0 && st.Size() > limit) {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s exists with %d bytes, outside the requested range [%d, %d]", id, st.Size(), required, limit)
+		}
 		return c.volumeResponse(id, pool, params, src)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -188,7 +224,6 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if err := os.MkdirAll(volumeDir(pool, name), 0o750); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	img := imagePath(pool, name)
 	switch {
 	case meta.SourceSnapshot != "":
 		method, err := c.restoreSnapshot(meta.SourceSnapshot, img, size)
@@ -238,9 +273,9 @@ func (c *ControllerServer) restoreSnapshot(raw, img string, size int64) (CopyMet
 	if err != nil {
 		return "", status.Error(codes.NotFound, err.Error())
 	}
-	sp, err := c.Pools.Resolve(sid.Pool)
+	sp, err := c.pool(sid.Pool, codes.NotFound)
 	if err != nil {
-		return "", status.Error(codes.NotFound, err.Error())
+		return "", err
 	}
 	return c.copyInto(snapshotImagePath(sp, sid), img, size)
 }
@@ -250,17 +285,21 @@ func (c *ControllerServer) cloneVolume(raw, img string, size int64) (CopyMethod,
 	if err != nil {
 		return "", status.Error(codes.NotFound, err.Error())
 	}
-	vp, err := c.Pools.Resolve(vid.Pool)
+	vp, err := c.pool(vid.Pool, codes.NotFound)
 	if err != nil {
-		return "", status.Error(codes.NotFound, err.Error())
+		return "", err
 	}
-	why, err := c.inUse(vp, vid.Name)
+	// The source is locked as well, so it cannot be published, deleted or
+	// snapshotted by this controller while it is copied.
+	unlock := c.volLock.Lock(vid.String())
+	defer unlock()
+	use, err := c.inUse(vp, vid.Name)
 	if err != nil {
 		return "", status.Error(codes.Internal, err.Error())
 	}
-	if why != "" {
+	if use.writer {
 		return "", status.Errorf(codes.FailedPrecondition,
-			"source volume %s is %s; clone a stopped volume or create a snapshot first", vid, why)
+			"source volume %s is %s; clone a stopped volume or create a snapshot first", vid, use.why)
 	}
 	return c.copyInto(imagePath(vp, vid.Name), img, size)
 }
@@ -294,9 +333,11 @@ func (c *ControllerServer) DeleteVolume(_ context.Context, req *csi.DeleteVolume
 		// An ID this driver never issued cannot exist.
 		return &csi.DeleteVolumeResponse{}, nil //nolint:nilerr // CSI: deleting an unknown volume succeeds.
 	}
-	pool, err := c.Pools.Resolve(id.Pool)
+	// A pool whose shared filesystem is not mounted would make every volume
+	// look deleted already; refuse rather than drop the PV and leak the data.
+	pool, err := c.pool(id.Pool, codes.FailedPrecondition)
 	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return nil, err
 	}
 	unlock := c.volLock.Lock(id.String())
 	defer unlock()
@@ -304,12 +345,12 @@ func (c *ControllerServer) DeleteVolume(_ context.Context, req *csi.DeleteVolume
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return &csi.DeleteVolumeResponse{}, nil
 	}
-	why, err := c.inUse(pool, id.Name)
+	use, err := c.inUse(pool, id.Name)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if why != "" {
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is %s", id, why)
+	if use.why != "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is %s", id, use.why)
 	}
 	if snaps := cephSnapshots(dir); len(snaps) > 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s still has CephFS snapshots %v", id, snaps)
@@ -414,9 +455,9 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	pool, err := c.Pools.Resolve(vid.Pool)
+	pool, err := c.pool(vid.Pool, codes.InvalidArgument)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 	sp, err := ParseSnapshotParams(req.GetParameters())
 	if err != nil {
@@ -460,15 +501,17 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	}
 
 	strategy := sp.Strategy
-	why, err := c.inUse(pool, vid.Name)
+	use, err := c.inUse(pool, vid.Name)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if why != "" && !sp.AllowLiveCopy {
+	// Readers cannot tear a copy; only a writer makes a non-atomic copy unsafe.
+	live := use.writer
+	if live && !sp.AllowLiveCopy {
 		if strategy == StrategyCopy {
 			return nil, status.Errorf(codes.FailedPrecondition,
 				"volume %s is %s and a copy would be torn; use reflink/cephfs-snapdir, stop the volume, or set %s with a filesystem freeze",
-				vid, why, ParamAllowLiveCopy)
+				vid, use.why, ParamAllowLiveCopy)
 		}
 		strategy = StrategyReflink // atomic or nothing
 	}
@@ -478,9 +521,9 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	method, err := copyImage(srcImg, filepath.Join(sdir, ImageName), strategy)
 	if err != nil {
 		_ = os.RemoveAll(sdir)
-		if errors.Is(err, errReflinkUnsupported) && why != "" {
+		if errors.Is(err, errReflinkUnsupported) && live {
 			return nil, status.Errorf(codes.FailedPrecondition,
-				"volume %s is %s, the filesystem has no reflink, and %s is not set", vid, why, ParamAllowLiveCopy)
+				"volume %s is %s, the filesystem has no reflink, and %s is not set", vid, use.why, ParamAllowLiveCopy)
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -492,7 +535,7 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	if err := writeJSON(metaPath, m); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", why != "")
+	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", live)
 	return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
 }
 
@@ -512,9 +555,9 @@ func (c *ControllerServer) DeleteSnapshot(_ context.Context, req *csi.DeleteSnap
 	if err != nil {
 		return &csi.DeleteSnapshotResponse{}, nil //nolint:nilerr // CSI: deleting an unknown snapshot succeeds.
 	}
-	pool, err := c.Pools.Resolve(sid.Pool)
+	pool, err := c.pool(sid.Pool, codes.FailedPrecondition)
 	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return nil, err
 	}
 	if sid.Kind == SnapshotCephDir {
 		unlock := c.volLock.Lock(VolumeID{Pool: sid.Pool, Name: sid.Volume}.String())

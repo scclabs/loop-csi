@@ -132,6 +132,14 @@ func TestParseParams(t *testing.T) {
 			t.Errorf("ParseVolumeParams(%v) succeeded", bad)
 		}
 	}
+	// A node reading a volume context written by a newer controller ignores
+	// keys it does not know, but still validates the ones it does.
+	if c, err := parseVolumeContext(map[string]string{"futureKey": "1", ParamDirectIO: "off"}); err != nil || c.DirectIO != loopdev.DirectIOOff {
+		t.Errorf("parseVolumeContext with an unknown key = %+v, %v", c, err)
+	}
+	if _, err := parseVolumeContext(map[string]string{ParamDirectIO: "yes"}); err == nil {
+		t.Error("parseVolumeContext accepted a bad directIO")
+	}
 	const testTrue = "true"
 	s, err := ParseSnapshotParams(map[string]string{ParamSnapshotStrategy: "cephfs-snapdir", ParamAllowLiveCopy: testTrue})
 	if err != nil || s.Strategy != StrategyCephSnapDir || !s.AllowLiveCopy {
@@ -333,5 +341,37 @@ func TestParseMountInfo(t *testing.T) {
 	st, _ = parseMountInfo(strings.NewReader(info), "/nope")
 	if st.Mounted {
 		t.Error("unmounted path reported mounted")
+	}
+}
+
+func TestWaitWriteLockReleased(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ImageName)
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(w, true); err != nil {
+		t.Fatal(err)
+	}
+	if waitWriteLockReleased(p, 50*time.Millisecond) {
+		t.Error("held write lock reported released")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = w.Close()
+	}()
+	if !waitWriteLockReleased(p, 5*time.Second) {
+		t.Error("released write lock not noticed")
+	}
+	r, _ := os.Open(p)
+	defer func() { _ = r.Close() }()
+	if err := lockFile(r, false); err != nil {
+		t.Fatal(err)
+	}
+	if !waitWriteLockReleased(p, 50*time.Millisecond) {
+		t.Error("a read lock blocked the wait for the write lock")
 	}
 }

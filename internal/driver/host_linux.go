@@ -70,7 +70,7 @@ func (LinuxHost) MountExt4(dev, target string, options []string) error {
 	var data []string
 	for _, o := range options {
 		switch o {
-		case "noatime":
+		case optNoatime:
 			flags |= unix.MS_NOATIME
 		case "nodev":
 			flags |= unix.MS_NODEV
