@@ -753,3 +753,15 @@ func TestValidateCapability(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestIdentityServerName(t *testing.T) {
+	const testVersion = "v1.0.0"
+	info, err := (&IdentityServer{Version: testVersion}).GetPluginInfo(context.Background(), &csi.GetPluginInfoRequest{})
+	if err != nil || info.GetName() != DefaultDriverName || info.GetVendorVersion() != testVersion {
+		t.Fatalf("default GetPluginInfo = %+v, %v", info, err)
+	}
+	custom, err := (&IdentityServer{Name: "custom.csi.example", Version: testVersion}).GetPluginInfo(context.Background(), &csi.GetPluginInfoRequest{})
+	if err != nil || custom.GetName() != "custom.csi.example" {
+		t.Fatalf("custom GetPluginInfo = %+v, %v", custom, err)
+	}
+}

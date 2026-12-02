@@ -107,26 +107,27 @@ func TestParseParams(t *testing.T) {
 	const testPool = "vast"
 	p, err := ParseVolumeParams(map[string]string{
 		ParamPool: testPool, "directIO": "preferred", "trimOnUnmount": "false", "trimMinLength": "65536", "mmp": "false",
+		ParamReadOnlyMode:            "raw",
 		"csi.storage.k8s.io/pv/name": "pvc-1",
 		// external-provisioner writes this into the PV's volumeAttributes and
 		// kubelet passes it to NodePublishVolume in the volume context.
-		"storage.kubernetes.io/csiProvisionerIdentity": "1794922185608-3190-loop.devbox.scclabs.dev",
+		"storage.kubernetes.io/csiProvisionerIdentity": "1794922185608-3190-loop.csi.scclabs.dev",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Pool != testPool || p.DirectIO != loopdev.DirectIOPreferred || p.TrimOnUnmount || p.TrimMinLength != 65536 || p.MMP {
+	if p.Pool != testPool || p.DirectIO != loopdev.DirectIOPreferred || p.TrimOnUnmount || p.TrimMinLength != 65536 || p.MMP || p.ReadOnlyMode != ReadOnlyRaw {
 		t.Fatalf("ParseVolumeParams = %+v", p)
 	}
 	back, err := ParseVolumeParams(p.Context())
-	if err != nil || back.DirectIO != p.DirectIO || back.TrimMinLength != p.TrimMinLength {
+	if err != nil || back.DirectIO != p.DirectIO || back.TrimMinLength != p.TrimMinLength || back.ReadOnlyMode != p.ReadOnlyMode {
 		t.Fatalf("context round trip = %+v, %v", back, err)
 	}
 	d, _ := ParseVolumeParams(nil)
-	if d.DirectIO != loopdev.DirectIORequired || !d.TrimOnUnmount || !d.MMP {
+	if d.DirectIO != loopdev.DirectIORequired || !d.TrimOnUnmount || !d.MMP || d.ReadOnlyMode != ReadOnlyMount {
 		t.Errorf("defaults = %+v", d)
 	}
-	for _, bad := range []map[string]string{{"directIO": "yes"}, {"typo": "1"}, {"trimMinLength": "-1"}, {"storage.kubernetes.ioX/csiProvisionerIdentity": "1"}} {
+	for _, bad := range []map[string]string{{"directIO": "yes"}, {"readOnlyMode": "block"}, {"typo": "1"}, {"trimMinLength": "-1"}, {"storage.kubernetes.ioX/csiProvisionerIdentity": "1"}} {
 		if _, err := ParseVolumeParams(bad); err == nil {
 			t.Errorf("ParseVolumeParams(%v) succeeded", bad)
 		}

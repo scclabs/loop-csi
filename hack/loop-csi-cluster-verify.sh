@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Verifies loop.devbox.scclabs.dev on a real multi-node cluster against a pool
+# Verifies loop.csi.scclabs.dev on a real multi-node cluster against a pool
 # directory that lives on a shared filesystem (VAST NFS, Storage Scale,
 # CephFS). It provisions a volume, exercises it from two nodes, expands it,
 # snapshots and restores it, and checks the single-writer fence.
@@ -23,17 +23,18 @@
 # needs that mount; use a pool path that is not on the node's local disk.
 #
 #   NODE_A=gn-1 NODE_B=gn-2 \
-#   IMAGE=registry.example/devbox-loop-csi:v1 \
-#   POOL_DIR=/mnt/vast/devbox-rootdisks ./hack/loop-csi-cluster-verify.sh
+#   IMAGE=ghcr.io/scclabs/loop-csi:v0.1.0 \
+#   POOL_DIR=/mnt/vast/loop-csi-pool ./hack/loop-csi-cluster-verify.sh
 #
 # Env:
 #   NODE_A, NODE_B   schedulable nodes with the shared filesystem mounted
-#   IMAGE            devbox-loop-csi image (required)
+#   IMAGE            loop-csi image (required)
 #   POOL_NAME        pool name used in the StorageClass (default: shared)
-#   POOL_DIR         pool directory on the shared filesystem (default: /mnt/devbox-loop-pool)
+#   POOL_DIR         pool directory on the shared filesystem (default: /mnt/loop-csi-pool)
 #   SC_NAME          StorageClass to create (default: loop-verify-$POOL_NAME)
 #   DIRECT_IO        directIO parameter for StorageClass (default: required)
-#   NS               namespace for the test resources (default: devbox-loop-verify)
+#   READ_ONLY_MODE   readOnlyMode parameter for StorageClass (default: mount)
+#   NS               namespace for the test resources (default: loop-csi-verify)
 #   KEEP=1           keep everything on exit instead of cleaning up
 #   PULL_SECRET_SRC  <namespace>/<name> of an image pull secret to copy into NS (optional)
 #   PULL_SECRET      name of the copied secret (default: harbor-pull)
@@ -41,20 +42,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-: "${IMAGE:?set IMAGE to the devbox-loop-csi image reference}"
+: "${IMAGE:?set IMAGE to the loop-csi image reference}"
 : "${NODE_A:?set NODE_A to the first node}"
 : "${NODE_B:?set NODE_B to the second node}"
 POOL_NAME=${POOL_NAME:-shared}
-POOL_DIR=${POOL_DIR:-/mnt/devbox-loop-pool}
+POOL_DIR=${POOL_DIR:-/mnt/loop-csi-pool}
 SC_NAME=${SC_NAME:-loop-verify-$POOL_NAME}
 DIRECT_IO=${DIRECT_IO:-required}
-NS=${NS:-devbox-loop-verify}
+READ_ONLY_MODE=${READ_ONLY_MODE:-mount}
+NS=${NS:-loop-csi-verify}
 KEEP=${KEEP:-0}
 PULL_SECRET=${PULL_SECRET:-harbor-pull}
 PULL_SECRET_SRC=${PULL_SECRET_SRC:-}
-DRIVER=loop.devbox.scclabs.dev
+DRIVER=loop.csi.scclabs.dev
 SHELL_IMAGE=${SHELL_IMAGE:-ubuntu:22.04}
-LABEL_KEY=devbox.scclabs.dev/loop-verify
+LABEL_KEY=loop.csi.scclabs.dev/verify
 
 PASS=0
 FAIL=0
@@ -124,7 +126,7 @@ cleanup() {
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete storageclass "$SC_NAME" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" --ignore-not-found >/dev/null 2>&1 || true
-	kubectl delete clusterrole,clusterrolebinding loop-verify-devbox-loop-csi-controller loop-verify-devbox-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
+	kubectl delete clusterrole,clusterrolebinding loop-verify-loop-csi-controller loop-verify-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
 	kubectl label node "$NODE_A" "$NODE_B" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	# Leftover PVs keep their pool directory, so remove both.
 	kubectl get pv -o json 2>/dev/null |
@@ -228,37 +230,37 @@ pass "pool directory is the same filesystem on both nodes ($mount_a)"
 
 section "deploy the driver"
 cat >/tmp/loop-verify-values-$$.yaml <<EOF
+driverName: $DRIVER
 imagePullSecrets: [{name: $PULL_SECRET}]
-loopCSI:
-  enabled: true
-  image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}, pullPolicy: IfNotPresent}
-  pools:
-    - name: $POOL_NAME
-      path: $POOL_DIR
-  storageClasses:
-    - name: $SC_NAME
-      pool: $POOL_NAME
-      directIO: "$DIRECT_IO"
-      trimOnUnmount: true
-  snapshotClass:
-    create: true
-    name: $SC_NAME-snap
-    strategy: auto
-    allowLiveCopy: true
-  controller:
-    nodeSelector: {$LABEL_KEY: "true"}
-  node:
-    nodeSelector: {$LABEL_KEY: "true"}
+image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}, pullPolicy: IfNotPresent}
+pools:
+  - name: $POOL_NAME
+    path: $POOL_DIR
+storageClasses:
+  - name: $SC_NAME
+    pool: $POOL_NAME
+    directIO: "$DIRECT_IO"
+    readOnlyMode: "$READ_ONLY_MODE"
+    trimOnUnmount: true
+snapshotClass:
+  create: true
+  name: $SC_NAME-snap
+  strategy: auto
+  allowLiveCopy: true
+controller:
+  nodeSelector: {$LABEL_KEY: "true"}
+node:
+  nodeSelector: {$LABEL_KEY: "true"}
 EOF
-helm template loop-verify ./charts/devbox -n "$NS" -f /tmp/loop-verify-values-$$.yaml \
-	--show-only templates/loop-csi.yaml >/tmp/loop-verify-rendered-$$.yaml
+helm template loop-verify ./charts/loop-csi -n "$NS" -f /tmp/loop-verify-values-$$.yaml \
+	>/tmp/loop-verify-rendered-$$.yaml
 kc apply -f /tmp/loop-verify-rendered-$$.yaml >/dev/null
 rm -f /tmp/loop-verify-values-$$.yaml /tmp/loop-verify-rendered-$$.yaml
 wait_for 180 "controller" bash -c "
-  [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=loop-csi-controller -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 4 ]]"
+  [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 4 ]]"
 wait_for 180 "node plugin on both nodes" bash -c "
-  [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=loop-csi-node --field-selector spec.nodeName=$NODE_A -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 2 &&
-     \$(kubectl -n $NS get pod -l app.kubernetes.io/component=loop-csi-node --field-selector spec.nodeName=$NODE_B -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 2 ]]"
+  [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=node --field-selector spec.nodeName=$NODE_A -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 2 &&
+     \$(kubectl -n $NS get pod -l app.kubernetes.io/component=node --field-selector spec.nodeName=$NODE_B -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 2 ]]"
 pass "driver controller and node plugins are ready"
 
 section "T1 provision"
