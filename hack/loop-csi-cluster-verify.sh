@@ -90,7 +90,7 @@ pod_running_on() { # pod_running_on <pod> <node>
 
 shell_pod() { # shell_pod <node> -> pod name of the privileged helper on that node
 	kubectl -n "$NS" get pod -l app.kubernetes.io/component=verify-shell \
-		--field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'
+		--field-selector "spec.nodeName=$1,status.phase=Running" -o jsonpath='{.items[0].metadata.name}'
 }
 
 on_node() { # on_node <node> <command...> - run a shell command in the node's mount namespace
@@ -195,12 +195,16 @@ cleanup() {
 	wait_for 120 "snapshots and PVCs to be deleted" bash -c "
 		[[ -z \$(kubectl -n $NS get volumesnapshot,pvc -o name 2>/dev/null) ]]" ||
 		note "snapshots or PVCs still present; deleting the driver anyway"
+	# DeleteVolume is refused while a volume is still published, so this also
+	# waits for kubelet to unpublish volumes of force-deleted pods.
+	wait_for 300 "PVs to be deleted" bash -c "
+		[[ -z \$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{\"\\n\"}{end}' | grep -x -e $SC_NAME -e $SC_NAME-raw) ]]" ||
+		note "PVs still present; deleting the driver anyway"
 	kc delete daemonset,deployment -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete storageclass "$SC_NAME" "$SC_NAME-raw" "$SC_NAME-local" "$SC_NAME-bad" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" "$SC_NAME-live" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete clusterrole,clusterrolebinding loop-verify-loop-csi-controller loop-verify-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
-	kubectl label node "$NODE_A" "$NODE_B" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	# Leftover PVs keep their pool directory, so remove both.
 	kubectl get pv -o json 2>/dev/null |
 		python3 -c '
@@ -218,6 +222,8 @@ for pv in json.load(sys.stdin)["items"]:
 		on_node "$n" rm -rf "$LOCAL_DIR" >/dev/null 2>&1 || true
 	done
 	kc delete daemonset verify-shell --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	# Unlabeling evicts the helper pods, so it comes after the last on_node.
+	kubectl label node "$NODE_A" "$NODE_B" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	kubectl delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	echo "cleanup requested"
 }
@@ -634,7 +640,7 @@ fi
 
 section "R2 readers fence a writer but not copies"
 run_pod verify-r-w "$NODE_A" verify-restore
-if refused_with verify-r-w "published read-only|in use" 90; then
+if refused_with verify-r-w "published read-only|already published|in use" 90; then
 	pass "R2 read-write publish refused while readers exist"
 else
 	fail "R2 read-write publish was not refused while readers exist"

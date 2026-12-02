@@ -71,9 +71,12 @@ wait_for() { # wait_for <timeout> <desc> <cmd...>
 
 cleanup() {
 	echo "== cleanup"
-	kc delete pod bench-loop bench-native bench-prep --force --grace-period=0 --ignore-not-found >/dev/null 2>&1 || true
+	kc delete pod bench-loop bench-native bench-prep --ignore-not-found >/dev/null 2>&1 || true
 	kc delete pvc bench-loop bench-native --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	wait_for 180 "PVCs deleted" bash -c "[[ -z \$(kubectl -n $NS get pvc bench-loop bench-native -o name 2>/dev/null) ]]" || true
+	# The driver must outlive its PVs: DeleteVolume runs after the PVC is gone.
+	wait_for 300 "loop PVs deleted" bash -c "
+		[[ -z \$(kubectl get pv -o jsonpath='{range .items[?(@.spec.storageClassName==\"$SC\")]}{.metadata.name}{end}') ]]" || true
 	kc delete -f "$RESULTS/rendered.yaml" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kubectl label node "$NODE" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	rm -rf "$RESULTS"

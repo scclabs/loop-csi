@@ -79,3 +79,5 @@ make build            # Static Linux binary -> bin/loop-csi
 make helm-lint        # Lint and template charts/loop-csi
 make test-e2e-linux   # Real Linux kernel loop E2E in privileged Docker
 ```
+
+Cluster verification (`hack/loop-csi-cluster-verify.sh`), benchmarks (`hack/loop-csi-bench.sh`) and the latest results on GPFS and VAST are described in [docs/testing.md](docs/testing.md).
