@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -52,9 +53,10 @@ type freezeRequest struct {
 }
 
 type freezeAck struct {
-	ID    string `json:"id"`
-	Node  string `json:"node"`
-	Error string `json:"error,omitempty"`
+	ID            string `json:"id"`
+	Node          string `json:"node"`
+	AlreadyFrozen bool   `json:"alreadyFrozen,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 func freezeReqPath(volDir string) string { return filepath.Join(volDir, freezeReqName) }
@@ -141,6 +143,7 @@ func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volNam
 	poll := time.NewTicker(25 * time.Millisecond)
 	defer poll.Stop()
 
+	nodeManagedFreeze := false
 WaitLoop:
 	for {
 		ack, readErr := readFreezeAck(ackPath)
@@ -149,6 +152,7 @@ WaitLoop:
 				return false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
 			}
 			frozen = true
+			nodeManagedFreeze = !ack.AlreadyFrozen
 			break WaitLoop
 		}
 		if time.Now().After(deadline) {
@@ -161,7 +165,26 @@ WaitLoop:
 		}
 	}
 
-	return frozen, fn()
+	fnErr := fn()
+
+	// Remove reqPath before returning and wait briefly for the node watcher to
+	// run FITHAW and unlink ackPath so callers see an unfrozen mount immediately.
+	if nodeManagedFreeze {
+		_ = os.Remove(reqPath)
+		thawDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(thawDeadline) {
+			if _, statErr := os.Stat(ackPath); errors.Is(statErr, os.ErrNotExist) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return frozen, fnErr
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+	}
+
+	return frozen, fnErr
 }
 
 // freezeWatcher tracks one active freeze handled by the node heartbeat loop.
@@ -214,8 +237,16 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 
 	ack := freezeAck{ID: req.ID, Node: n.NodeID}
 	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
-		ack.Error = freezeErr.Error()
-		n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
+		if errors.Is(freezeErr, syscall.EBUSY) {
+			// An external caller (e.g. a legacy pre-NRI workload container)
+			// already holds FIFREEZE on the mount; acknowledge frozen without
+			// taking ownership of FITHAW.
+			ack.AlreadyFrozen = true
+			n.Log.Info("Volume already frozen externally; skipping node-managed thaw", "volumeID", v.VolumeID, "freezeID", req.ID)
+		} else {
+			ack.Error = freezeErr.Error()
+			n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
+		}
 	} else {
 		w.id = req.ID
 		w.frozenAt = time.Now()
