@@ -194,6 +194,13 @@ func (h *fakeHost) MountState(path string) (MountState, error) {
 	return MountState{Mounted: ok, ReadOnly: h.readOnly[path]}, nil
 }
 
+func (h *fakeHost) Freeze(path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.record("freeze")
+	return nil
+}
+
 func (h *fakeHost) Thaw(path string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -750,11 +757,15 @@ func TestExpand(t *testing.T) {
 func TestSnapshotRestoreAndLiveCopyGuard(t *testing.T) {
 	e := newEnv(t)
 	vol, _ := e.create("pvc-a", 0, nil)
-	a, _ := e.node(testNodeA)
+	a, ha := e.node(testNodeA)
+	a.FreezePollInterval = 10 * time.Millisecond
 	target := filepath.Join(t.TempDir(), "a")
 	if err := publish(a, vol, target, false); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_, _ = a.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: vol.GetVolumeId(), TargetPath: target})
+	})
 	snap := func(name string, params map[string]string) (*csi.Snapshot, error) {
 		resp, err := e.ctrl.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
 			Name: name, SourceVolumeId: vol.GetVolumeId(), Parameters: params})
@@ -771,6 +782,17 @@ func TestSnapshotRestoreAndLiveCopyGuard(t *testing.T) {
 	s, err := snap("snapshot-2", map[string]string{ParamAllowLiveCopy: testTrue})
 	if err != nil || !s.GetReadyToUse() || s.GetSnapshotId() != "shared/snap/snapshot-2" {
 		t.Fatalf("frozen live copy = %+v, %v", s, err)
+	}
+	// Verify the node froze the host ext4 mount before copying and thawed it afterward.
+	if !ha.has("freeze") {
+		t.Fatalf("expected node host Freeze during live copy, calls=%v", ha.calls)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !ha.has("thaw") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ha.has("thaw") {
+		t.Fatalf("expected node host Thaw after live copy, calls=%v", ha.calls)
 	}
 	again, err := snap("snapshot-2", map[string]string{ParamAllowLiveCopy: testTrue})
 	if err != nil || !again.GetCreationTime().AsTime().Equal(s.GetCreationTime().AsTime()) {
@@ -800,6 +822,41 @@ func TestSnapshotRestoreAndLiveCopyGuard(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(e.pool.Path, SnapshotsDir, "snapshot-2")); !os.IsNotExist(err) {
 		t.Error("snapshot directory survived DeleteSnapshot")
+	}
+}
+
+func TestLiveFreezeAutoThawOnTimeout(t *testing.T) {
+	e := newEnv(t)
+	vol, _ := e.create("pvc-freeze-timeout", 0, nil)
+	a, ha := e.node(testNodeA)
+	a.FreezePollInterval = 10 * time.Millisecond
+	target := filepath.Join(t.TempDir(), "a")
+	if err := publish(a, vol, target, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = a.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: vol.GetVolumeId(), TargetPath: target})
+	})
+
+	volDir := volumeDir(e.pool, "pvc-freeze-timeout")
+	// Simulate a controller that wrote freeze.req with a 60ms safety window and crashed.
+	reqBytes := []byte(`{"id":"crash-test","durationMs":60}`)
+	if err := writeFileAtomic(freezeReqPath(volDir), reqBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !ha.has("freeze") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ha.has("freeze") {
+		t.Fatalf("expected node to freeze on freeze.req, calls=%v", ha.calls)
+	}
+	for !ha.has("thaw") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ha.has("thaw") {
+		t.Fatalf("expected node to auto-thaw after durationMs expired, calls=%v", ha.calls)
 	}
 }
 

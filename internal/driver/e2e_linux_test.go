@@ -215,21 +215,31 @@ func e2eTestExpand(ctx context.Context, t *testing.T, ctrl *ControllerServer, no
 
 func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *ControllerServer, node *NodeServer, pool Pool, volID, ta string) (string, string) {
 	t.Helper()
-	// Online snapshot under a freeze, as the DevPilot controller does it.
-	if err := loopdev.Freeze(ta); err != nil {
-		t.Fatal(err)
-	}
+	// 1. Automatic host-side freeze coordinated between ControllerServer and NodeServer.
 	snap, err := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
 		Name: "snapshot-e2e", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": "true"}})
-	if thawErr := loopdev.Thaw(ta); thawErr != nil {
-		t.Fatal(thawErr)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	snapImg := snapshotImagePath(pool, SnapshotID{Pool: testPoolE2E, Kind: SnapshotFile, Name: "snapshot-e2e"})
 	if ssb, err := readSuperblock(snapImg); err != nil || ssb.NeedsRecovery {
 		t.Fatalf("frozen snapshot superblock = %+v, %v (a frozen ext4 has a clean journal)", ssb, err)
+	}
+
+	// 2. Rolling-upgrade compatibility: external caller already holds FIFREEZE.
+	if err := loopdev.Freeze(ta); err != nil {
+		t.Fatal(err)
+	}
+	preFrozenSnap, pfErr := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+		Name: "snapshot-e2e-prefrozen", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": "true"}})
+	if thawErr := loopdev.Thaw(ta); thawErr != nil {
+		t.Fatal(thawErr)
+	}
+	if pfErr != nil {
+		t.Fatal(pfErr)
+	}
+	if _, delErr := ctrl.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: preFrozenSnap.GetSnapshot().GetSnapshotId()}); delErr != nil {
+		t.Fatal(delErr)
 	}
 
 	// Restore and read it raw (readOnlyMode=raw) as well as mounted read-only.

@@ -130,6 +130,9 @@ func (LinuxHost) MountState(path string) (MountState, error) {
 	return parseMountInfo(f, resolved)
 }
 
+// Freeze freezes the filesystem at path so a live snapshot copy is consistent.
+func (LinuxHost) Freeze(path string) error { return loopdev.Freeze(path) }
+
 // Thaw unfreezes the filesystem at path.
 func (LinuxHost) Thaw(path string) error { return loopdev.Thaw(path) }
 
