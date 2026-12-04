@@ -59,11 +59,13 @@ type snapshotMeta struct {
 type ControllerServer struct {
 	csi.UnimplementedControllerServer
 
-	Pools    Pools
-	Runner   Runner
-	LeaseTTL time.Duration
-	Log      logr.Logger
-	Now      func() time.Time
+	Pools         Pools
+	Runner        Runner
+	LeaseTTL      time.Duration
+	FreezeTimeout time.Duration
+	FreezeWait    time.Duration
+	Log           logr.Logger
+	Now           func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
@@ -443,10 +445,11 @@ func (c *ControllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 //
 // A reflink or a CephFS snapshot is atomic and therefore crash-consistent
 // even while the volume is mounted. A copy of a mounted image is not, so it
-// is refused unless the VolumeSnapshotClass sets allowLiveCopy, which the
-// DevPilot controller's class does because it freezes the filesystem around
-// CreateSnapshot (the freeze then lasts as long as the copy).
-func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+// is refused unless the VolumeSnapshotClass sets allowLiveCopy. When
+// allowLiveCopy is set on a mounted volume, CreateSnapshot coordinates with
+// the lease-holding node plugin to run FIFREEZE/FITHAW on the host ext4 mount
+// around the copy so workload pods never need CAP_SYS_ADMIN.
+func (c *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	name := req.GetName()
 	if err := ValidateName(name); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -518,7 +521,22 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	if err := os.MkdirAll(sdir, 0o750); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	method, err := copyImage(srcImg, filepath.Join(sdir, ImageName), strategy)
+	var (
+		method CopyMethod
+		frozen bool
+	)
+	if live && sp.AllowLiveCopy {
+		frozen, err = c.withLiveFreeze(ctx, pool, vid.Name, func() error {
+			var copyErr error
+			method, copyErr = copyImage(srcImg, filepath.Join(sdir, ImageName), strategy)
+			return copyErr
+		})
+		if err == nil && !frozen {
+			log.Info("Live snapshot completed without node freeze acknowledgement; proceeding with allowLiveCopy")
+		}
+	} else {
+		method, err = copyImage(srcImg, filepath.Join(sdir, ImageName), strategy)
+	}
 	if err != nil {
 		_ = os.RemoveAll(sdir)
 		if errors.Is(err, errReflinkUnsupported) && live {
@@ -535,7 +553,7 @@ func (c *ControllerServer) CreateSnapshot(_ context.Context, req *csi.CreateSnap
 	if err := writeJSON(metaPath, m); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", live)
+	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", live, "frozen", frozen)
 	return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
 }
 

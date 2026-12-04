@@ -128,13 +128,14 @@ type NodeServer struct {
 	// StateDir is the plugin's directory under the kubelet root, e.g.
 	// /var/lib/kubelet/plugins/loop.csi.scclabs.dev. Private ext4 mounts
 	// live under it, so it must be mounted with Bidirectional propagation.
-	StateDir      string
-	Host          Host
-	Runner        Runner
-	LeaseInterval time.Duration
-	LeaseTTL      time.Duration
-	Log           logr.Logger
-	Now           func() time.Time
+	StateDir           string
+	Host               Host
+	Runner             Runner
+	LeaseInterval      time.Duration
+	LeaseTTL           time.Duration
+	FreezePollInterval time.Duration
+	Log                logr.Logger
+	Now                func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
@@ -168,6 +169,9 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	}
 	if n.LeaseTTL == 0 {
 		n.LeaseTTL = DefaultLeaseTTL
+	}
+	if n.FreezePollInterval == 0 {
+		n.FreezePollInterval = DefaultFreezePollInterval
 	}
 	if n.Runner == nil {
 		n.Runner = ExecRunner{}
@@ -726,14 +730,24 @@ func (n *NodeServer) startHeartbeat(v *nodeVolume) {
 	hb := &heartbeat{cancel: cancel, done: make(chan struct{})}
 	hb.renewed.Store(n.now().UnixNano())
 	v.heartbeat = hb
+	freezeInterval := n.FreezePollInterval
+	if freezeInterval <= 0 {
+		freezeInterval = DefaultFreezePollInterval
+	}
 	go func() {
 		defer close(hb.done)
 		t := time.NewTicker(n.LeaseInterval)
 		defer t.Stop()
+		ft := time.NewTicker(freezeInterval)
+		defer ft.Stop()
+		var fw freezeWatcher
+		defer n.thawActive(v, &fw)
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-ft.C:
+				n.pollFreeze(v, &fw)
 			case <-t.C:
 				now := n.now()
 				if err := writeLease(v.Lease, n.lease(v, now)); err != nil {

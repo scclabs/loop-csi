@@ -75,9 +75,9 @@ func Trim(mountpoint string, minLen uint64) (uint64, error) {
 	return r.Len, nil
 }
 
-// Freeze freezes the filesystem mounted at mountpoint. Production freezes run
-// inside the DevBox pod (devbox-init --freeze); this exists for tests and
-// for operators debugging a node.
+// Freeze freezes the filesystem mounted at mountpoint (flushing dirty pages
+// and pausing writes until Thaw is called). Used by the CSI node plugin during
+// live snapshot copies so workload pods never need CAP_SYS_ADMIN.
 func Freeze(mountpoint string) error {
 	f, err := os.Open(mountpoint)
 	if err != nil {

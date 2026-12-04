@@ -1,0 +1,236 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+const (
+	// freezeReqName and freezeAckName coordinate host-side FIFREEZE/FITHAW
+	// between the CSI controller and the lease-holding node plugin over the
+	// shared volume directory (the same channel used by lease.json).
+	freezeReqName = "freeze.req"
+	freezeAckName = "freeze.ack"
+
+	// DefaultFreezeTimeout bounds how long a node will keep a filesystem frozen
+	// even if the controller crashes mid-snapshot.
+	DefaultFreezeTimeout = 30 * time.Second
+	// DefaultFreezeWait bounds how long CreateSnapshot waits for the node
+	// holding the volume to acknowledge a freeze request.
+	DefaultFreezeWait = 5 * time.Second
+	// DefaultFreezePollInterval is how often the node plugin polls for freeze
+	// requests on mounted read-write volumes.
+	DefaultFreezePollInterval = 100 * time.Millisecond
+)
+
+type freezeRequest struct {
+	ID         string `json:"id"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+type freezeAck struct {
+	ID    string `json:"id"`
+	Node  string `json:"node"`
+	Error string `json:"error,omitempty"`
+}
+
+func freezeReqPath(volDir string) string { return filepath.Join(volDir, freezeReqName) }
+func freezeAckPath(volDir string) string { return filepath.Join(volDir, freezeAckName) }
+
+func newFreezeID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func readFreezeReq(path string) (*freezeRequest, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var req freezeRequest
+	if err := json.Unmarshal(b, &req); err != nil {
+		return nil, err
+	}
+	if req.ID == "" {
+		return nil, nil
+	}
+	return &req, nil
+}
+
+func readFreezeAck(path string) (*freezeAck, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ack freezeAck
+	if err := json.Unmarshal(b, &ack); err != nil {
+		return nil, err
+	}
+	return &ack, nil
+}
+
+// withLiveFreeze asks the node holding a live read-write volume to FIFREEZE
+// its private ext4 mount before fn runs, and always cleans up the request file
+// afterward so the node immediately calls FITHAW.
+//
+// Returns frozen=true when the node acknowledged the freeze. If the wait
+// window expires without a node response (e.g. an older node plugin), fn still
+// runs and frozen=false is returned so callers can log the fallback.
+func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volName string, fn func() error) (frozen bool, err error) {
+	volDir := volumeDir(pool, volName)
+	reqPath := freezeReqPath(volDir)
+	ackPath := freezeAckPath(volDir)
+
+	timeout := c.FreezeTimeout
+	if timeout <= 0 {
+		timeout = DefaultFreezeTimeout
+	}
+	wait := c.FreezeWait
+	if wait <= 0 {
+		wait = DefaultFreezeWait
+	}
+
+	req := freezeRequest{
+		ID:         newFreezeID(),
+		DurationMs: timeout.Milliseconds(),
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		return false, err
+	}
+	_ = os.Remove(ackPath)
+	if err := writeFileAtomic(reqPath, b); err != nil {
+		return false, fmt.Errorf("write freeze request: %w", err)
+	}
+	defer func() {
+		_ = os.Remove(reqPath)
+		_ = os.Remove(ackPath)
+	}()
+
+	deadline := time.Now().Add(wait)
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+
+WaitLoop:
+	for {
+		ack, readErr := readFreezeAck(ackPath)
+		if readErr == nil && ack != nil && ack.ID == req.ID {
+			if ack.Error != "" {
+				return false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
+			}
+			frozen = true
+			break WaitLoop
+		}
+		if time.Now().After(deadline) {
+			break WaitLoop
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-poll.C:
+		}
+	}
+
+	return frozen, fn()
+}
+
+// freezeWatcher tracks one active freeze handled by the node heartbeat loop.
+type freezeWatcher struct {
+	id         string
+	frozenAt   time.Time
+	maxHold    time.Duration
+	lastSeenID string
+}
+
+// pollFreeze runs on each freeze-poll tick of a read-write volume's heartbeat
+// goroutine. It freezes v.Mount when a new freeze.req appears and always thaws
+// once the request disappears, changes ID, or reaches its safety timeout.
+func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
+	volDir := filepath.Dir(v.Lease)
+	reqPath := freezeReqPath(volDir)
+	ackPath := freezeAckPath(volDir)
+
+	req, err := readFreezeReq(reqPath)
+	if err != nil {
+		return
+	}
+
+	if w.id != "" {
+		// Currently frozen: thaw as soon as request is cleared, replaced, or timed out.
+		if req == nil || req.ID != w.id || time.Since(w.frozenAt) >= w.maxHold {
+			if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
+				n.Log.Error(thawErr, "Failed to thaw volume after snapshot", "volumeID", v.VolumeID, "freezeID", w.id)
+			}
+			_ = os.Remove(ackPath)
+			w.id = ""
+		} else {
+			return
+		}
+	}
+
+	if req == nil || req.ID == w.lastSeenID {
+		return
+	}
+	w.lastSeenID = req.ID
+
+	maxHold := time.Duration(req.DurationMs) * time.Millisecond
+	if maxHold <= 0 || maxHold > 5*time.Minute {
+		maxHold = DefaultFreezeTimeout
+	}
+
+	ack := freezeAck{ID: req.ID, Node: n.NodeID}
+	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
+		ack.Error = freezeErr.Error()
+		n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
+	} else {
+		w.id = req.ID
+		w.frozenAt = time.Now()
+		w.maxHold = maxHold
+	}
+	if b, mErr := json.Marshal(ack); mErr == nil {
+		_ = writeFileAtomic(ackPath, b)
+	}
+}
+
+// thawActive ensures any active freeze held by this watcher is released when
+// the heartbeat stops (e.g. during volume unpublish).
+func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
+	if w.id == "" {
+		return
+	}
+	if err := n.Host.Thaw(v.Mount); err != nil {
+		n.Log.Error(err, "Failed to thaw volume on shutdown", "volumeID", v.VolumeID, "freezeID", w.id)
+	}
+	_ = os.Remove(freezeAckPath(filepath.Dir(v.Lease)))
+	w.id = ""
+}

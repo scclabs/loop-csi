@@ -49,6 +49,7 @@ type Host interface {
 	BindMount(source, target string, readOnly bool) error
 	Unmount(target string) error
 	MountState(path string) (MountState, error)
+	Freeze(path string) error
 	Thaw(path string) error
 	Trim(path string, minLen uint64) (uint64, error)
 	Statfs(path string) (Usage, error)
