@@ -187,9 +187,13 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 
 	if w.id != "" {
 		// Currently frozen: thaw as soon as request is cleared, replaced, or timed out.
-		if req == nil || req.ID != w.id || time.Since(w.frozenAt) >= w.maxHold {
+		timedOut := time.Since(w.frozenAt) >= w.maxHold
+		if req == nil || req.ID != w.id || timedOut {
 			if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
 				n.Log.Error(thawErr, "Failed to thaw volume after snapshot", "volumeID", v.VolumeID, "freezeID", w.id)
+			}
+			if timedOut && req != nil && req.ID == w.id {
+				_ = os.Remove(reqPath)
 			}
 			_ = os.Remove(ackPath)
 			w.id = ""
