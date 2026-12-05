@@ -78,7 +78,7 @@ jobs:
           echo "$GHCR_TOKEN" | helm registry login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            helm package charts/loop-csi --version "${VERSION}" --app-version "${GITHUB_REF_NAME}"
+            helm package charts/loop-csi --version "${VERSION}" --app-version "${VERSION}"
           else
             helm package charts/loop-csi
           fi
