@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 /*
 Copyright 2026 scclabs.
@@ -30,5 +30,5 @@ func sparseCopy(out, in *os.File) error {
 	if err := out.Truncate(st.Size()); err != nil {
 		return err
 	}
-	return copyRangeSkippingZeros(out, in, 0, st.Size(), make([]byte, copyChunk))
+	return copyRangeSkippingZeros(out, in, 0, st.Size())
 }

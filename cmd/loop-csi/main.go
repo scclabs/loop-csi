@@ -180,6 +180,7 @@ func run(
 		if err := node.Start(ctx); err != nil {
 			return fmt.Errorf("recover node state: %w", err)
 		}
+		defer node.Close()
 		return driver.Serve(ctx, endpoint, identity, nil, node)
 	}
 	return fmt.Errorf("--mode must be controller or node, not %q", mode)

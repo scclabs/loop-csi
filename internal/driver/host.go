@@ -43,6 +43,7 @@ type Host interface {
 	// together with an open handle that keeps it bound until closed.
 	Attach(f *os.File, opts loopdev.Options) (*loopdev.Device, io.Closer, error)
 	FindLoops(image string) ([]loopdev.Device, error)
+	LoopMatches(dev, image string) (bool, error)
 	Detach(dev string) error
 	SetCapacity(dev string) error
 	MountExt4(dev, target string, options []string) error

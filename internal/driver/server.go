@@ -97,6 +97,10 @@ func Serve(ctx context.Context, endpoint string, identity csi.IdentityServer,
 	if err != nil {
 		return err
 	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = lis.Close()
+		return err
+	}
 	srv := grpc.NewServer(grpc.UnaryInterceptor(logInterceptor(log)))
 	csi.RegisterIdentityServer(srv, identity)
 	if controller != nil {

@@ -53,11 +53,10 @@ func sparseCopy(out, in *os.File) error {
 	if err := out.Truncate(size); err != nil {
 		return err
 	}
-	buf := make([]byte, copyChunk)
 	firstHole, err := unix.Seek(int(in.Fd()), 0, unix.SEEK_HOLE)
 	holesReal := err == nil && (firstHole < size || st.Blocks*512 >= size*9/10)
 	if !holesReal {
-		return copyRangeSkippingZeros(out, in, 0, size, buf)
+		return copyRangeSkippingZeros(out, in, 0, size)
 	}
 	off := int64(0)
 	for off < size {
@@ -72,7 +71,7 @@ func sparseCopy(out, in *os.File) error {
 		if err != nil {
 			return err
 		}
-		if err := copyRange(out, in, data, hole, buf); err != nil {
+		if err := copyRange(out, in, data, hole); err != nil {
 			return err
 		}
 		off = hole
@@ -80,18 +79,18 @@ func sparseCopy(out, in *os.File) error {
 	return nil
 }
 
-func copyRange(out, in *os.File, off, end int64, buf []byte) error {
+func copyRange(out, in *os.File, off, end int64) error {
 	for off < end {
 		roff, woff := off, off
 		n, err := unix.CopyFileRange(int(in.Fd()), &roff, int(out.Fd()), &woff, int(end-off), 0)
 		if err != nil {
 			if errors.Is(err, unix.EXDEV) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
-				return copyRangeSkippingZeros(out, in, off, end, buf)
+				return copyRangeSkippingZeros(out, in, off, end)
 			}
 			return err
 		}
 		if n == 0 {
-			return copyRangeSkippingZeros(out, in, off, end, buf)
+			return copyRangeSkippingZeros(out, in, off, end)
 		}
 		off += int64(n)
 	}

@@ -62,7 +62,7 @@ rules:
     resources: ["nodes", "pods"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses", "csinodes", "volumeattachments", "volumeattributesclasses"]
+    resources: ["storageclasses", "csinodes", "volumeattributesclasses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots", "volumesnapshotclasses"]
@@ -152,6 +152,7 @@ spec:
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
               add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
@@ -170,6 +171,11 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --http-endpoint=:{{ .Values.healthPort }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -181,6 +187,11 @@ spec:
             - --leader-election-namespace={{ $ns }}
             - --timeout={{ .Values.operationTimeout }}
             - --v=2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -190,7 +201,13 @@ spec:
             - --csi-address=/csi/csi.sock
             - --leader-election
             - --leader-election-namespace={{ $ns }}
+            - --timeout={{ .Values.operationTimeout }}
             - --v=2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -202,6 +219,11 @@ spec:
             - --leader-election-namespace={{ $ns }}
             - --timeout={{ .Values.operationTimeout }}
             - --v=2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -309,6 +331,11 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --http-endpoint=:{{ .Values.healthPort }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
@@ -318,6 +345,11 @@ spec:
             - --csi-address=/csi/csi.sock
             - --kubelet-registration-path={{ $kubelet }}/plugins/{{ $driver }}/csi.sock
             - --v=2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi

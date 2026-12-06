@@ -20,7 +20,10 @@ package loopdev
 
 import (
 	"errors"
+	"fmt"
 	"os"
+
+	"golang.org/x/sys/unix"
 )
 
 // ErrUnsupported is returned on platforms without loop devices.
@@ -33,12 +36,26 @@ func Available() error { return ErrUnsupported }
 func AttachFile(*os.File, Options) (*Device, *os.File, error) { return nil, nil, ErrUnsupported }
 
 // OpenBacking opens path without O_DIRECT outside Linux so callers and tests
-// can exercise locking.
+// can exercise locking while preserving symlink and regular-file checks.
 func OpenBacking(path string, readOnly, _ bool) (*os.File, error) {
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	if readOnly {
-		return os.Open(path)
+		flags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	}
-	return os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("backing path %s is not a regular file", path)
+	}
+	return f, nil
 }
 
 // Detach is not supported outside Linux.
@@ -49,6 +66,9 @@ func SetCapacity(string) error { return ErrUnsupported }
 
 // FindByBackingFile is not supported outside Linux.
 func FindByBackingFile(string) ([]Device, error) { return nil, ErrUnsupported }
+
+// IsBackingFile is not supported outside Linux.
+func IsBackingFile(string, string) (bool, error) { return false, ErrUnsupported }
 
 // Thaw is not supported outside Linux.
 func Thaw(string) error { return ErrUnsupported }
