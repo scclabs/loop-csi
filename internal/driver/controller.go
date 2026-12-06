@@ -210,7 +210,7 @@ func (c *ControllerServer) checkExistingVolume(id VolumeID, pool Pool, params Vo
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, status.Error(codes.Internal, err.Error())
+		return nil, true, status.Error(codes.Internal, err.Error())
 	}
 	if existing.SourceSnapshot != meta.SourceSnapshot || existing.SourceVolume != meta.SourceVolume {
 		return nil, true, status.Errorf(codes.AlreadyExists, "volume %s exists with a different content source", id)
@@ -282,7 +282,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		SourceSnapshot: parsedSrc.rawSnap,
 		SourceVolume:   parsedSrc.rawVol,
 	}
-	if resp, found, err := c.checkExistingVolume(id, pool, params, req, meta); found {
+	if resp, found, err := c.checkExistingVolume(id, pool, params, req, meta); err != nil || found {
 		return resp, err
 	}
 
@@ -595,16 +595,23 @@ func (c *ControllerServer) createCephSnapshot(pool Pool, vid VolumeID, name stri
 	if len(sid.String()) > maxIDLength {
 		return nil, status.Errorf(codes.InvalidArgument, "snapshot id %q is longer than %d bytes", sid, maxIDLength)
 	}
-	tok := c.volLock.lock(vid.String())
-	defer c.volLock.unlock(tok)
+	i1, i2, two := c.volLock.lock2(vid.String(), snapLockKey(sid))
+	defer c.volLock.unlock2(i1, i2, two)
 	if _, err := c.verifySourceImage(pool, vid); err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(volumeDir(pool, vid.Name), CephSnapDir, name)
+	if err := ensurePoolPathSafe(pool.Path, dir); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, status.Errorf(codes.Internal, "create CephFS snapshot %s: %v", dir, err)
 	}
-	st, err := os.Lstat(filepath.Join(dir, ImageName))
+	snapImg := filepath.Join(dir, ImageName)
+	if err := ensurePoolPathSafe(pool.Path, snapImg); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	st, err := os.Lstat(snapImg)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "CephFS snapshot %s has no image (is this CephFS with snapshots enabled?): %v", dir, err)
 	}
@@ -727,8 +734,8 @@ func (c *ControllerServer) DeleteSnapshot(_ context.Context, req *csi.DeleteSnap
 		return nil, err
 	}
 	if sid.Kind == SnapshotCephDir {
-		tok := c.volLock.lock(VolumeID{Pool: sid.Pool, Name: sid.Volume}.String())
-		defer c.volLock.unlock(tok)
+		i1, i2, two := c.volLock.lock2(VolumeID{Pool: sid.Pool, Name: sid.Volume}.String(), snapLockKey(sid))
+		defer c.volLock.unlock2(i1, i2, two)
 		dir := filepath.Join(volumeDir(pool, sid.Volume), CephSnapDir, sid.Name)
 		if err := ensurePoolPathSafe(pool.Path, dir); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())

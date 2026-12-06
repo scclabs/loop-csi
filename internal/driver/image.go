@@ -317,15 +317,20 @@ func copyRangeSkippingZeros(out, in *os.File, off, end int64) error {
 	for off < end {
 		n := min(int64(len(buf)), end-off)
 		chunk := buf[:n]
-		if _, err := in.ReadAt(chunk, off); err != nil && !errors.Is(err, io.EOF) {
+		nRead, err := in.ReadAt(chunk, off)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if !isZero(chunk) {
+		chunk = chunk[:nRead]
+		if len(chunk) > 0 && !isZero(chunk) {
 			if _, err := out.WriteAt(chunk, off); err != nil {
 				return err
 			}
 		}
-		off += n
+		if nRead == 0 {
+			break
+		}
+		off += int64(nRead)
 	}
 	return nil
 }

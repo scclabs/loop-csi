@@ -17,6 +17,7 @@ limitations under the License.
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
@@ -357,5 +359,142 @@ func TestSecurityConcurrentCloneAndSnapshotNoDeadlock(t *testing.T) {
 	case <-done:
 	case <-time.After(15 * time.Second):
 		t.Fatal("concurrent clone/snapshot operations timed out (possible deadlock)")
+	}
+}
+
+func TestSecurityCreateVolumePreservesDiskOnVolumeMetaError(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.create("pvc-meta-guard", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	img := imagePath(e.pool, "pvc-meta-guard")
+	sentinel := []byte("DO-NOT-OVERWRITE-SENTINEL")
+	f, err := os.OpenFile(img, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(sentinel, 4096); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	metaPath := volumeMetaPath(e.pool, "pvc-meta-guard")
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"name":"outside"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertSentinelIntact := func(caseName string) {
+		t.Helper()
+		rf, rErr := os.Open(img)
+		if rErr != nil {
+			t.Fatalf("%s: open disk.img: %v", caseName, rErr)
+		}
+		defer func() { _ = rf.Close() }()
+		got := make([]byte, len(sentinel))
+		if _, rErr := rf.ReadAt(got, 4096); rErr != nil {
+			t.Fatalf("%s: read sentinel: %v", caseName, rErr)
+		}
+		if !bytes.Equal(got, sentinel) {
+			t.Fatalf("%s: disk.img was overwritten! got %q, want %q", caseName, got, sentinel)
+		}
+	}
+
+	// 1. Symlinked volume.json must fail with Internal without touching disk.img.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, metaPath); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.create("pvc-meta-guard", 0, nil)
+	wantCode(t, err, codes.Internal, "CreateVolume with symlinked volume.json")
+	assertSentinelIntact("symlinked volume.json")
+
+	// 2. Corrupted volume.json must fail with Internal without touching disk.img.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.create("pvc-meta-guard", 0, nil)
+	wantCode(t, err, codes.Internal, "CreateVolume with corrupt volume.json")
+	assertSentinelIntact("corrupt volume.json")
+
+	// 3. Oversized volume.json must fail with Internal without touching disk.img.
+	if err := os.WriteFile(metaPath, bytes.Repeat([]byte("a"), int(maxMetadataBytes)+10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.create("pvc-meta-guard", 0, nil)
+	wantCode(t, err, codes.Internal, "CreateVolume with oversized volume.json")
+	assertSentinelIntact("oversized volume.json")
+}
+
+func TestSecurityCephSnapshotSymlinkBlocked(t *testing.T) {
+	e := newEnv(t)
+	vol, err := e.create("pvc-ceph-sym", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	snapRoot := filepath.Join(volumeDir(e.pool, "pvc-ceph-sym"), CephSnapDir)
+	if err := os.Symlink(outside, snapRoot); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.ctrl.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name:           "snap-1",
+		SourceVolumeId: vol.GetVolumeId(),
+		Parameters:     map[string]string{ParamSnapshotStrategy: string(StrategyCephSnapDir)},
+	})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("CreateSnapshot(cephfs-snapdir) through .snap symlink = %v, want Internal", err)
+	}
+}
+
+func TestSecurityCopyRangeSkippingZerosShortEOF(t *testing.T) {
+	// Poison a pooled buffer with non-zero bytes so a short ReadAt + io.EOF
+	// would leak stale bytes unless chunk is sliced to nRead.
+	poison := make([]byte, copyChunk)
+	for i := range poison {
+		poison[i] = 0xAA
+	}
+	copyBufPool.Put(&poison)
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src")
+	dstPath := filepath.Join(dir, "dst")
+	if err := os.WriteFile(srcPath, []byte("header"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = out.Close() }()
+	const logicalEnd = 4096
+	if err := out.Truncate(logicalEnd); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRangeSkippingZeros(out, in, 0, logicalEnd); err != nil {
+		t.Fatalf("copyRangeSkippingZeros: %v", err)
+	}
+	got, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(got, []byte("header")) {
+		t.Fatalf("dst missing header: %q", got[:16])
+	}
+	for i := len("header"); i < len(got); i++ {
+		if got[i] != 0 {
+			t.Fatalf("stale pooled byte leaked at offset %d: 0x%02x", i, got[i])
+		}
 	}
 }
