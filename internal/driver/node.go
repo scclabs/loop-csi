@@ -435,6 +435,8 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, pool Pool, target str
 	}
 	v.Targets = append(v.Targets, target)
 	if err := n.save(id, v); err != nil {
+		v.Targets = v.Targets[:len(v.Targets)-1]
+		_ = n.Host.Unmount(target)
 		return status.Errorf(codes.Internal, "save state: %v", err)
 	}
 	return nil

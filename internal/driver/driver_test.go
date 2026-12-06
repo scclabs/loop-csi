@@ -980,3 +980,48 @@ func TestIdentityServerName(t *testing.T) {
 		t.Fatalf("custom GetPluginInfo = %+v, %v", custom, err)
 	}
 }
+
+func TestAddTargetRollsBackOnSaveFailure(t *testing.T) {
+	e := newEnv(t)
+	vol, err := e.create("pvc-rollback", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ha := e.node(testNodeA)
+	t1 := filepath.Join(t.TempDir(), "t1")
+	t2 := filepath.Join(t.TempDir(), "t2")
+
+	if err := publish(a, vol, t1, false); err != nil {
+		t.Fatal(err)
+	}
+	// Point StateDir at a regular file so n.save fails with ENOTDIR during
+	// addTarget (works even when tests run as root in CI containers).
+	blocker := filepath.Join(t.TempDir(), "state-blocker")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origStateDir := a.StateDir
+	a.StateDir = blocker
+	t.Cleanup(func() { a.StateDir = origStateDir })
+
+	if err := publish(a, vol, t2, false); err == nil {
+		t.Fatal("expected publish to fail when state save fails")
+	}
+	if st, _ := ha.MountState(t2); st.Mounted {
+		t.Fatalf("target %s remained mounted after save failure", t2)
+	}
+	id, _ := ParseVolumeID(vol.GetVolumeId())
+	if slices.Contains(a.get(id).Targets, t2) {
+		t.Fatalf("target %s remained in memory Targets after save failure", t2)
+	}
+
+	// Restore StateDir and verify kubelet retry persists t2 to disk.
+	a.StateDir = origStateDir
+	if err := publish(a, vol, t2, false); err != nil {
+		t.Fatalf("retry publish failed: %v", err)
+	}
+	b, err := os.ReadFile(a.stateFile(id))
+	if err != nil || !strings.Contains(string(b), t2) {
+		t.Fatalf("expected persisted state to contain %s after retry, got %q (err=%v)", t2, string(b), err)
+	}
+}
