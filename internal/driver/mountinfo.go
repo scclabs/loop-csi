@@ -18,61 +18,174 @@ package driver
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"io"
-	"strconv"
-	"strings"
+	"sync"
 )
 
-// parseMountInfo returns the state of the last (topmost) mount at path.
-func parseMountInfo(r io.Reader, path string) (MountState, error) {
-	var st MountState
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 6 {
-			continue
-		}
-		if unescapeMountPath(fields[4]) != path {
-			continue
-		}
-		st.Mounted = true
-		st.ReadOnly = false
-		for o := range strings.SplitSeq(fields[5], ",") {
-			if o == "ro" {
-				st.ReadOnly = true
-			}
-		}
-		// Super options (after the " - " separator) carry the ro an ext4
-		// errors=remount-ro switched to.
-		for i := 6; i < len(fields); i++ {
-			if fields[i] == "-" && i+3 < len(fields) {
-				for o := range strings.SplitSeq(fields[i+3], ",") {
-					if o == "ro" {
-						st.ReadOnly = true
-					}
-				}
-				break
-			}
-		}
-	}
-	return st, sc.Err()
+var mountInfoReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 64*1024)
+	},
 }
 
-func unescapeMountPath(s string) string {
-	if !strings.Contains(s, `\`) {
-		return s
+// parseMountInfo returns the state of the last (topmost) mount at path with
+// zero heap allocations for non-matching lines.
+func parseMountInfo(r io.Reader, path string) (MountState, error) {
+	br := mountInfoReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		mountInfoReaderPool.Put(br)
+	}()
+
+	var st MountState
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			rest, readErr := readLongLine(br, line)
+			if len(rest) > 0 {
+				updateMountStateFromLine(rest, path, &st)
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					return st, nil
+				}
+				return st, readErr
+			}
+			continue
+		}
+		if len(line) > 0 {
+			updateMountStateFromLine(line, path, &st)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return st, nil
+			}
+			return st, err
+		}
 	}
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+3 < len(s) {
-			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
-				b.WriteByte(byte(v))
+}
+
+func readLongLine(br *bufio.Reader, prefix []byte) ([]byte, error) {
+	buf := make([]byte, len(prefix), len(prefix)*2)
+	copy(buf, prefix)
+	for {
+		frag, err := br.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, err
+		}
+	}
+}
+
+func updateMountStateFromLine(line []byte, path string, st *MountState) {
+	// Fields: 0:id 1:parent 2:dev 3:root 4:mountPoint 5:mountOpts ... "-" fstype src superOpts
+	rest := line
+	var f []byte
+	for range 4 {
+		f, rest = nextSpaceField(rest)
+		if len(f) == 0 {
+			return
+		}
+	}
+	mountPoint, rest := nextSpaceField(rest)
+	if len(mountPoint) == 0 || !matchMountPath(mountPoint, path) {
+		return
+	}
+	mountOpts, rest := nextSpaceField(rest)
+	if len(mountOpts) == 0 {
+		return
+	}
+	st.Mounted = true
+	st.ReadOnly = hasCommaOpt(mountOpts, "ro")
+	if st.ReadOnly {
+		return
+	}
+	// Super options (after " - <fstype> <source> ") carry the ro an ext4
+	// errors=remount-ro switched to.
+	for {
+		tok, next := nextSpaceField(rest)
+		if len(tok) == 0 {
+			return
+		}
+		rest = next
+		if len(tok) == 1 && tok[0] == '-' {
+			_, rest = nextSpaceField(rest) // fstype
+			_, rest = nextSpaceField(rest) // source
+			superOpts, _ := nextSpaceField(rest)
+			if hasCommaOpt(superOpts, "ro") {
+				st.ReadOnly = true
+			}
+			return
+		}
+	}
+}
+
+func nextSpaceField(b []byte) (field, rest []byte) {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\r' || b[0] == '\n') {
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return nil, nil
+	}
+	if sp := bytes.IndexByte(b, ' '); sp >= 0 {
+		// Fast path: standard space-separated /proc/self/mountinfo line.
+		if tab := bytes.IndexByte(b[:sp], '\t'); tab < 0 {
+			return b[:sp], b[sp:]
+		}
+	}
+	i := 0
+	for i < len(b) && b[i] != ' ' && b[i] != '\t' && b[i] != '\r' && b[i] != '\n' {
+		i++
+	}
+	return b[:i], b[i:]
+}
+
+func hasCommaOpt(opts []byte, want string) bool {
+	for len(opts) > 0 {
+		idx := bytes.IndexByte(opts, ',')
+		var tok []byte
+		if idx < 0 {
+			tok = opts
+			opts = nil
+		} else {
+			tok = opts[:idx]
+			opts = opts[idx+1:]
+		}
+		if string(tok) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func matchMountPath(raw []byte, want string) bool {
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw) == want
+	}
+	var stack [512]byte
+	buf := stack[:0]
+	if len(raw) > len(stack) {
+		buf = make([]byte, 0, len(raw))
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+3 < len(raw) {
+			if v, ok := parseOctalByte(raw[i+1], raw[i+2], raw[i+3]); ok {
+				buf = append(buf, v)
 				i += 3
 				continue
 			}
 		}
-		b.WriteByte(s[i])
+		buf = append(buf, raw[i])
 	}
-	return b.String()
+	return string(buf) == want
+}
+
+func parseOctalByte(a, b, c byte) (byte, bool) {
+	if a < '0' || a > '3' || b < '0' || b > '7' || c < '0' || c > '7' {
+		return 0, false
+	}
+	return (a-'0')<<6 | (b-'0')<<3 | (c - '0'), true
 }

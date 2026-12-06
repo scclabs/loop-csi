@@ -119,25 +119,35 @@ func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 // configuration. On IBM Storage Scale (GPFS), opening a loop backing file
 // with O_DIRECT triggers a kernel panic in mmfs26, so dio=true is refused.
 func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
-	flags := unix.O_RDWR | unix.O_CLOEXEC
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	if readOnly {
-		flags = unix.O_RDONLY | unix.O_CLOEXEC
+		flags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	}
+	var f *os.File
+	var err error
 	if dio {
-		if isGPFS, err := isGPFSPath(path); err == nil && isGPFS {
+		if isGPFS, gpfsErr := isGPFSPath(path); gpfsErr == nil && isGPFS {
 			return nil, fmt.Errorf("%s: %w", path, ErrGPFSDirectIOUnsafe)
 		}
-		f, err := os.OpenFile(path, flags|unix.O_DIRECT, 0)
-		if err == nil {
-			return f, nil
-		}
-		if !errors.Is(err, unix.EINVAL) {
+		f, err = os.OpenFile(path, flags|unix.O_DIRECT, 0)
+		if err != nil && !errors.Is(err, unix.EINVAL) {
 			return nil, fmt.Errorf("open %s: %w", path, err)
 		}
 	}
-	f, err := os.OpenFile(path, flags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+	if f == nil {
+		f, err = os.OpenFile(path, flags, 0)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+	}
+	st, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat %s: %w", path, statErr)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("backing path %s is not a regular file", path)
 	}
 	return f, nil
 }
@@ -192,20 +202,32 @@ func getFree() (int, error) {
 // openLoop opens /dev/loopN, creating the node when the plugin's /dev view
 // lacks it (devtmpfs inside a container does not always follow the host).
 func openLoop(num int, readOnly bool) (*os.File, error) {
+	if num < 0 {
+		return nil, fmt.Errorf("invalid loop device number %d", num)
+	}
 	path := fmt.Sprintf("/dev/loop%d", num)
 	flags := os.O_RDWR
 	if readOnly {
 		flags = os.O_RDONLY
 	}
-	f, err := os.OpenFile(path, flags|unix.O_CLOEXEC, 0)
+	f, err := os.OpenFile(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		if mkErr := unix.Mknod(path, unix.S_IFBLK|0o660, int(unix.Mkdev(loopMajor, uint32(num)))); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return nil, fmt.Errorf("mknod %s: %w", path, mkErr)
 		}
-		f, err = os.OpenFile(path, flags|unix.O_CLOEXEC, 0)
+		f, err = os.OpenFile(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("fstat %s: %w", path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != unix.Mkdev(loopMajor, uint32(num)) {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is not loop block device %d:%d", path, loopMajor, num)
 	}
 	return f, nil
 }
@@ -271,11 +293,31 @@ func setFileName(info *unix.LoopInfo64, name string) {
 	info.File_name[n] = 0
 }
 
+func openLoopDeviceRO(devPath string) (*os.File, error) {
+	if !IsLoopDevicePath(devPath) {
+		return nil, fmt.Errorf("invalid loop device path %q", devPath)
+	}
+	f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("fstat %s: %w", devPath, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK || unix.Major(st.Rdev) != loopMajor {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is not a loop block device", devPath)
+	}
+	return f, nil
+}
+
 // Detach releases a loop device. A device that is still mounted is only
 // marked for autoclear by the kernel and goes away at unmount; a device that
 // is already gone is not an error.
 func Detach(devPath string) error {
-	f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC, 0)
+	f, err := openLoopDeviceRO(devPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -292,7 +334,7 @@ func Detach(devPath string) error {
 
 // SetCapacity makes the device pick up a grown backing file.
 func SetCapacity(devPath string) error {
-	f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC, 0)
+	f, err := openLoopDeviceRO(devPath)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devPath, err)
 	}
@@ -303,21 +345,50 @@ func SetCapacity(devPath string) error {
 	return nil
 }
 
+// IsBackingFile reports in O(1) whether devPath is currently bound to the same
+// inode as imagePath.
+func IsBackingFile(devPath, imagePath string) (bool, error) {
+	var imgSt unix.Stat_t
+	if err := unix.Lstat(imagePath, &imgSt); err != nil {
+		return false, err
+	}
+	f, err := openLoopDeviceRO(devPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	info, err := unix.IoctlLoopGetStatus64(int(f.Fd()))
+	_ = f.Close()
+	if err != nil {
+		if errors.Is(err, unix.ENXIO) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.Device == imgSt.Dev && info.Inode == imgSt.Ino, nil
+}
+
 // FindByBackingFile lists the loop devices whose backing file is the same
 // inode as path. Matching is by device and inode number, not by name, so it
 // works across mount namespaces and bind mounts.
 func FindByBackingFile(path string) ([]Device, error) {
 	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	if err := unix.Lstat(path, &st); err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
-	entries, err := os.ReadDir("/sys/block")
+	dir, err := os.Open("/sys/block")
+	if err != nil {
+		return nil, fmt.Errorf("list /sys/block: %w", err)
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
 	if err != nil {
 		return nil, fmt.Errorf("list /sys/block: %w", err)
 	}
 	var out []Device
-	for _, e := range entries {
-		name := e.Name()
+	for _, name := range names {
 		if !strings.HasPrefix(name, "loop") {
 			continue
 		}
@@ -329,7 +400,7 @@ func FindByBackingFile(path string) ([]Device, error) {
 			continue // unbound
 		}
 		devPath := "/dev/" + name
-		f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC, 0)
+		f, err := openLoopDeviceRO(devPath)
 		if err != nil {
 			continue
 		}

@@ -1,0 +1,67 @@
+//go:build darwin
+
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"errors"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	darwinSeekHole = 3
+	darwinSeekData = 4
+)
+
+func reflink(_, _ *os.File) error { return errReflinkUnsupported }
+
+func sparseCopy(out, in *os.File) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(in.Fd()), &st); err != nil {
+		return err
+	}
+	size := st.Size
+	if err := out.Truncate(size); err != nil {
+		return err
+	}
+	firstHole, err := unix.Seek(int(in.Fd()), 0, darwinSeekHole)
+	if err != nil || (firstHole >= size && st.Blocks*512 < size*9/10) {
+		return copyRangeSkippingZeros(out, in, 0, size)
+	}
+	off := int64(0)
+	for off < size {
+		data, err := unix.Seek(int(in.Fd()), off, darwinSeekData)
+		if errors.Is(err, unix.ENXIO) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		hole, err := unix.Seek(int(in.Fd()), data, darwinSeekHole)
+		if err != nil {
+			return err
+		}
+		if err := copyRangeSkippingZeros(out, in, data, hole); err != nil {
+			return err
+		}
+		off = hole
+	}
+	return nil
+}

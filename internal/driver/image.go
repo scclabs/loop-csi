@@ -25,20 +25,44 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"sync"
+	"time"
 )
+
+// DefaultExecTimeout bounds external e2fsprogs invocations when the caller
+// context has no deadline.
+const DefaultExecTimeout = 5 * time.Minute
+
+var allowedCommands = map[string]struct{}{
+	"mkfs.ext4": {},
+	"e2fsck":    {},
+	"resize2fs": {},
+}
 
 // Runner executes e2fsprogs. Tests replace it.
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// ExecRunner runs commands from PATH.
+// ExecRunner runs allowlisted e2fsprogs commands from PATH with bounded
+// timeouts.
 type ExecRunner struct{}
 
 // Run executes name and returns its combined output.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if _, ok := allowedCommands[name]; !ok {
+		return nil, fmt.Errorf("command %q is not allowlisted", name)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultExecTimeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("%s %v: %w: %s", name, args, err, bytes.TrimSpace(out))
 	}
@@ -80,21 +104,22 @@ func (s Superblock) Size() int64 { return int64(s.BlockSize * s.BlocksCount) }
 // errNoExt4 means the file does not start with an ext4 superblock.
 var errNoExt4 = errors.New("no ext4 superblock")
 
-// readSuperblock parses the primary superblock of an image or device.
+// readSuperblock parses the primary superblock of an image without following
+// symlinks.
 func readSuperblock(path string) (Superblock, error) {
-	f, err := os.Open(path)
+	f, err := openNoFollowRegular(path, os.O_RDONLY)
 	if err != nil {
 		return Superblock{}, err
 	}
 	defer func() { _ = f.Close() }()
-	buf := make([]byte, sbSize)
-	if _, err := f.ReadAt(buf, sbOffset); err != nil {
+	var buf [sbSize]byte
+	if _, err := f.ReadAt(buf[:], sbOffset); err != nil {
 		if errors.Is(err, io.EOF) {
 			return Superblock{}, errNoExt4
 		}
 		return Superblock{}, fmt.Errorf("read superblock of %s: %w", path, err)
 	}
-	return parseSuperblock(buf)
+	return parseSuperblock(buf[:])
 }
 
 func parseSuperblock(buf []byte) (Superblock, error) {
@@ -139,11 +164,17 @@ func createImage(ctx context.Context, run Runner, path string, size int64, mmp b
 	} else if !errors.Is(err, errNoExt4) && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tmp := path + ".creating"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".creating-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if err := f.Truncate(size); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("truncate %s: %w", tmp, err)
@@ -157,34 +188,43 @@ func createImage(ctx context.Context, run Runner, path string, size int64, mmp b
 		features += ",mmp"
 		ext += ",mmp_update_interval=" + strconv.Itoa(mmpUpdateInterval)
 	}
-	if _, err := run.Run(ctx, "mkfs.ext4", "-F", "-q", "-b", "4096", "-m", "0", "-O", features, "-E", ext, tmp); err != nil {
-		_ = os.Remove(tmp)
+	if _, err := run.Run(ctx, "mkfs.ext4", "-F", "-q", "-b", "4096", "-m", "0", "-O", features, "-E", ext, "--", tmp); err != nil {
 		return err
 	}
 	if err := syncPath(tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
-// growImage extends an image file to at least size. The filesystem inside
-// is grown by the node plugin (resize2fs) on the next publish or expand.
+// growImage extends an image file to at least size using a single fd to avoid
+// symlink/TOCTOU races. The filesystem inside is grown by the node plugin
+// (resize2fs) on the next publish or expand.
 func growImage(path string, size int64) error {
-	st, err := os.Stat(path)
+	f, err := openNoFollowRegular(path, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	if st.Size() >= size {
 		return nil
 	}
-	if err := os.Truncate(path, size); err != nil {
+	if err := f.Truncate(size); err != nil {
 		return fmt.Errorf("grow %s to %d: %w", path, size, err)
 	}
 	return nil
 }
 
 func syncPath(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := openNoFollowRegular(path, os.O_RDWR)
 	if err != nil {
 		return err
 	}
@@ -209,16 +249,16 @@ var errReflinkUnsupported = errors.New("reflink is not supported by this filesys
 // copyImage copies src to dst through a temporary file that is renamed into
 // place, so dst either does not exist or is complete.
 func copyImage(src, dst string, strategy SnapshotStrategy) (CopyMethod, error) {
-	in, err := os.Open(src)
+	in, err := openNoFollowRegular(src, os.O_RDONLY)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
-	tmp := dst + ".copying"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".copying-*")
 	if err != nil {
 		return "", err
 	}
+	tmp := out.Name()
 	fail := func(err error) (CopyMethod, error) {
 		_ = out.Close()
 		_ = os.Remove(tmp)
@@ -257,10 +297,23 @@ func copyImage(src, dst string, strategy SnapshotStrategy) (CopyMethod, error) {
 
 const copyChunk = 1 << 20
 
+// zeroChunk is a read-only 1 MiB zero block in .bss used with SIMD bytes.Equal.
+var zeroChunk [copyChunk]byte
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, copyChunk)
+		return &b
+	},
+}
+
 // copyRangeSkippingZeros copies [off, end) from in to out with pread/pwrite,
 // leaving all-zero chunks as holes in out. out must already have its final
 // size so skipped chunks read back as zeros.
-func copyRangeSkippingZeros(out, in *os.File, off, end int64, buf []byte) error {
+func copyRangeSkippingZeros(out, in *os.File, off, end int64) error {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer copyBufPool.Put(bufPtr)
 	for off < end {
 		n := min(int64(len(buf)), end-off)
 		chunk := buf[:n]
@@ -278,16 +331,5 @@ func copyRangeSkippingZeros(out, in *os.File, off, end int64, buf []byte) error 
 }
 
 func isZero(b []byte) bool {
-	for len(b) >= 8 {
-		if binary.LittleEndian.Uint64(b) != 0 {
-			return false
-		}
-		b = b[8:]
-	}
-	for _, c := range b {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
+	return bytes.Equal(b, zeroChunk[:len(b)])
 }

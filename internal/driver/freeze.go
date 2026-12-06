@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -32,7 +33,7 @@ import (
 const (
 	// freezeReqName and freezeAckName coordinate host-side FIFREEZE/FITHAW
 	// between the CSI controller and the lease-holding node plugin over the
-	// shared volume directory (the same channel used by lease.json).
+	// shared volume directory (the same channel used by disk.img.lease).
 	freezeReqName = "freeze.req"
 	freezeAckName = "freeze.ack"
 
@@ -68,16 +69,24 @@ func newFreezeID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func readFreezeReq(path string) (*freezeRequest, error) {
-	b, err := os.ReadFile(path)
+func readFreezeReqBuf(path string, buf []byte) (*freezeRequest, error) {
+	f, err := openNoFollowRegular(path, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	n, err := io.ReadFull(f, buf)
+	_ = f.Close()
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if n == len(buf) {
+		return nil, fmt.Errorf("freeze request %s exceeds %d bytes", path, len(buf))
+	}
 	var req freezeRequest
-	if err := json.Unmarshal(b, &req); err != nil {
+	if err := json.Unmarshal(buf[:n], &req); err != nil {
 		return nil, err
 	}
 	if req.ID == "" {
@@ -87,7 +96,7 @@ func readFreezeReq(path string) (*freezeRequest, error) {
 }
 
 func readFreezeAck(path string) (*freezeAck, error) {
-	b, err := os.ReadFile(path)
+	b, err := readFileNoFollow(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -193,17 +202,24 @@ type freezeWatcher struct {
 	frozenAt   time.Time
 	maxHold    time.Duration
 	lastSeenID string
+	reqPath    string
+	ackPath    string
+	buf        [512]byte
 }
 
 // pollFreeze runs on each freeze-poll tick of a read-write volume's heartbeat
 // goroutine. It freezes v.Mount when a new freeze.req appears and always thaws
 // once the request disappears, changes ID, or reaches its safety timeout.
 func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
-	volDir := filepath.Dir(v.Lease)
-	reqPath := freezeReqPath(volDir)
-	ackPath := freezeAckPath(volDir)
+	if w.reqPath == "" {
+		volDir := filepath.Dir(v.Lease)
+		w.reqPath = freezeReqPath(volDir)
+		w.ackPath = freezeAckPath(volDir)
+	}
+	reqPath := w.reqPath
+	ackPath := w.ackPath
 
-	req, err := readFreezeReq(reqPath)
+	req, err := readFreezeReqBuf(reqPath, w.buf[:])
 	if err != nil {
 		return
 	}
@@ -238,9 +254,8 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 	ack := freezeAck{ID: req.ID, Node: n.NodeID}
 	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
 		if errors.Is(freezeErr, syscall.EBUSY) {
-			// An external caller (e.g. a legacy pre-NRI workload container)
-			// already holds FIFREEZE on the mount; acknowledge frozen without
-			// taking ownership of FITHAW.
+			// An external caller already holds FIFREEZE on the mount;
+			// acknowledge frozen without taking ownership of FITHAW.
 			ack.AlreadyFrozen = true
 			n.Log.Info("Volume already frozen externally; skipping node-managed thaw", "volumeID", v.VolumeID, "freezeID", req.ID)
 		} else {
@@ -266,6 +281,10 @@ func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
 	if err := n.Host.Thaw(v.Mount); err != nil {
 		n.Log.Error(err, "Failed to thaw volume on shutdown", "volumeID", v.VolumeID, "freezeID", w.id)
 	}
-	_ = os.Remove(freezeAckPath(filepath.Dir(v.Lease)))
+	ackPath := w.ackPath
+	if ackPath == "" {
+		ackPath = freezeAckPath(filepath.Dir(v.Lease))
+	}
+	_ = os.Remove(ackPath)
 	w.id = ""
 }

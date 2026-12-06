@@ -90,7 +90,7 @@ type nodeVolume struct {
 	TrimMinLength uint64   `json:"trimMinLength,omitempty"`
 
 	acquired  time.Time
-	heartbeat *heartbeat
+	heartbeat atomic.Pointer[heartbeat]
 }
 
 // heartbeat renews the lease of one read-write volume.
@@ -140,10 +140,12 @@ type NodeServer struct {
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
 
-	bootID  string
-	volLock keyedMutex
-	mu      sync.Mutex
-	vols    map[string]*nodeVolume
+	bootID     string
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	volLock    stripedMutex
+	mu         sync.RWMutex
+	vols       map[VolumeID]*nodeVolume
 }
 
 func (n *NodeServer) now() time.Time {
@@ -176,8 +178,12 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	if n.Runner == nil {
 		n.Runner = ExecRunner{}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	n.stopCtx, n.stopCancel = context.WithCancel(ctx)
 	n.bootID = readBootID()
-	n.vols = map[string]*nodeVolume{}
+	n.vols = map[VolumeID]*nodeVolume{}
 	for _, d := range []string{"state", "mounts"} {
 		if err := os.MkdirAll(filepath.Join(n.StateDir, d), 0o700); err != nil {
 			return err
@@ -195,8 +201,27 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	return nil
 }
 
+// Close stops background heartbeat and freeze-watcher goroutines cleanly
+// without removing on-disk leases or unmounting published volumes.
+func (n *NodeServer) Close() {
+	if n.stopCancel != nil {
+		n.stopCancel()
+	}
+	n.mu.RLock()
+	hbs := make([]*heartbeat, 0, len(n.vols))
+	for _, v := range n.vols {
+		if hb := v.heartbeat.Load(); hb != nil {
+			hbs = append(hbs, hb)
+		}
+	}
+	n.mu.RUnlock()
+	for _, hb := range hbs {
+		hb.stop()
+	}
+}
+
 func (n *NodeServer) recover(_ context.Context, file string) error {
-	b, err := os.ReadFile(file)
+	b, err := readFileNoFollow(file)
 	if err != nil {
 		return err
 	}
@@ -237,7 +262,7 @@ func (n *NodeServer) recover(_ context.Context, file string) error {
 		}
 	case ModeRaw:
 		if len(live) > 0 {
-			if err := n.holdRawLock(&v); err != nil {
+			if err := n.holdRawLock(&v, true); err != nil {
 				// Keep serving: the reader is already running, and a
 				// conflicting writer is caught by its own lease and MMP checks.
 				log.Error(err, "Could not re-acquire the shared lock of a raw volume")
@@ -257,7 +282,7 @@ func (n *NodeServer) recover(_ context.Context, file string) error {
 		n.startHeartbeat(&v)
 	}
 	log.Info("Recovered volume", "device", v.Device, "targets", len(live))
-	n.vols[v.VolumeID] = &v
+	n.put(id, &v)
 	return n.save(id, &v)
 }
 
@@ -271,21 +296,21 @@ func (n *NodeServer) save(id VolumeID, v *nodeVolume) error {
 
 func (n *NodeServer) forget(id VolumeID) {
 	n.mu.Lock()
-	delete(n.vols, id.String())
+	delete(n.vols, id)
 	n.mu.Unlock()
 	_ = os.Remove(n.stateFile(id))
 }
 
 func (n *NodeServer) get(id VolumeID) *nodeVolume {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.vols[id.String()]
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.vols[id]
 }
 
-func (n *NodeServer) put(v *nodeVolume) {
+func (n *NodeServer) put(id VolumeID, v *nodeVolume) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.vols[v.VolumeID] = v
+	n.vols[id] = v
 }
 
 // NodeGetInfo reports the node name as node ID.
@@ -316,9 +341,9 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	target := req.GetTargetPath()
-	if target == "" || !filepath.IsAbs(target) {
-		return nil, status.Error(codes.InvalidArgument, "target_path must be an absolute path")
+	target, err := validateTargetPath(req.GetTargetPath())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := validateCapability(req.GetVolumeCapability()); err != nil {
 		return nil, err
@@ -332,8 +357,8 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	unlock := n.volLock.Lock(id.String())
-	defer unlock()
+	tok := n.volLock.lockVol(id)
+	defer n.volLock.unlock(tok)
 	log := n.Log.WithValues("volumeID", id.String(), "target", target)
 
 	readOnly := req.GetReadonly() ||
@@ -363,6 +388,9 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// empty directory; refuse before creating anything there.
 	if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if err := ensurePoolPathSafe(pool.Path, imagePath(pool, id.Name)); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if err := os.MkdirAll(target, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create target: %v", err)
@@ -537,7 +565,7 @@ func (n *NodeServer) finishPublish(id VolumeID, v *nodeVolume, target string, re
 		cleanupMount()
 		return status.Errorf(codes.Internal, "save state: %v", err)
 	}
-	n.put(v)
+	n.put(id, v)
 	return nil
 }
 
@@ -548,10 +576,10 @@ func (n *NodeServer) publishRaw(id VolumeID, pool Pool, target string) (*nodeVol
 		Image:    imagePath(pool, id.Name),
 		Lease:    leasePath(pool, id.Name),
 	}
-	if err := n.holdRawLock(v); err != nil {
+	if err := n.holdRawLock(v, false); err != nil {
 		return nil, err
 	}
-	release := func() { n.detachLoops(v.Image, n.Log.WithValues("volumeID", id.String())) }
+	release := func() { n.releaseLoops(v, n.Log.WithValues("volumeID", id.String())) }
 	if err := n.Host.BindMount(volumeDir(pool, id.Name), target, true); err != nil {
 		release()
 		return nil, status.Error(codes.Internal, err.Error())
@@ -562,18 +590,22 @@ func (n *NodeServer) publishRaw(id VolumeID, pool Pool, target string) (*nodeVol
 		release()
 		return nil, status.Errorf(codes.Internal, "save state: %v", err)
 	}
-	n.put(v)
+	n.put(id, v)
 	return v, nil
 }
 
 // holdRawLock takes the shared lock of a raw publish and hands it to a
 // read-only loop device that stays bound (no autoclear) and is never
 // mounted, so the lock outlives this process until teardown detaches the
-// device. A device that already holds the image is reused.
-func (n *NodeServer) holdRawLock(v *nodeVolume) error {
-	if loops, err := n.Host.FindLoops(v.Image); err == nil && len(loops) > 0 {
-		v.Device = loops[0].Path
-		return nil
+// device. During recovery, an existing shared-locked loop device is reused.
+func (n *NodeServer) holdRawLock(v *nodeVolume, reuseExisting bool) error {
+	if reuseExisting {
+		if loops, err := n.Host.FindLoops(v.Image); err == nil && len(loops) > 0 {
+			if held, excl, pErr := probeLock(v.Image); pErr == nil && held && !excl {
+				v.Device = loops[0].Path
+				return nil
+			}
+		}
 	}
 	id, err := ParseVolumeID(v.VolumeID)
 	if err != nil {
@@ -681,15 +713,21 @@ func (n *NodeServer) publishReadWrite(ctx context.Context, id VolumeID, pool Poo
 // filesystem: after an offline ControllerExpandVolume, or for a volume
 // restored from a smaller snapshot.
 func (n *NodeServer) growFilesystem(ctx context.Context, v *nodeVolume, sb Superblock) error {
-	st, err := os.Stat(v.Image)
+	st, err := os.Lstat(v.Image)
 	if err != nil {
 		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: %w", v.Image, ErrSymlink)
 	}
 	if st.Size() <= sb.Size() {
 		return nil
 	}
+	if !loopdev.IsLoopDevicePath(v.Device) {
+		return fmt.Errorf("invalid loop device %q", v.Device)
+	}
 	n.Log.Info("Growing filesystem to image size", "volumeID", v.VolumeID, "from", sb.Size(), "to", st.Size())
-	_, err = n.Runner.Run(ctx, "resize2fs", v.Device)
+	_, err = n.Runner.Run(ctx, "resize2fs", "--", v.Device)
 	return err
 }
 
@@ -697,7 +735,7 @@ func (n *NodeServer) growFilesystem(ctx context.Context, v *nodeVolume, sb Super
 // mean the filesystem is consistent now.
 func (n *NodeServer) fsck(ctx context.Context, img string) error {
 	n.Log.Info("Running e2fsck -p on an image with recorded errors", "image", img)
-	_, err := n.Runner.Run(ctx, "e2fsck", "-p", img)
+	_, err := n.Runner.Run(ctx, "e2fsck", "-p", "--", img)
 	if code := exitCode(err); code > 0 && code < 4 {
 		return nil
 	}
@@ -726,21 +764,29 @@ func (n *NodeServer) lease(v *nodeVolume, now time.Time) *Lease {
 }
 
 func (n *NodeServer) startHeartbeat(v *nodeVolume) {
-	ctx, cancel := context.WithCancel(context.Background())
+	baseCtx := n.stopCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
 	hb := &heartbeat{cancel: cancel, done: make(chan struct{})}
 	hb.renewed.Store(n.now().UnixNano())
-	v.heartbeat = hb
+	v.heartbeat.Store(hb)
 	freezeInterval := n.FreezePollInterval
 	if freezeInterval <= 0 {
 		freezeInterval = DefaultFreezePollInterval
 	}
+	volDir := filepath.Dir(v.Lease)
 	go func() {
 		defer close(hb.done)
 		t := time.NewTicker(n.LeaseInterval)
 		defer t.Stop()
 		ft := time.NewTicker(freezeInterval)
 		defer ft.Stop()
-		var fw freezeWatcher
+		fw := freezeWatcher{
+			reqPath: freezeReqPath(volDir),
+			ackPath: freezeAckPath(volDir),
+		}
 		defer n.thawActive(v, &fw)
 		for {
 			select {
@@ -767,12 +813,12 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	target := req.GetTargetPath()
-	if target == "" {
-		return nil, status.Error(codes.InvalidArgument, "target_path is required")
+	target, err := validateTargetPath(req.GetTargetPath())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	unlock := n.volLock.Lock(id.String())
-	defer unlock()
+	tok := n.volLock.lockVol(id)
+	defer n.volLock.unlock(tok)
 
 	if err := n.Host.Unmount(target); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -807,7 +853,7 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 	rw := v.Mode == ModeReadWrite
 	if v.Mode != ModeRaw {
 		if rw {
-			v.heartbeat.stop()
+			v.heartbeat.Load().stop()
 			// A freeze helper killed with SIGKILL leaves the filesystem
 			// frozen, and unmounting a frozen filesystem blocks; thaw
 			// defensively.
@@ -835,7 +881,7 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 	// never autoclears. Detach whatever is still bound to this exact image
 	// (matched by inode, so a device number reused by another volume is
 	// never touched).
-	n.detachLoops(v.Image, log)
+	n.releaseLoops(v, log)
 	if rw {
 		// The loop device drops its reference to the image asynchronously:
 		// the last fput of a file held by a kernel worker is deferred. Wait
@@ -873,10 +919,27 @@ func waitWriteLockReleased(image string, timeout time.Duration) bool {
 	}
 }
 
-func (n *NodeServer) detachLoops(image string, log logr.Logger) {
-	loops, err := n.Host.FindLoops(image)
+// releaseLoops detaches any loop device bound to v.Image, checking v.Device in
+// O(1) before falling back to a full /sys/block scan.
+func (n *NodeServer) releaseLoops(v *nodeVolume, log logr.Logger) {
+	if v.Device != "" {
+		matched, err := n.Host.LoopMatches(v.Device, v.Image)
+		if err == nil {
+			if !matched {
+				return
+			}
+			if v.Mode == ModeRaw {
+				if err := n.Host.Detach(v.Device); err != nil {
+					log.Error(err, "Detach failed", "device", v.Device)
+				} else {
+					return
+				}
+			}
+		}
+	}
+	loops, err := n.Host.FindLoops(v.Image)
 	if err != nil {
-		log.Error(err, "Listing loop devices failed", "image", image)
+		log.Error(err, "Listing loop devices failed", "image", v.Image)
 		return
 	}
 	for _, d := range loops {
@@ -893,15 +956,18 @@ func (n *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVo
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	unlock := n.volLock.Lock(id.String())
-	defer unlock()
+	tok := n.volLock.lockVol(id)
+	defer n.volLock.unlock(tok)
 	v := n.get(id)
 	if v == nil {
 		return nil, status.Errorf(codes.NotFound, "volume %s is not published on this node", id)
 	}
-	st, err := os.Stat(v.Image)
+	st, err := os.Lstat(v.Image)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, status.Errorf(codes.Internal, "image %s: %v", v.Image, ErrSymlink)
 	}
 	if v.Mode == ModeRaw || v.Mode == ModeReadOnlyMount {
 		return &csi.NodeExpandVolumeResponse{CapacityBytes: st.Size()}, nil
@@ -910,18 +976,27 @@ func (n *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVo
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	if !loopdev.IsLoopDevicePath(dev) {
+		return nil, status.Errorf(codes.Internal, "invalid loop device %q", dev)
+	}
 	if err := n.Host.SetCapacity(dev); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if _, err := n.Runner.Run(ctx, "resize2fs", dev); err != nil {
+	if _, err := n.Runner.Run(ctx, "resize2fs", "--", dev); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	n.Log.Info("Expanded volume", "volumeID", id.String(), "bytes", st.Size())
 	return &csi.NodeExpandVolumeResponse{CapacityBytes: st.Size()}, nil
 }
 
-// liveDevice returns the loop device currently backing the volume.
+// liveDevice returns the loop device currently backing the volume, checking
+// v.Device in O(1) first before scanning /sys/block.
 func (n *NodeServer) liveDevice(v *nodeVolume) (string, error) {
+	if v.Device != "" {
+		if matched, err := n.Host.LoopMatches(v.Device, v.Image); err == nil && matched {
+			return v.Device, nil
+		}
+	}
 	loops, err := n.Host.FindLoops(v.Image)
 	if err != nil {
 		return "", err
@@ -943,7 +1018,10 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	path := req.GetVolumePath()
+	path, err := validateTargetPath(req.GetVolumePath())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	ms, err := n.Host.MountState(path)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -970,7 +1048,7 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 	if v != nil && v.Mode == ModeReadWrite {
 		if ms.ReadOnly {
 			cond = &csi.VolumeCondition{Abnormal: true, Message: "the filesystem was remounted read-only after an error; restart the workload so e2fsck can run on the next publish"}
-		} else if age := v.heartbeat.age(n.now()); age > n.LeaseTTL {
+		} else if age := v.heartbeat.Load().age(n.now()); age > n.LeaseTTL {
 			cond = &csi.VolumeCondition{Abnormal: true, Message: fmt.Sprintf(
 				"the lease has not been renewed for %s (TTL %s); the shared filesystem may be unreachable from this node", age.Round(time.Second), n.LeaseTTL)}
 		}
@@ -986,9 +1064,12 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 
 // imageUsage reports an image's size and allocated bytes.
 func imageUsage(img string) (*csi.VolumeUsage, error) {
-	st, err := os.Stat(img)
+	st, err := os.Lstat(img)
 	if err != nil {
 		return nil, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s: %w", img, ErrSymlink)
 	}
 	var used int64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
@@ -1019,39 +1100,4 @@ func validateCapability(c *csi.VolumeCapability) error {
 		return nil
 	}
 	return status.Errorf(codes.InvalidArgument, "access mode %s is not supported: an ext4 image has a single writer", c.GetAccessMode().GetMode())
-}
-
-// keyedMutex serialises operations per volume.
-type keyedMutex struct {
-	mu    sync.Mutex
-	locks map[string]*keyedEntry
-}
-
-type keyedEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-func (k *keyedMutex) Lock(key string) func() {
-	k.mu.Lock()
-	if k.locks == nil {
-		k.locks = map[string]*keyedEntry{}
-	}
-	e := k.locks[key]
-	if e == nil {
-		e = &keyedEntry{}
-		k.locks[key] = e
-	}
-	e.refs++
-	k.mu.Unlock()
-	e.mu.Lock()
-	return func() {
-		e.mu.Unlock()
-		k.mu.Lock()
-		e.refs--
-		if e.refs == 0 {
-			delete(k.locks, key)
-		}
-		k.mu.Unlock()
-	}
 }

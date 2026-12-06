@@ -54,7 +54,7 @@ func lockFile(f *os.File, exclusive bool) error {
 // probeLock reports whether any other open file description holds a lock on
 // path, and whether that lock is exclusive.
 func probeLock(path string) (held, exclusive bool, err error) {
-	f, err := os.Open(path)
+	f, err := openNoFollowRegular(path, os.O_RDONLY)
 	if err != nil {
 		return false, false, err
 	}

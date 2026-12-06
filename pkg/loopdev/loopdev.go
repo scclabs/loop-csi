@@ -107,6 +107,20 @@ var ErrDirectIOUnavailable = errors.New("the kernel did not enable direct I/O on
 // mmfs26 (dioRdWr) when O_DIRECT is enabled.
 var ErrGPFSDirectIOUnsafe = errors.New("direct I/O on a loop device over GPFS is unsafe (triggers mmfs26 dioRdWr NULL dereference)")
 
+// IsLoopDevicePath reports whether devPath has the canonical form /dev/loopN.
+func IsLoopDevicePath(devPath string) bool {
+	const prefix = "/dev/loop"
+	if len(devPath) <= len(prefix) || devPath[:len(prefix)] != prefix {
+		return false
+	}
+	for i := len(prefix); i < len(devPath); i++ {
+		if devPath[i] < '0' || devPath[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // validateGPFSDirectIOMode enforces the GPFS safety invariant: never attach a
 // loop device with O_DIRECT or LO_FLAGS_DIRECT_IO on a GPFS backing file.
 func validateGPFSDirectIOMode(hasODirect bool, mode DirectIOMode) error {

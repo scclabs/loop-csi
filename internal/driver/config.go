@@ -38,7 +38,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -66,8 +65,9 @@ const (
 	MinVolumeSize int64 = 1 << 30
 	sizeAlign     int64 = 1 << 20
 
-	maxIDLength   = 128
-	maxNameLength = 90
+	maxIDLength    = 128
+	maxNameLength  = 90
+	maxPoolNameLen = 32
 )
 
 // StorageClass and VolumeSnapshotClass parameters.
@@ -82,10 +82,26 @@ const (
 	ParamAllowLiveCopy    = "allowLiveCopy"
 )
 
-var (
-	poolNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$`)
-	nameRE     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
-)
+func isLowerAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isValidPoolName(name string) bool {
+	n := len(name)
+	if n == 0 || n > maxPoolNameLen {
+		return false
+	}
+	if !isLowerAlnum(name[0]) || !isLowerAlnum(name[n-1]) {
+		return false
+	}
+	for i := 1; i < n-1; i++ {
+		c := name[i]
+		if !isLowerAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 // Pool is one shared-filesystem directory volumes are created in.
 type Pool struct {
@@ -99,10 +115,10 @@ func ParsePool(raw string) (Pool, error) {
 	if !ok {
 		return Pool{}, fmt.Errorf("pool %q must be name=/absolute/path", raw)
 	}
-	if !poolNameRE.MatchString(name) {
+	if !isValidPoolName(name) {
 		return Pool{}, fmt.Errorf("pool name %q must be 1-32 lowercase alphanumerics or '-'", name)
 	}
-	if !filepath.IsAbs(path) {
+	if path == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
 		return Pool{}, fmt.Errorf("pool %q path %q must be absolute", name, path)
 	}
 	return Pool{Name: name, Path: filepath.Clean(path)}, nil
@@ -187,11 +203,23 @@ func CheckPool(p Pool, allowUnshared bool) error {
 // ValidateName checks a volume or snapshot name chosen by the CO. Names are
 // used as directory names on the shared filesystem.
 func ValidateName(name string) error {
-	if len(name) == 0 || len(name) > maxNameLength {
+	n := len(name)
+	if n == 0 || n > maxNameLength {
 		return fmt.Errorf("name %q must be 1-%d characters", name, maxNameLength)
 	}
-	if !nameRE.MatchString(name) {
+	if !isLowerAlnum(name[0]) || !isLowerAlnum(name[n-1]) {
 		return fmt.Errorf("name %q must be lowercase alphanumerics, '-' or '.'", name)
+	}
+	var prev byte
+	for i := 1; i < n-1; i++ {
+		c := name[i]
+		if !isLowerAlnum(c) && c != '-' && c != '.' {
+			return fmt.Errorf("name %q must be lowercase alphanumerics, '-' or '.'", name)
+		}
+		if c == '.' && prev == '.' {
+			return fmt.Errorf("name %q must not contain '..'", name)
+		}
+		prev = c
 	}
 	return nil
 }
@@ -210,7 +238,7 @@ func (v VolumeID) Key() string { return v.Pool + "_" + v.Name }
 // ParseVolumeID parses <pool>/<name>.
 func ParseVolumeID(raw string) (VolumeID, error) {
 	pool, name, ok := strings.Cut(raw, "/")
-	if !ok || !poolNameRE.MatchString(pool) || ValidateName(name) != nil {
+	if !ok || !isValidPoolName(pool) || ValidateName(name) != nil {
 		return VolumeID{}, fmt.Errorf("volume id %q is not <pool>/<name>", raw)
 	}
 	return VolumeID{Pool: pool, Name: name}, nil
@@ -242,20 +270,27 @@ func (s SnapshotID) String() string {
 	return s.Pool + "/" + string(SnapshotFile) + "/" + s.Name
 }
 
-// ParseSnapshotID parses a snapshot handle.
+// ParseSnapshotID parses a snapshot handle without slice allocations.
 func ParseSnapshotID(raw string) (SnapshotID, error) {
-	parts := strings.Split(raw, "/")
-	bad := fmt.Errorf("snapshot id %q is not <pool>/snap/<name> or <pool>/snapdir/<volume>/<name>", raw)
-	if len(parts) < 3 || !poolNameRE.MatchString(parts[0]) {
-		return SnapshotID{}, bad
+	pool, rest, ok := strings.Cut(raw, "/")
+	if !ok || !isValidPoolName(pool) {
+		return SnapshotID{}, fmt.Errorf("snapshot id %q is not <pool>/snap/<name> or <pool>/snapdir/<volume>/<name>", raw)
 	}
-	switch {
-	case parts[1] == string(SnapshotFile) && len(parts) == 3 && ValidateName(parts[2]) == nil:
-		return SnapshotID{Pool: parts[0], Kind: SnapshotFile, Name: parts[2]}, nil
-	case parts[1] == string(SnapshotCephDir) && len(parts) == 4 && ValidateName(parts[2]) == nil && ValidateName(parts[3]) == nil:
-		return SnapshotID{Pool: parts[0], Kind: SnapshotCephDir, Volume: parts[2], Name: parts[3]}, nil
+	kind, rest2, ok := strings.Cut(rest, "/")
+	if ok {
+		switch SnapshotKind(kind) {
+		case SnapshotFile:
+			if ValidateName(rest2) == nil {
+				return SnapshotID{Pool: pool, Kind: SnapshotFile, Name: rest2}, nil
+			}
+		case SnapshotCephDir:
+			vol, name, hasVol := strings.Cut(rest2, "/")
+			if hasVol && ValidateName(vol) == nil && ValidateName(name) == nil {
+				return SnapshotID{Pool: pool, Kind: SnapshotCephDir, Volume: vol, Name: name}, nil
+			}
+		}
 	}
-	return SnapshotID{}, bad
+	return SnapshotID{}, fmt.Errorf("snapshot id %q is not <pool>/snap/<name> or <pool>/snapdir/<volume>/<name>", raw)
 }
 
 // Paths of a volume inside its pool.
@@ -430,8 +465,8 @@ func (p VolumeParams) Context() map[string]string {
 type SnapshotParams struct {
 	Strategy SnapshotStrategy
 	// AllowLiveCopy permits a non-atomic copy of an image that is mounted
-	// read-write. Only safe when the caller froze the filesystem for the
-	// duration of CreateSnapshot, as the DevPilot controller does.
+	// read-write. The controller coordinates host-side FIFREEZE/FITHAW with
+	// the lease-holding node plugin around the copy.
 	AllowLiveCopy bool
 }
 

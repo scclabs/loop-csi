@@ -63,7 +63,7 @@ func (l *Lease) ForeignAndFresh(node string, now time.Time, ttl time.Duration) b
 
 // readLease returns nil without error when there is no lease.
 func readLease(path string) (*Lease, error) {
-	b, err := os.ReadFile(path)
+	b, err := readFileNoFollow(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -100,7 +100,11 @@ func removeLease(path, node string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	dir := filepath.Dir(path)
+	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: %w", dir, ErrSymlink)
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}

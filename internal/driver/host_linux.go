@@ -58,6 +58,11 @@ func (LinuxHost) FindLoops(image string) ([]loopdev.Device, error) {
 	return loopdev.FindByBackingFile(image)
 }
 
+// LoopMatches reports in O(1) whether dev is bound to image.
+func (LinuxHost) LoopMatches(dev, image string) (bool, error) {
+	return loopdev.IsBackingFile(dev, image)
+}
+
 // Detach releases dev.
 func (LinuxHost) Detach(dev string) error { return loopdev.Detach(dev) }
 
@@ -66,6 +71,12 @@ func (LinuxHost) SetCapacity(dev string) error { return loopdev.SetCapacity(dev)
 
 // MountExt4 mounts dev at target.
 func (LinuxHost) MountExt4(dev, target string, options []string) error {
+	if !loopdev.IsLoopDevicePath(dev) {
+		return fmt.Errorf("invalid loop device %q", dev)
+	}
+	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("mount target %s: %w", target, ErrSymlink)
+	}
 	var flags uintptr
 	var data []string
 	for _, o := range options {
@@ -90,6 +101,12 @@ func (LinuxHost) MountExt4(dev, target string, options []string) error {
 
 // BindMount binds source onto target, optionally read-only.
 func (LinuxHost) BindMount(source, target string, readOnly bool) error {
+	if st, err := os.Lstat(source); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("bind source %s: %w", source, ErrSymlink)
+	}
+	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("bind target %s: %w", target, ErrSymlink)
+	}
 	if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind %s on %s: %w", source, target, err)
 	}

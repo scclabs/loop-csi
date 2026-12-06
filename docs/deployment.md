@@ -55,10 +55,19 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `storageClasses[].directIO` | `required` | `required \| preferred \| "off"` (`required` is refused on GPFS by the `statfs` panic guard) |
 | `storageClasses[].readOnlyMode` | `mount` | `mount` (`ro,noload,noatime` ext4 mount) or `raw` (read-only bind-mount exposing `disk.img` under `F_RDLCK`) |
 | `storageClasses[].trimOnUnmount` | `true` | Run batched `FITRIM` on unmount to reclaim holes |
+| `storageClasses[].trimMinLength` | `"1048576"` | Minimum contiguous free-block extent (bytes) passed to `FITRIM` |
 | `storageClasses[].mmp` | `true` | Enable `ext4` Multi-Mount Protection (`mmp`) |
+| `storageClasses[].reclaimPolicy` | `Delete` | Kubernetes StorageClass `reclaimPolicy` (`Delete` or `Retain`) |
+| `storageClasses[].isDefaultClass` | `false` | Mark this StorageClass as the cluster default |
+| `snapshotClass.create` | `true` | Create a default `VolumeSnapshotClass` |
+| `snapshotClass.name` | `loop-csi-snapclass` | Name of the `VolumeSnapshotClass` |
 | `snapshotClass.strategy` | `auto` | `auto` (`FICLONE` reflink with sparse copy fallback), `reflink`, `copy`, or `cephfs-snapdir` |
-| `snapshotClass.allowLiveCopy` | `false` | Allow snapshot/clone of an actively mounted read-write volume (safe only when caller coordinates `FIFREEZE`/`FITHAW`) |
+| `snapshotClass.allowLiveCopy` | `false` | Allow snapshot/clone of an actively mounted read-write volume (controller coordinates host-side `FIFREEZE`/`FITHAW`) |
+| `snapshotClass.deletionPolicy` | `Delete` | Kubernetes VolumeSnapshotClass `deletionPolicy` (`Delete` or `Retain`) |
 | `leaseInterval` / `leaseTTL` | `10s` / `45s` | Heartbeat lease renewal interval and expiration TTL |
+| `operationTimeout` | `600s` | Timeout passed to `csi-provisioner`, `csi-resizer`, and `csi-snapshotter` |
+| `healthPort` | `9808` | HTTP `/healthz` port served by the `livenessprobe` sidecar |
+| `logLevel` | `info` | Driver log level (`debug`, `info`, `warn`, `error`) |
 
 ## Behavioral Notes
 

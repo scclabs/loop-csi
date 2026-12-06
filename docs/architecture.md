@@ -42,7 +42,8 @@ The superblock is read only after the lock is taken, and before any new publish 
 - `CreateVolume` is idempotent only for a compatible capacity: an existing volume smaller than `required` or larger than `limit` returns `AlreadyExists`.
 - Snapshots and clones are refused only while the source is mounted read-write (exclusive lock or a fresh foreign lease), unless `allowLiveCopy` is set. Read-only `mount`/`raw` readers hold a shared lock and do not block copies.
 - `DeleteVolume` is refused while any lock or fresh lease exists.
-- Every pool operation re-checks the pool filesystem and returns `FailedPrecondition` if the shared filesystem is not mounted. Expected refusals (`FailedPrecondition`, `Aborted`, `AlreadyExists`) are logged at info level.
+- Every pool operation (`CreateVolume`, `DeleteVolume`, `ControllerExpandVolume`, `ValidateVolumeCapabilities`, `CreateSnapshot`, `DeleteSnapshot`) re-checks the pool filesystem and returns `FailedPrecondition` if the shared filesystem is not mounted. Expected refusals (`FailedPrecondition`, `Aborted`, `AlreadyExists`) are logged at info level.
+- Pool paths, volume/snapshot names, and backing files are validated against traversal (`..`), symlinks (`O_NOFOLLOW`), and non-regular files (FIFOs/device nodes); external `e2fsprogs` calls (`mkfs.ext4`, `e2fsck`, `resize2fs`) are allowlisted, bounded by timeout, and terminated with `--`. Per-volume/snapshot striped locks allow concurrent operations across distinct volumes without global mutex serialization or AB-BA clone/snapshot deadlocks.
 
 ## 4. Storage Backend Compatibility Matrix
 

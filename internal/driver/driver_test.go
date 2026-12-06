@@ -68,8 +68,11 @@ func (h *fakeHost) record(s string, args ...any) {
 }
 
 func (h *fakeHost) OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
+	h.mu.Lock()
 	h.record("open dio=%v", dio)
-	if h.gpfsUnsafe && dio {
+	gpfsUnsafe := h.gpfsUnsafe
+	h.mu.Unlock()
+	if gpfsUnsafe && dio {
 		return nil, fmt.Errorf("%s: %w", path, loopdev.ErrGPFSDirectIOUnsafe)
 	}
 	return loopdev.OpenBacking(path, readOnly, false)
@@ -130,6 +133,13 @@ func (h *fakeHost) FindLoops(image string) ([]loopdev.Device, error) {
 		}
 	}
 	return out, nil
+}
+
+func (h *fakeHost) LoopMatches(dev, image string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp := h.loops[dev]
+	return lp != nil && lp.image == image, nil
 }
 
 func (h *fakeHost) Detach(dev string) error {
@@ -294,6 +304,7 @@ func (e *env) node(name string) (*NodeServer, *fakeHost) {
 	if err := n.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
 	}
+	e.t.Cleanup(n.Close)
 	return n, h
 }
 
@@ -496,6 +507,7 @@ func TestRawLockSurvivesPluginRestart(t *testing.T) {
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.Close)
 	if held, excl, _ := probeLock(imagePath(e.pool, "pvc-a")); !held || excl {
 		t.Fatalf("raw lock after restart held=%v exclusive=%v", held, excl)
 	}
@@ -694,6 +706,7 @@ func TestRecoveryAfterPluginRestart(t *testing.T) {
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.Close)
 	if restarted.get(VolumeID{Pool: testPoolShared, Name: "pvc-a"}) == nil {
 		t.Fatal("volume not recovered")
 	}

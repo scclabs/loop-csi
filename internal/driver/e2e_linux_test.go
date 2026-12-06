@@ -70,6 +70,7 @@ func TestE2ERealKernel(t *testing.T) {
 		if err := n.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(n.Close)
 		return n
 	}
 	a, b := newNode("node-a"), newNode("node-b")
