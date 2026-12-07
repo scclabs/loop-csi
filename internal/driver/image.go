@@ -27,8 +27,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
 
 // DefaultExecTimeout bounds external e2fsprogs invocations when the caller
@@ -140,6 +145,36 @@ func readSuperblock(path string) (Superblock, error) {
 		return Superblock{}, err
 	}
 	defer func() { _ = f.Close() }()
+	return readSuperblockFile(f, path)
+}
+
+// readDeviceSuperblock reads the primary ext4 or XFS superblock from a loop
+// device (/dev/loopN) or validated dm-crypt mapper device
+// (/dev/mapper/loop-csi-<16hex>).
+func readDeviceSuperblock(devPath string) (Superblock, error) {
+	resolved, err := resolveBlockOrLoopDevice(devPath)
+	if err != nil {
+		return Superblock{}, err
+	}
+	f, err := os.OpenFile(resolved, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return Superblock{}, fmt.Errorf("%s: %w", resolved, ErrSymlink)
+		}
+		return Superblock{}, err
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return Superblock{}, err
+	}
+	if !isBlockDevice(st.Mode()) {
+		return Superblock{}, fmt.Errorf("%s is not a block device", resolved)
+	}
+	return readSuperblockFile(f, devPath)
+}
+
+func readSuperblockFile(f *os.File, path string) (Superblock, error) {
 	var buf [sbOffset + sbSize]byte
 	n, err := io.ReadFull(f, buf[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -152,6 +187,83 @@ func readSuperblock(path string) (Superblock, error) {
 		return Superblock{}, errNoExt4
 	}
 	return parseSuperblock(buf[sbOffset : sbOffset+sbSize])
+}
+
+func isBlockDevice(m os.FileMode) bool {
+	return m&os.ModeDevice != 0 && m&os.ModeCharDevice == 0
+}
+
+func isValidMapperDevicePath(p string) bool {
+	const prefix = "/dev/mapper/loop-csi-"
+	if len(p) != len(prefix)+16 || !strings.HasPrefix(p, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(p); i++ {
+		c := p[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isDMDevicePath(p string) bool {
+	const prefix = "/dev/dm-"
+	if len(p) <= len(prefix) || !strings.HasPrefix(p, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveMapperDevice(dev string) (string, error) {
+	if !isValidMapperDevicePath(dev) {
+		return "", fmt.Errorf("invalid mapper device %q", dev)
+	}
+	lstat, err := os.Lstat(dev)
+	if err != nil {
+		return "", fmt.Errorf("mapper device %s: %w", dev, err)
+	}
+	var resolved string
+	if lstat.Mode()&os.ModeSymlink != 0 {
+		resolved, err = filepath.EvalSymlinks(dev)
+		if err != nil {
+			return "", fmt.Errorf("resolve mapper device %s: %w", dev, err)
+		}
+		if !isDMDevicePath(resolved) {
+			return "", fmt.Errorf("mapper device %s resolves to unexpected target %q", dev, resolved)
+		}
+	} else {
+		resolved = dev
+	}
+	st, err := os.Lstat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("mapper device target %s: %w", resolved, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("mapper device target %s: %w", resolved, ErrSymlink)
+	}
+	if !isBlockDevice(st.Mode()) {
+		return "", fmt.Errorf("mapper device target %s is not a block device", resolved)
+	}
+	return resolved, nil
+}
+
+func resolveBlockOrLoopDevice(dev string) (string, error) {
+	if loopdev.IsLoopDevicePath(dev) {
+		if st, err := os.Lstat(dev); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("device %s: %w", dev, ErrSymlink)
+		}
+		return dev, nil
+	}
+	if isValidMapperDevicePath(dev) {
+		return resolveMapperDevice(dev)
+	}
+	return "", fmt.Errorf("invalid loop or mapper device %q", dev)
 }
 
 func parseXFSSuperblock(buf []byte) (Superblock, error) {

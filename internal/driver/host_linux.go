@@ -78,10 +78,12 @@ func (h LinuxHost) MountExt4(dev, target string, options []string) error {
 	return h.MountFS(dev, target, string(FSTypeExt4), options)
 }
 
-// MountFS mounts an ext4 or xfs filesystem on loop device dev at target.
+// MountFS mounts an ext4 or xfs filesystem on a loop or validated mapper block
+// device dev at target.
 func (LinuxHost) MountFS(dev, target, fsType string, options []string) error {
-	if !loopdev.IsLoopDevicePath(dev) {
-		return fmt.Errorf("invalid loop device %q", dev)
+	mountDev, err := resolveBlockOrLoopDevice(dev)
+	if err != nil {
+		return err
 	}
 	ft, err := ParseFSType(fsType)
 	if err != nil {
@@ -91,8 +93,8 @@ func (LinuxHost) MountFS(dev, target, fsType string, options []string) error {
 		return fmt.Errorf("mount target %s: %w", target, ErrSymlink)
 	}
 	flags, data := parseMountOptions(options)
-	if err := unix.Mount(dev, target, string(ft), flags, strings.Join(data, ",")); err != nil {
-		return fmt.Errorf("mount %s on %s: %w", dev, target, err)
+	if err := unix.Mount(mountDev, target, string(ft), flags, strings.Join(data, ",")); err != nil {
+		return fmt.Errorf("mount %s on %s: %w", mountDev, target, err)
 	}
 	return nil
 }
@@ -152,28 +154,38 @@ func (LinuxHost) BindMount(source, target string, readOnly bool) error {
 	return nil
 }
 
-// BindMountFile bind-mounts a regular file or block device source onto a
-// regular file target without symlink traversal.
+// BindMountFile bind-mounts a regular file or block device source (including a
+// validated /dev/mapper/loop-csi-* symlink to /dev/dm-*) onto a regular file
+// target without unsafe symlink traversal.
 func (LinuxHost) BindMountFile(source, target string, readOnly bool) error {
 	if err := validateCleanNoDotDotAbs(source, "bind source"); err != nil {
 		return err
 	}
-	srcInfo, err := os.Lstat(source)
-	if err != nil {
-		return fmt.Errorf("bind source %s: %w", source, err)
-	}
-	if srcInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bind source %s: %w", source, ErrSymlink)
-	}
-	if srcInfo.IsDir() || (!srcInfo.Mode().IsRegular() && (srcInfo.Mode()&os.ModeDevice == 0 || srcInfo.Mode()&os.ModeCharDevice != 0)) {
-		return fmt.Errorf("bind source %s must be a regular file or block device", source)
+	mountSource := source
+	if isValidMapperDevicePath(source) {
+		resolved, err := resolveMapperDevice(source)
+		if err != nil {
+			return err
+		}
+		mountSource = resolved
+	} else {
+		srcInfo, err := os.Lstat(source)
+		if err != nil {
+			return fmt.Errorf("bind source %s: %w", source, err)
+		}
+		if srcInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("bind source %s: %w", source, ErrSymlink)
+		}
+		if srcInfo.IsDir() || (!srcInfo.Mode().IsRegular() && !isBlockDevice(srcInfo.Mode())) {
+			return fmt.Errorf("bind source %s must be a regular file or block device", source)
+		}
 	}
 	cleanTarget, err := ensureBindFileTarget(target)
 	if err != nil {
 		return err
 	}
-	if err := unix.Mount(source, cleanTarget, "", unix.MS_BIND, ""); err != nil {
-		return fmt.Errorf("bind %s on %s: %w", source, cleanTarget, err)
+	if err := unix.Mount(mountSource, cleanTarget, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s on %s: %w", mountSource, cleanTarget, err)
 	}
 	if readOnly {
 		// Omit MS_NODEV on file/block device bind mounts so opening a read-only
