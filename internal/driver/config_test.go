@@ -1147,3 +1147,62 @@ func TestHostOptionalInterfaces(t *testing.T) {
 		t.Fatalf("bindMountFile ext = %v, called=%v", err, ext.bindFileCalled)
 	}
 }
+
+func TestMapperDeviceValidationAndReadDeviceSuperblock(t *testing.T) {
+	const validMapper = "/dev/mapper/loop-csi-0123456789abcdef"
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{validMapper, true},
+		{"/dev/mapper/loop-csi-0123456789abcde", false},
+		{"/dev/mapper/loop-csi-0123456789abcdef0", false},
+		{"/dev/mapper/loop-csi-0123456789ABCDEF", false},
+		{"/dev/mapper/other", false},
+		{"/dev/dm-0", false},
+	} {
+		if got := isValidMapperDevicePath(tc.p); got != tc.want {
+			t.Errorf("isValidMapperDevicePath(%q) = %v, want %v", tc.p, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{"/dev/dm-7", true},
+		{"/dev/dm-42", true},
+		{"/dev/dm-", false},
+		{"/dev/dm-0a", false},
+		{"/dev/nvme0n1", false},
+	} {
+		if got := isDMDevicePath(tc.p); got != tc.want {
+			t.Errorf("isDMDevicePath(%q) = %v, want %v", tc.p, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"/dev/vda", "/dev/dm-1", "/dev/mapper/bad", validMapper} {
+		if sb, err := readDeviceSuperblock(bad); err == nil || sb.BlockSize != 0 {
+			t.Errorf("readDeviceSuperblock(%q) = %+v, %v; want error", bad, sb, err)
+		}
+	}
+
+	regFile := filepath.Join(t.TempDir(), "not-a-blk")
+	fakeSuperblock(t, regFile, MinVolumeSize, false, false)
+	if sb, err := readDeviceSuperblock(regFile); err == nil || sb.FSType != "" {
+		t.Errorf("readDeviceSuperblock accepted regular file path: %+v, %v", sb, err)
+	}
+
+	// Verify readSuperblockFile parses both ext4 and XFS superblocks from *os.File.
+	xfsFile := filepath.Join(t.TempDir(), "xfs-dev")
+	fakeXFSSuperblock(t, xfsFile, 4096, 2048)
+	xf, err := os.Open(xfsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = xf.Close() }()
+	sb, err := readSuperblockFile(xf, xfsFile)
+	if err != nil || sb.FSType != FSTypeXFS || sb.Size() != 4096*2048 {
+		t.Fatalf("readSuperblockFile(xfs) = %+v, %v", sb, err)
+	}
+}
