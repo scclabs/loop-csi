@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -224,7 +225,7 @@ func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *Co
 	t.Helper()
 	// 1. Automatic host-side freeze coordinated between ControllerServer and NodeServer.
 	snap, err := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
-		Name: "snapshot-e2e", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": "true"}})
+		Name: "snapshot-e2e", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": strTrue}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +239,7 @@ func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *Co
 		t.Fatal(err)
 	}
 	preFrozenSnap, pfErr := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
-		Name: "snapshot-e2e-prefrozen", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": "true"}})
+		Name: "snapshot-e2e-prefrozen", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": strTrue}})
 	if thawErr := loopdev.Thaw(ta); thawErr != nil {
 		t.Fatal(thawErr)
 	}
@@ -426,9 +427,7 @@ func e2eBlockCap(ro bool) *csi.VolumeCapability {
 func (c *e2eCluster) createVolume(name string, size int64, vc *csi.VolumeCapability, params map[string]string, src *csi.VolumeContentSource) *csi.Volume {
 	c.t.Helper()
 	p := map[string]string{ParamPool: testPoolE2E}
-	for k, v := range params {
-		p[k] = v
-	}
+	maps.Copy(p, params)
 	resp, err := c.ctrl.CreateVolume(c.ctx, &csi.CreateVolumeRequest{
 		Name:                name,
 		VolumeCapabilities:  []*csi.VolumeCapability{vc},
@@ -824,6 +823,13 @@ func TestE2ELUKS2Encrypted(t *testing.T) {
 	c := setupE2ECluster(t, 0)
 	vol := c.createVolume("pvc-luks", MinVolumeSize, rwCap,
 		map[string]string{ParamEncrypted: testBoolTrue}, nil)
+	vid, _ := ParseVolumeID(vol.GetVolumeId())
+	mapperName := c.nodeA.Crypt.MapperName(vid)
+	t.Cleanup(func() {
+		if c.nodeA.Crypt.IsOpen(mapperName) {
+			_ = c.nodeA.Crypt.Close(context.Background(), mapperName)
+		}
+	})
 	img := imagePath(c.pool, "pvc-luks")
 	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
 		t.Fatalf("encrypted volume should skip controller formatting, err = %v", err)
@@ -868,8 +874,7 @@ func TestE2ELUKS2Encrypted(t *testing.T) {
 	if err := unpublish(c.nodeA, vol, ta); err != nil {
 		t.Fatal(err)
 	}
-	vid, _ := ParseVolumeID(vol.GetVolumeId())
-	if c.nodeA.Crypt.IsOpen(c.nodeA.Crypt.MapperName(vid)) {
+	if c.nodeA.Crypt.IsOpen(mapperName) {
 		t.Fatal("LUKS mapper device still open after unpublish")
 	}
 	if loops, _ := loopdev.FindByBackingFile(img); len(loops) != 0 {

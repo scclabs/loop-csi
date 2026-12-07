@@ -114,19 +114,6 @@ func readFreezeAck(path string) (*freezeAck, error) {
 	return &ack, nil
 }
 
-// withLiveFreeze asks the node holding a live read-write volume to FIFREEZE
-// its private mount before fn runs, and always cleans up the request file
-// afterward so the node immediately calls FITHAW.
-//
-// Returns frozen=true when the node acknowledged the freeze. If the wait
-// window expires without a node response (e.g. an older node plugin), fn still
-// runs and frozen=false is returned so callers can log the fallback.
-func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volName string, fn func() error) (frozen bool, err error) {
-	return c.withLiveFreezeCtx(ctx, pool, volName, func(context.Context) error {
-		return fn()
-	})
-}
-
 // withLiveFreezeCtx coordinates host-side FIFREEZE/FITHAW around fn, bounding
 // fn's context by the freeze deadline (with a 500ms safety margin when timeout
 // exceeds 2s) and verifying after fn returns that the node did not thaw early.

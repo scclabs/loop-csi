@@ -42,24 +42,26 @@ const (
 )
 
 type recordedCryptCall struct {
+	bin   string
 	args  []string
 	stdin []byte
 }
 
 type fakeCryptRunner struct {
 	calls []recordedCryptCall
-	fn    func(ctx context.Context, stdin []byte, args ...string) error
+	fn    func(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error)
 }
 
-func (f *fakeCryptRunner) run(ctx context.Context, stdin []byte, args ...string) error {
+func (f *fakeCryptRunner) runBin(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, recordedCryptCall{
+		bin:   bin,
 		args:  slices.Clone(args),
 		stdin: slices.Clone(stdin),
 	})
 	if f.fn != nil {
-		return f.fn(ctx, stdin, args...)
+		return f.fn(ctx, bin, stdin, args...)
 	}
-	return nil
+	return nil, nil
 }
 
 type fakeExitError struct {
@@ -128,16 +130,16 @@ func TestCryptManagerIsLuks(t *testing.T) {
 		t.Fatalf("IsLuks args = %+v, want %v", runner.calls, wantArgs)
 	}
 
-	runner.fn = func(context.Context, []byte, ...string) error {
-		return fmt.Errorf("not luks: %w", fakeExitError{code: 1, msg: "exit status 1"})
+	runner.fn = func(context.Context, string, []byte, ...string) ([]byte, error) {
+		return nil, fmt.Errorf("not luks: %w", fakeExitError{code: 1, msg: "exit status 1"})
 	}
 	ok, err = mgr.IsLuks(ctx, testCryptLoopDev)
 	if err != nil || ok {
 		t.Fatalf("IsLuks(1) = %v, %v; want false, nil", ok, err)
 	}
 
-	runner.fn = func(context.Context, []byte, ...string) error {
-		return fmt.Errorf("io err: %w", fakeExitError{code: 4, msg: "exit status 4"})
+	runner.fn = func(context.Context, string, []byte, ...string) ([]byte, error) {
+		return nil, fmt.Errorf("io err: %w", fakeExitError{code: 4, msg: "exit status 4"})
 	}
 	if ok, err = mgr.IsLuks(ctx, testCryptLoopDev); err == nil || ok {
 		t.Fatalf("IsLuks(4) = %v, %v; want false, error", ok, err)
@@ -174,7 +176,7 @@ func TestCryptManagerFormatAndOpen(t *testing.T) {
 	if devPath != "/dev/mapper/"+mapperName {
 		t.Fatalf("Open devPath = %q, want %q", devPath, "/dev/mapper/"+mapperName)
 	}
-	wantOpenArgs := []string{"open", cryptTypeFlag, cryptLuks2, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev, mapperName}
+	wantOpenArgs := []string{"open", cryptTypeFlag, cryptLuks2, cryptDisableKeyring, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev, mapperName}
 	if !slices.Equal(runner.calls[1].args, wantOpenArgs) {
 		t.Fatalf("Open args = %v, want %v", runner.calls[1].args, wantOpenArgs)
 	}
@@ -191,21 +193,57 @@ func TestCryptManagerFormatAndOpen(t *testing.T) {
 func TestCryptManagerCloseAndResize(t *testing.T) {
 	mapperName := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: testCryptVolName})
 	ctx := t.Context()
-	runner := &fakeCryptRunner{}
-	mgr := cryptManager{runner: runner}
+	const sampleKey = "0123456789abcdef0123456789abcdef"
+	runner := &fakeCryptRunner{
+		fn: func(_ context.Context, bin string, _ []byte, args ...string) ([]byte, error) {
+			if bin == dmsetupBin && len(args) > 0 && args[0] == "table" {
+				return []byte("0 2064384 crypt aes-xts-plain64 " + sampleKey + " 0 7:1 32768 1 sector_size:4096\n"), nil
+			}
+			return nil, nil
+		},
+	}
+	var sectors uint64 = 4194304 // 2 GiB
+	mgr := cryptManager{
+		runner:      runner,
+		readSectors: func(majMin string) (uint64, error) { return sectors, nil },
+	}
 
 	if err := mgr.Resize(ctx, mapperName); err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
-	if !slices.Equal(runner.calls[0].args, []string{"resize", cryptArgEnd, mapperName}) {
-		t.Fatalf("Resize args = %v", runner.calls[0].args)
+	if len(runner.calls) != 3 {
+		t.Fatalf("Resize expected 3 dmsetup calls (table/reload/resume), got %d: %+v", len(runner.calls), runner.calls)
+	}
+	if runner.calls[0].bin != dmsetupBin || !slices.Equal(runner.calls[0].args, []string{"table", "--showkeys", cryptArgEnd, mapperName}) {
+		t.Fatalf("Resize table call = %+v", runner.calls[0])
+	}
+	if runner.calls[1].bin != dmsetupBin || !slices.Equal(runner.calls[1].args, []string{"reload", cryptArgEnd, mapperName}) {
+		t.Fatalf("Resize reload call = %+v", runner.calls[1])
+	}
+	wantTable := "0 4161536 crypt aes-xts-plain64 " + sampleKey + " 0 7:1 32768 1 sector_size:4096\n"
+	if string(runner.calls[1].stdin) != wantTable {
+		t.Fatalf("Resize reload stdin = %q, want %q", string(runner.calls[1].stdin), wantTable)
+	}
+	if runner.calls[2].bin != dmsetupBin || !slices.Equal(runner.calls[2].args, []string{"resume", cryptArgEnd, mapperName}) {
+		t.Fatalf("Resize resume call = %+v", runner.calls[2])
 	}
 
+	// Idempotent when already at or above target size.
+	runner.calls = nil
+	sectors = 2097152 // 1 GiB -> 2064384 data sectors
+	if err := mgr.Resize(ctx, mapperName); err != nil {
+		t.Fatalf("idempotent Resize: %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected only table call when size unchanged, got %d", len(runner.calls))
+	}
+
+	runner.calls = nil
 	if err := mgr.Close(ctx, mapperName); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !slices.Equal(runner.calls[1].args, []string{"close", cryptArgEnd, mapperName}) {
-		t.Fatalf("Close args = %v", runner.calls[1].args)
+	if !slices.Equal(runner.calls[0].args, []string{"close", cryptArgEnd, mapperName}) {
+		t.Fatalf("Close args = %v", runner.calls[0].args)
 	}
 }
 

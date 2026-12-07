@@ -330,15 +330,6 @@ type CreateImageOptions struct {
 	SkipFormat        bool
 }
 
-// createImage makes a sparse ext4 image of size bytes at path.
-func createImage(ctx context.Context, run Runner, path string, size int64, mmp bool) error {
-	return createImageWithOptions(ctx, run, path, CreateImageOptions{
-		Size:   size,
-		FSType: FSTypeExt4,
-		MMP:    mmp,
-	})
-}
-
 // createImageWithOptions creates a sparse image of opts.Size bytes at path and
 // formats it unless SkipFormat is set. It is idempotent: an existing image is
 // kept (and grown if it is smaller). The image is built under a temporary name
@@ -386,7 +377,7 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 
 func formatImage(ctx context.Context, run Runner, tmp string, fsType FSType, opts CreateImageOptions) error {
 	if fsType == FSTypeXFS {
-		_, err := run.Run(ctx, cmdMkfsXFS, "-f", "-b", "size=4096", "--", tmp)
+		_, err := run.Run(ctx, cmdMkfsXFS, "-f", "-b", "size=4096", "-s", "size=4096", "--", tmp)
 		return err
 	}
 	features := "^orphan_file"
