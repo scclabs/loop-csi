@@ -18,11 +18,17 @@ limitations under the License.
 
 package driver
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 func reflink(_, _ *os.File) error { return errReflinkUnsupported }
 
-func sparseCopy(out, in *os.File) error {
+func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	st, err := in.Stat()
 	if err != nil {
 		return err
@@ -30,5 +36,5 @@ func sparseCopy(out, in *os.File) error {
 	if err := out.Truncate(st.Size()); err != nil {
 		return err
 	}
-	return copyRangeSkippingZeros(out, in, 0, st.Size())
+	return copyRangeSkippingZerosCtx(ctx, out, in, 0, st.Size(), newCopyRateLimiter(rateLimitBytesPerSec))
 }

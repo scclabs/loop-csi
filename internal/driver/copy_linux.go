@@ -19,6 +19,7 @@ limitations under the License.
 package driver
 
 import (
+	"context"
 	"errors"
 	"os"
 
@@ -37,14 +38,22 @@ func reflink(out, in *os.File) error {
 	return err
 }
 
-// sparseCopy copies only the data extents of in. Extents come from
+// maxCopyFileRangeChunk caps CopyFileRange transfers so context cancellation
+// and rate-limit pacing remain responsive on large extents.
+const maxCopyFileRangeChunk int64 = 4 << 20
+
+// sparseCopyCtx copies only the data extents of in while honoring ctx
+// cancellation and optional bandwidth pacing. Extents come from
 // SEEK_DATA/SEEK_HOLE and are copied with copy_file_range, which NFS 4.2
 // turns into a server-side COPY. Filesystems that implement SEEK_HOLE
 // generically report one data extent covering the file; when that disagrees
 // with the allocated block count the copy falls back to reading the file and
 // skipping zero chunks, so a sparse 50 GiB image never becomes 50 GiB of
 // written zeros.
-func sparseCopy(out, in *os.File) error {
+func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var st unix.Stat_t
 	if err := unix.Fstat(int(in.Fd()), &st); err != nil {
 		return err
@@ -53,13 +62,17 @@ func sparseCopy(out, in *os.File) error {
 	if err := out.Truncate(size); err != nil {
 		return err
 	}
+	limiter := newCopyRateLimiter(rateLimitBytesPerSec)
 	firstHole, err := unix.Seek(int(in.Fd()), 0, unix.SEEK_HOLE)
 	holesReal := err == nil && (firstHole < size || st.Blocks*512 >= size*9/10)
 	if !holesReal {
-		return copyRangeSkippingZeros(out, in, 0, size)
+		return copyRangeSkippingZerosCtx(ctx, out, in, 0, size, limiter)
 	}
 	off := int64(0)
 	for off < size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, err := unix.Seek(int(in.Fd()), off, unix.SEEK_DATA)
 		if errors.Is(err, unix.ENXIO) {
 			break // only a hole remains
@@ -71,7 +84,7 @@ func sparseCopy(out, in *os.File) error {
 		if err != nil {
 			return err
 		}
-		if err := copyRange(out, in, data, hole); err != nil {
+		if err := copyRangeCtx(ctx, out, in, data, hole, limiter); err != nil {
 			return err
 		}
 		off = hole
@@ -79,18 +92,28 @@ func sparseCopy(out, in *os.File) error {
 	return nil
 }
 
-func copyRange(out, in *os.File, off, end int64) error {
+func copyRangeCtx(ctx context.Context, out, in *os.File, off, end int64, limiter *copyRateLimiter) error {
 	for off < end {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := min(end-off, maxCopyFileRangeChunk)
+		if capBytes := limiter.chunkCap(); capBytes > 0 {
+			chunk = min(chunk, capBytes)
+		}
 		roff, woff := off, off
-		n, err := unix.CopyFileRange(int(in.Fd()), &roff, int(out.Fd()), &woff, int(end-off), 0)
+		n, err := unix.CopyFileRange(int(in.Fd()), &roff, int(out.Fd()), &woff, int(chunk), 0)
 		if err != nil {
 			if errors.Is(err, unix.EXDEV) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
-				return copyRangeSkippingZeros(out, in, off, end)
+				return copyRangeSkippingZerosCtx(ctx, out, in, off, end, limiter)
 			}
 			return err
 		}
 		if n == 0 {
-			return copyRangeSkippingZeros(out, in, off, end)
+			return copyRangeSkippingZerosCtx(ctx, out, in, off, end, limiter)
+		}
+		if err := limiter.wait(ctx, int64(n)); err != nil {
+			return err
 		}
 		off += int64(n)
 	}

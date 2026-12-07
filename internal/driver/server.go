@@ -44,6 +44,9 @@ type IdentityServer struct {
 	// Ready, when set, is checked by Probe; an error reports the plugin not
 	// ready (and fails the livenessprobe sidecar).
 	Ready func() error
+	// EnableTopology advertises VOLUME_ACCESSIBILITY_CONSTRAINTS in
+	// GetPluginCapabilities when true.
+	EnableTopology bool
 }
 
 // GetPluginInfo returns the driver name.
@@ -55,13 +58,21 @@ func (i *IdentityServer) GetPluginInfo(context.Context, *csi.GetPluginInfoReques
 	return &csi.GetPluginInfoResponse{Name: name, VendorVersion: i.Version}, nil
 }
 
-// GetPluginCapabilities advertises the controller service and online
-// expansion.
+// GetPluginCapabilities advertises the controller service, online expansion,
+// and optionally volume accessibility constraints (topology).
 func (i *IdentityServer) GetPluginCapabilities(context.Context, *csi.GetPluginCapabilitiesRequest) (*csi.GetPluginCapabilitiesResponse, error) {
-	return &csi.GetPluginCapabilitiesResponse{Capabilities: []*csi.PluginCapability{
+	caps := []*csi.PluginCapability{
 		{Type: &csi.PluginCapability_Service_{Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_CONTROLLER_SERVICE}}},
 		{Type: &csi.PluginCapability_VolumeExpansion_{VolumeExpansion: &csi.PluginCapability_VolumeExpansion{Type: csi.PluginCapability_VolumeExpansion_ONLINE}}},
-	}}, nil
+	}
+	if i.EnableTopology {
+		caps = append(caps, &csi.PluginCapability{
+			Type: &csi.PluginCapability_Service_{
+				Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_VOLUME_ACCESSIBILITY_CONSTRAINTS},
+			},
+		})
+	}
+	return &csi.GetPluginCapabilitiesResponse{Capabilities: caps}, nil
 }
 
 // Probe reports readiness.
@@ -74,10 +85,23 @@ func (i *IdentityServer) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeRe
 	return &csi.ProbeResponse{Ready: wrapperspb.Bool(true)}, nil
 }
 
+// ServeOptions configures optional CSI server instrumentation.
+type ServeOptions struct {
+	Metrics *Metrics
+}
+
 // Serve listens on a unix:// endpoint and serves the given services until
 // ctx is cancelled. The logger is read from ctx via logr.FromContextOrDiscard.
 func Serve(ctx context.Context, endpoint string, identity csi.IdentityServer,
 	controller csi.ControllerServer, node csi.NodeServer) error {
+	return ServeWithOptions(ctx, endpoint, identity, controller, node, ServeOptions{})
+}
+
+// ServeWithOptions listens on a unix:// endpoint and serves the given services
+// until ctx is cancelled, applying opts. The logger is read from ctx via
+// logr.FromContextOrDiscard.
+func ServeWithOptions(ctx context.Context, endpoint string, identity csi.IdentityServer,
+	controller csi.ControllerServer, node csi.NodeServer, opts ServeOptions) error {
 	log := logr.FromContextOrDiscard(ctx)
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "unix" {
@@ -101,7 +125,7 @@ func Serve(ctx context.Context, endpoint string, identity csi.IdentityServer,
 		_ = lis.Close()
 		return err
 	}
-	srv := grpc.NewServer(grpc.UnaryInterceptor(logInterceptor(log)))
+	srv := grpc.NewServer(grpc.UnaryInterceptor(logInterceptor(log, opts.Metrics)))
 	csi.RegisterIdentityServer(srv, identity)
 	if controller != nil {
 		csi.RegisterControllerServer(srv, controller)
@@ -117,11 +141,13 @@ func Serve(ctx context.Context, endpoint string, identity csi.IdentityServer,
 	return srv.Serve(lis)
 }
 
-func logInterceptor(log logr.Logger) grpc.UnaryServerInterceptor {
+func logInterceptor(log logr.Logger, metrics *Metrics) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()
 		resp, err := handler(ctx, req)
-		l := log.WithValues("method", info.FullMethod, "duration", time.Since(start).Round(time.Millisecond).String())
+		elapsed := time.Since(start)
+		metrics.ObserveRPC(info.FullMethod, status.Code(err).String(), elapsed)
+		l := log.WithValues("method", info.FullMethod, "duration", elapsed.Round(time.Millisecond).String())
 		switch {
 		case expectedRefusal(err):
 			// Kubelet and the sidecars retry these until the volume is free;

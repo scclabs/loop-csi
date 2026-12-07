@@ -4,8 +4,8 @@
 
 | Layer | Command | What it covers |
 | --- | --- | --- |
-| Unit | `make test` | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, volume stats). |
-| Kernel E2E | `make test-e2e-linux` | Real loop devices, ext4, MMP, FIFREEZE/FITRIM, OFD locks and the non-autoclear (KeepBound) loop device, in a privileged container. |
+| Unit | `make test` | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, topology, capacity, QoS, LUKS2, metrics, volume stats). |
+| Kernel E2E | `make test-e2e-linux` | Real loop devices, `ext4`/`xfs`, `metadata_csum_seed` + MMP, `FIFREEZE`/`FITRIM`, OFD locks, raw block (`KeepBound`), LUKS2 (`cryptsetup` + `dmsetup` resize), mount options/`bytesPerInode`, periodic online `FITRIM`, early freeze expiry, live-snapshot UUID regen, and `inspect --clean-temp`, in a privileged container. |
 | Cluster | `hack/loop-csi-cluster-verify.sh` | Two nodes on a real shared filesystem: functional, fencing and security checks (below). |
 | Performance | `hack/loop-csi-bench.sh` | fio and a small-file workload on loop-csi against the filesystem's own CSI driver on the same node. |
 
@@ -18,13 +18,15 @@
 - **Readers**: R1 concurrent read-only mounts on two nodes, R2 snapshot and clone allowed while readers exist, R3 raw publish readable from userspace (`debugfs`) and not writable.
 - **Security**: S1 workload pods see no loop devices and cannot mount, S4 snapshots of mounted volumes refused without `allowLiveCopy`, S6 a pool on the node's local disk and an unknown StorageClass parameter refused, S7 RBAC (controller cannot read secrets or create pods, node plugin has no API access), no container restarts.
 - **fsGroup**: R3 an unprivileged pod with `fsGroup` writes the volume.
+- **v0.2.0 features**: V1 Prometheus `/metrics` services and scrapes, V2 `bytesPerInode` + allowlisted `mountOptions` (and invalid option rejection), V3 `CSINode` capacity + topology + `CSIStorageCapacity` + `WaitForFirstConsumer`, V4 HA controller failover + `PodDisruptionBudget`, V5 periodic online `FITRIM` space reclamation, V6 `loop-csi inspect --json` & `--clean-temp`, V7 online `allowLiveClone`, V8 `xfs` + online `xfs_growfs` + concurrent RW/`nouuid` RO clones, V9 raw `Block` volumes + online resize + cross-node fencing, V10 CSI inline ephemeral + generic ephemeral volumes, V11 LUKS2 encrypted volumes + online resize + cross-node move, V12 cgroup v2 `io.max` QoS / graceful fallback and zero driver container restarts.
 
 Results on a Kubernetes 1.32 cluster (Ubuntu 22.04, kernel 5.15) with two nodes:
 
-| Pool | directIO | Result |
-| --- | --- | --- |
-| IBM Storage Scale (GPFS) | `off` | 36/36 passed |
-| VAST NFSv3 (`nconnect=16`) | `required` | 35/35 passed; T7 noted: NFSv3 cannot punch holes, so trim does not return space |
+| Version | Pool | directIO | Result |
+| --- | --- | --- | --- |
+| v0.2.0 | IBM Storage Scale (GPFS) | `off` | 71/71 passed (V12 note: cgroup v2 `io` controller not delegated to pod cgroups; graceful fallback verified) |
+| v0.1.0 | IBM Storage Scale (GPFS) | `off` | 36/36 passed |
+| v0.1.0 | VAST NFSv3 (`nconnect=16`) | `required` | 35/35 passed; T7 noted: NFSv3 cannot punch holes, so trim does not return space |
 
 ## Performance
 

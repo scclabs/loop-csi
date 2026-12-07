@@ -61,6 +61,7 @@ DRIVER=loop.csi.scclabs.dev
 LOCAL_DIR=/var/lib/loop-csi-verify-local
 SHELL_IMAGE=${SHELL_IMAGE:-ubuntu:22.04}
 LABEL_KEY=loop.csi.scclabs.dev/verify
+CTRL_REPLICAS=${CTRL_REPLICAS:-2}
 
 PASS=0
 FAIL=0
@@ -180,6 +181,98 @@ pod_sha() { # pod_sha <pod> <dir> -> stable digest of the tree's names and conte
 	kc exec "$1" -- bash -c "cd $2 && find . -type f | sort | xargs -r sha256sum | sha256sum" | cut -d' ' -f1
 }
 
+run_block_pod() { # run_block_pod <name> <node> <claim>
+	cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: $1}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $2}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: shell
+      image: $IMAGE
+      command: ["sleep", "infinity"]
+      volumeDevices: [{name: blk, devicePath: /dev/xvdblk}]
+  volumes:
+    - name: blk
+      persistentVolumeClaim: {claimName: $3}
+EOF
+}
+
+ephemeral_dir_empty() {
+	[[ -z $(on_node "$1" ls -A "$POOL_DIR/.ephemeral" 2>/dev/null) ]]
+}
+
+pvc_deleted() {
+	! kc get pvc "$1" >/dev/null 2>&1
+}
+
+df_mb_at_least() {
+	local mb
+	mb=$(kc exec "$1" -- df -BM --output=size /data 2>/dev/null | tail -1 | tr -dc 0-9 || true)
+	[[ -n $mb ]] && ((mb >= $2))
+}
+
+block_size_is() {
+	local sz
+	sz=$(kc exec "$1" -- blockdev --getsize64 /dev/xvdblk 2>/dev/null | tr -dc 0-9 || true)
+	[[ $sz == "$2" ]]
+}
+
+csi_capacity_present() {
+	kubectl -n "$NS" get csistoragecapacities -o json 2>/dev/null | python3 -c '
+import json, sys
+for item in json.load(sys.stdin).get("items") or []:
+    cap = str(item.get("capacity") or "")
+    if item.get("storageClassName") == sys.argv[1] and cap and cap != "0":
+        sys.exit(0)
+sys.exit(1)
+' "$1"
+}
+
+scrape_metrics_path() { # scrape_metrics_path <api-res> <pf-target> <port>
+	local api_res=$1 pf_target=$2 port=$3
+	local out
+	if out=$(kubectl get --raw "/api/v1/namespaces/$NS/$api_res:$port/proxy/metrics" 2>/dev/null) && [[ -n $out ]]; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	local local_port=$((39800 + (RANDOM % 1000)))
+	kubectl -n "$NS" port-forward "$pf_target" "$local_port:$port" >/dev/null 2>&1 &
+	local pf_pid=$!
+	local body=""
+	for _ in $(seq 1 20); do
+		if body=$(python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:$local_port/metrics', timeout=2).read().decode())" 2>/dev/null); then
+			break
+		fi
+		sleep 0.5
+	done
+	kill "$pf_pid" >/dev/null 2>&1 || true
+	wait "$pf_pid" >/dev/null 2>&1 || true
+	printf '%s\n' "$body"
+}
+
+trim_periodic_count() { # trim_periodic_count <node-pod>
+	scrape_metrics_path "pods/$1" "pod/$1" 9809 | python3 -c '
+import re, sys
+total = 0.0
+for line in sys.stdin:
+    if line.startswith("loop_csi_trim_runs_total{") and "trigger=\"periodic\"" in line:
+        m = re.search(r"\}\s+([0-9eE.+_-]+)\s*$", line)
+        if m:
+            total += float(m.group(1))
+print(int(total))
+'
+}
+
+wait_for_controller() {
+	wait_for 600 "controller ($CTRL_REPLICAS replicas)" bash -c "
+		ready=\$(kubectl -n $NS get deployment loop-verify-loop-csi-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+		avail=\$(kubectl -n $NS get deployment loop-verify-loop-csi-controller -o jsonpath='{.status.availableReplicas}' 2>/dev/null)
+		[[ \$ready == $CTRL_REPLICAS && \$avail == $CTRL_REPLICAS ]]"
+}
+
 cleanup() {
 	if [[ $KEEP == 1 ]]; then
 		echo
@@ -187,7 +280,7 @@ cleanup() {
 		return
 	fi
 	section "cleanup"
-	kc delete pod -l 'app.kubernetes.io/component!=verify-shell' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	kc delete pod -l '!app.kubernetes.io/name,app.kubernetes.io/component!=verify-shell' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kc delete volumesnapshot --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kc delete pvc --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	# The driver has to outlive the snapshots and volumes: their finalizers are
@@ -198,11 +291,20 @@ cleanup() {
 	# DeleteVolume is refused while a volume is still published, so this also
 	# waits for kubelet to unpublish volumes of force-deleted pods.
 	wait_for 300 "PVs to be deleted" bash -c "
-		[[ -z \$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{\"\\n\"}{end}' | grep -x -e $SC_NAME -e $SC_NAME-raw) ]]" ||
+		[[ -z \$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{\"\\n\"}{end}' | grep -E '^${SC_NAME}($|-)') ]]" ||
 		note "PVs still present; deleting the driver anyway"
-	kc delete daemonset,deployment -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	kc delete daemonset,deployment,pdb,service -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	if kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+		kc delete servicemonitor -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	fi
+	kc delete secret verify-luks-secret --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
-	kubectl delete storageclass "$SC_NAME" "$SC_NAME-raw" "$SC_NAME-local" "$SC_NAME-bad" --ignore-not-found >/dev/null 2>&1 || true
+	kubectl delete storageclass \
+		"$SC_NAME" "$SC_NAME-raw" "$SC_NAME-local" "$SC_NAME-bad" \
+		"$SC_NAME-inodes" "$SC_NAME-opts" "$SC_NAME-badopts" \
+		"$SC_NAME-wffc" "$SC_NAME-trim" "$SC_NAME-liveclone" \
+		"$SC_NAME-xfs" "$SC_NAME-luks" "$SC_NAME-qos" \
+		--ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" "$SC_NAME-live" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete clusterrole,clusterrolebinding loop-verify-loop-csi-controller loop-verify-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
 	# Leftover PVs keep their pool directory, so remove both.
@@ -210,7 +312,8 @@ cleanup() {
 		python3 -c '
 import json, sys
 for pv in json.load(sys.stdin)["items"]:
-    if pv.get("spec", {}).get("storageClassName") == sys.argv[1]:
+    sc = pv.get("spec", {}).get("storageClassName", "")
+    if sc == sys.argv[1] or sc.startswith(sys.argv[1] + "-"):
         print(pv["metadata"]["name"])
 ' "$SC_NAME" | xargs -r kubectl delete pv --wait=false
 	for n in "$NODE_A" "$NODE_B"; do
@@ -337,6 +440,7 @@ snapshotClass:
   strategy: auto
   allowLiveCopy: false
 controller:
+  replicas: $CTRL_REPLICAS
   nodeSelector: {$LABEL_KEY: "true"}
 node:
   nodeSelector: {$LABEL_KEY: "true"}
@@ -362,12 +466,11 @@ metadata: {name: $SC_NAME-bad}
 provisioner: $DRIVER
 parameters: {pool: $POOL_NAME, directIo: required}
 EOF
-wait_for 600 "controller" bash -c "
-  [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 5 ]]"
+wait_for_controller
 wait_for 600 "node plugin on both nodes" bash -c "
   [[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=node --field-selector spec.nodeName=$NODE_A -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 3 &&
      \$(kubectl -n $NS get pod -l app.kubernetes.io/component=node --field-selector spec.nodeName=$NODE_B -o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 3 ]]"
-pass "driver controller and node plugins are ready"
+pass "driver controller ($CTRL_REPLICAS replicas) and node plugins are ready"
 
 section "T1 provision"
 cat <<EOF | kc apply -f - >/dev/null
@@ -758,6 +861,601 @@ if [[ -n $restarts && -z $(tr ' ' '\n' <<<"$restarts" | grep -v '^0$' | grep -v 
 	pass "S7 no driver container restarted (liveness probes healthy)"
 else
 	fail "S7 driver containers restarted: $restarts"
+fi
+
+section "V1 Prometheus metrics scrape"
+CTRL_METRICS_SVC="loop-verify-loop-csi-controller-metrics"
+NODE_METRICS_SVC="loop-verify-loop-csi-node-metrics"
+if kc get svc "$CTRL_METRICS_SVC" "$NODE_METRICS_SVC" >/dev/null 2>&1; then
+	pass "V1 controller and node metrics services exist"
+else
+	fail "V1 metrics services missing"
+fi
+pvc verify-v1 "$SC_NAME" 1Gi
+wait_for 120 "V1 PVC bound" pvc_bound verify-v1
+run_pod verify-v1-pod "$NODE_A" verify-v1
+if wait_for 180 "V1 pod on $NODE_A" pod_running_on verify-v1-pod "$NODE_A"; then
+	kc exec verify-v1-pod -- sh -c 'echo v1 > /data/v1 && sync' >/dev/null 2>&1 || true
+	CTRL_METRICS=$(scrape_metrics_path "services/$CTRL_METRICS_SVC" "svc/$CTRL_METRICS_SVC" 9809)
+	if grep -q '^loop_csi_rpc_requests_total{' <<<"$CTRL_METRICS" &&
+		grep -q "^loop_csi_pool_bytes_available{pool=\"$POOL_NAME\"}" <<<"$CTRL_METRICS" &&
+		grep -q "^loop_csi_pool_usable{pool=\"$POOL_NAME\"} 1" <<<"$CTRL_METRICS"; then
+		pass "V1 controller /metrics exposes RPC and pool capacity metrics"
+	else
+		fail "V1 controller /metrics missing expected metrics"
+	fi
+	NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
+	NODE_METRICS=$(scrape_metrics_path "pods/$NODE_A_POD" "pod/$NODE_A_POD" 9809)
+	NODE_SVC_METRICS=$(scrape_metrics_path "services/$NODE_METRICS_SVC" "svc/$NODE_METRICS_SVC" 9809)
+	if grep -q '^loop_csi_rpc_requests_total{' <<<"$NODE_METRICS" &&
+		grep -q '^loop_csi_node_published_volumes{mode="rw"}' <<<"$NODE_METRICS" &&
+		grep -q '^loop_csi_node_lease_max_age_seconds' <<<"$NODE_METRICS" &&
+		grep -q '^loop_csi_rpc_requests_total{' <<<"$NODE_SVC_METRICS"; then
+		pass "V1 node /metrics exposes RPC, published volumes, and lease age metrics"
+	else
+		fail "V1 node /metrics missing expected metrics"
+	fi
+else
+	fail "V1 pod did not start on $NODE_A"
+fi
+kc delete pod verify-v1-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v1 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V2 bytesPerInode and mountOptions"
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-inodes}
+provisioner: $DRIVER
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", bytesPerInode: "4096"}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-opts}
+provisioner: $DRIVER
+mountOptions: [relatime, nodelalloc, nosuid]
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO"}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-badopts}
+provisioner: $DRIVER
+mountOptions: [errors=panic]
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO"}
+EOF
+pvc verify-v2-def "$SC_NAME" 1Gi
+pvc verify-v2-ino "$SC_NAME-inodes" 1Gi
+wait_for 120 "V2 PVCs bound" bash -c "
+	[[ \$(kubectl -n $NS get pvc verify-v2-def -o jsonpath='{.status.phase}') == Bound &&
+	   \$(kubectl -n $NS get pvc verify-v2-ino -o jsonpath='{.status.phase}') == Bound ]]"
+run_pod verify-v2-def-pod "$NODE_A" verify-v2-def
+run_pod verify-v2-ino-pod "$NODE_A" verify-v2-ino
+if wait_for 180 "V2 default pod" pod_running_on verify-v2-def-pod "$NODE_A" &&
+	wait_for 180 "V2 dense-inode pod" pod_running_on verify-v2-ino-pod "$NODE_A"; then
+	INO_DEF=$(kc exec verify-v2-def-pod -- df -Pi /data 2>/dev/null | python3 -c 'import sys; lines=sys.stdin.read().splitlines(); print(lines[-1].split()[1] if lines else "")' || true)
+	INO_4K=$(kc exec verify-v2-ino-pod -- df -Pi /data 2>/dev/null | python3 -c 'import sys; lines=sys.stdin.read().splitlines(); print(lines[-1].split()[1] if lines else "")' || true)
+	if [[ -n $INO_DEF && -n $INO_4K ]] && ((INO_4K >= INO_DEF * 3)); then
+		pass "V2 bytesPerInode=4096 produced $INO_4K inodes vs default $INO_DEF"
+	else
+		fail "V2 bytesPerInode=4096 did not increase inodes sufficiently ($INO_4K vs $INO_DEF)"
+	fi
+else
+	fail "V2 inode comparison pods did not start"
+fi
+kc delete pod verify-v2-def-pod verify-v2-ino-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v2-def verify-v2-ino --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+pvc verify-v2-opts "$SC_NAME-opts" 1Gi
+wait_for 120 "V2 mountOptions PVC bound" pvc_bound verify-v2-opts
+V2_OPTS_VOL=$(kc get pvc verify-v2-opts -o jsonpath='{.spec.volumeName}')
+run_pod verify-v2-opts-pod "$NODE_A" verify-v2-opts
+if wait_for 180 "V2 mountOptions pod" pod_running_on verify-v2-opts-pod "$NODE_A"; then
+	MOUNT_LINE=$(kc exec verify-v2-opts-pod -- grep ' /data ' /proc/mounts || true)
+	HOST_MOUNT_LINE=$(on_node "$NODE_A" grep "$V2_OPTS_VOL" /proc/mounts | head -1 || true)
+	if grep -q 'relatime' <<<"$MOUNT_LINE" && grep -q 'nodelalloc' <<<"$MOUNT_LINE" &&
+		grep -q 'relatime' <<<"$HOST_MOUNT_LINE" && grep -q 'nodelalloc' <<<"$HOST_MOUNT_LINE" && grep -q 'nosuid' <<<"$HOST_MOUNT_LINE"; then
+		pass "V2 mountOptions applied in pod ($MOUNT_LINE) and host mount ($HOST_MOUNT_LINE)"
+	else
+		fail "V2 mountOptions missing (pod: $MOUNT_LINE ; host: $HOST_MOUNT_LINE)"
+	fi
+else
+	fail "V2 mountOptions pod did not start"
+fi
+kc delete pod verify-v2-opts-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v2-opts --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+pvc verify-v2-badopts "$SC_NAME-badopts" 1Gi
+sleep 15
+badopts_ev=$(kc get events --field-selector involvedObject.name=verify-v2-badopts -o jsonpath='{range .items[*]}{.message}{"\n"}{end}')
+if ! pvc_bound verify-v2-badopts && grep -Eqi 'not allowed|mount flag|InvalidArgument' <<<"$badopts_ev"; then
+	pass "V2 invalid mountOptions StorageClass rejected"
+else
+	fail "V2 invalid mountOptions StorageClass was not rejected: $(tail -1 <<<"$badopts_ev")"
+fi
+kc delete pvc verify-v2-badopts --wait=false --ignore-not-found >/dev/null 2>&1 || true
+
+section "V3 topology, CSINode capacity, CSIStorageCapacity, and WaitForFirstConsumer"
+TOPO_KEY="$DRIVER/pool-$POOL_NAME"
+for n in "$NODE_A" "$NODE_B"; do
+	if kubectl get csinode "$n" -o json | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+drv, topo = sys.argv[1], sys.argv[2]
+for d in (doc.get("spec") or {}).get("drivers") or []:
+    if d.get("name") == drv:
+        cnt = (d.get("allocatable") or {}).get("count", 0)
+        keys = d.get("topologyKeys") or []
+        if cnt and int(cnt) > 0 and topo in keys:
+            sys.exit(0)
+sys.exit(1)
+' "$DRIVER" "$TOPO_KEY"; then
+		pass "V3 CSINode $n has allocatable.count > 0 and topology key $TOPO_KEY"
+	else
+		fail "V3 CSINode $n missing allocatable.count or topology key $TOPO_KEY"
+	fi
+done
+if wait_for 120 "CSIStorageCapacity populated" csi_capacity_present "$SC_NAME"; then
+	pass "V3 CSIStorageCapacity populated for $SC_NAME"
+else
+	fail "V3 CSIStorageCapacity not populated for $SC_NAME"
+fi
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-wffc}
+provisioner: $DRIVER
+volumeBindingMode: WaitForFirstConsumer
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO"}
+EOF
+pvc verify-v3-wffc "$SC_NAME-wffc" 1Gi
+sleep 10
+if [[ $(kc get pvc verify-v3-wffc -o jsonpath='{.status.phase}') == Pending ]]; then
+	pass "V3 WaitForFirstConsumer PVC stays Pending until Pod is scheduled"
+else
+	fail "V3 WaitForFirstConsumer PVC bound prematurely"
+fi
+run_pod verify-v3-pod "$NODE_B" verify-v3-wffc
+if wait_for 180 "V3 consumer pod" pod_running_on verify-v3-pod "$NODE_B" && pvc_bound verify-v3-wffc; then
+	pass "V3 WaitForFirstConsumer PVC bound and mounted on $NODE_B after Pod scheduled"
+else
+	fail "V3 WaitForFirstConsumer pod/PVC failed to bind and run"
+fi
+kc delete pod verify-v3-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v3-wffc --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V4 HA controller and PodDisruptionBudget"
+CTRL_READY=$(kc get deployment loop-verify-loop-csi-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)
+if [[ $CTRL_READY == "$CTRL_REPLICAS" ]] && kc get pdb loop-verify-loop-csi-controller >/dev/null 2>&1; then
+	pass "V4 $CTRL_READY controller pods Ready and PodDisruptionBudget exists"
+else
+	fail "V4 expected $CTRL_REPLICAS Ready controller pods and PDB (ready=$CTRL_READY)"
+fi
+CTRL_VICTIM=$(kc get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.name}')
+kc delete pod "$CTRL_VICTIM" --wait=false >/dev/null
+pvc verify-v4-ha "$SC_NAME" 1Gi
+if wait_for 120 "V4 HA PVC bound during controller failover" pvc_bound verify-v4-ha; then
+	pass "V4 provisioning succeeded while controller pod $CTRL_VICTIM was deleted"
+else
+	fail "V4 provisioning failed during controller failover"
+fi
+kc delete pvc verify-v4-ha --wait=true --ignore-not-found >/dev/null 2>&1 || true
+wait_for_controller
+
+section "V5 periodic online FITRIM"
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-trim}
+provisioner: $DRIVER
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", trimInterval: "10s", trimMinLength: "1048576"}
+EOF
+pvc verify-v5-trim "$SC_NAME-trim" 1Gi
+wait_for 120 "V5 PVC bound" pvc_bound verify-v5-trim
+V5_VOL=$(kc get pvc verify-v5-trim -o jsonpath='{.spec.volumeName}')
+V5_IMG="$POOL_DIR/$V5_VOL/disk.img"
+run_pod verify-v5-pod "$NODE_A" verify-v5-trim
+if wait_for 180 "V5 pod on $NODE_A" pod_running_on verify-v5-pod "$NODE_A"; then
+	NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
+	BEFORE_TRIMS=$(trim_periodic_count "$NODE_A_POD" || echo 0)
+	BEFORE_TRIMS=${BEFORE_TRIMS:-0}
+	kc exec verify-v5-pod -- bash -c 'dd if=/dev/urandom of=/data/trim.bin bs=1M count=64 status=none && sync' >/dev/null
+	BEFORE_V5_DU=$(pool_du "$NODE_A" "$V5_IMG" || echo 0)
+	BEFORE_V5_DU=${BEFORE_V5_DU:-0}
+	kc exec verify-v5-pod -- bash -c 'rm -f /data/trim.bin && sync' >/dev/null
+	v5_ok=0
+	AFTER_TRIMS=$BEFORE_TRIMS
+	v5_deadline=$((SECONDS + 60))
+	while ((SECONDS < v5_deadline)); do
+		AFTER_TRIMS=$(trim_periodic_count "$NODE_A_POD" || echo 0)
+		AFTER_TRIMS=${AFTER_TRIMS:-0}
+		if ((AFTER_TRIMS > BEFORE_TRIMS)); then
+			v5_ok=1
+			break
+		fi
+		sleep 3
+	done
+	AFTER_V5_DU=$(pool_du "$NODE_A" "$V5_IMG" || echo 0)
+	AFTER_V5_DU=${AFTER_V5_DU:-0}
+	if ((v5_ok == 1)); then
+		pass "V5 periodic FITRIM incremented loop_csi_trim_runs_total ($BEFORE_TRIMS -> $AFTER_TRIMS) while pod stayed running"
+		if ((AFTER_V5_DU < BEFORE_V5_DU)); then
+			pass "V5 periodic FITRIM reclaimed pool space ($BEFORE_V5_DU -> $AFTER_V5_DU bytes)"
+		else
+			note "V5 shared filesystem did not reclaim sparse space ($BEFORE_V5_DU -> $AFTER_V5_DU bytes)"
+		fi
+	else
+		fail "V5 loop_csi_trim_runs_total did not increase ($BEFORE_TRIMS -> $AFTER_TRIMS)"
+	fi
+else
+	fail "V5 pod did not start on $NODE_A"
+fi
+kc delete pod verify-v5-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v5-trim --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V6 loop-csi inspect --json and --clean-temp"
+pvc verify-v6-pvc "$SC_NAME" 1Gi
+wait_for 120 "V6 PVC bound" pvc_bound verify-v6-pvc
+V6_VOL=$(kc get pvc verify-v6-pvc -o jsonpath='{.spec.volumeName}')
+run_pod verify-v6-pod "$NODE_A" verify-v6-pvc
+if wait_for 180 "V6 pod on $NODE_A" pod_running_on verify-v6-pod "$NODE_A"; then
+	on_node "$NODE_A" sh -c "printf stale > '$POOL_DIR/$V6_VOL/.disk.img.creating-test' && touch -d '2 hours ago' '$POOL_DIR/$V6_VOL/.disk.img.creating-test'"
+	CTRL_POD=$(kc get pod -l app.kubernetes.io/component=controller --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+	[[ -z $CTRL_POD ]] && CTRL_POD=$(kc get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.name}')
+	if INSPECT_JSON=$(kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --json --pool "$POOL_NAME=$POOL_DIR" --pool "local=$LOCAL_DIR") && python3 -c '
+import json, sys
+reports = json.loads(sys.stdin.read())
+pool, vol = sys.argv[1], sys.argv[2]
+by_pool = {r["pool"]: r for r in reports}
+p = by_pool.get(pool)
+assert p and p["usable"] and p["totalBytes"] > 0, p
+vols = {v["name"]: v for v in (p.get("volumes") or [])}
+v = vols.get(vol)
+assert v and v["lockState"] == "exclusive" and v["leaseFresh"], v
+assert ".disk.img.creating-test" in (v.get("tempFiles") or []), v
+' "$POOL_NAME" "$V6_VOL" <<<"$INSPECT_JSON"; then
+		pass "V6 loop-csi inspect --json reported usable pool, live lock/lease, and stale temp file"
+	else
+		fail "V6 loop-csi inspect --json output unexpected"
+	fi
+	if kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --json --clean-temp --min-age 1h --pool "$POOL_NAME=$POOL_DIR" --pool "local=$LOCAL_DIR" >/dev/null &&
+		! on_node "$NODE_A" test -e "$POOL_DIR/$V6_VOL/.disk.img.creating-test" &&
+		on_node "$NODE_A" test -f "$POOL_DIR/$V6_VOL/disk.img"; then
+		pass "V6 loop-csi inspect --clean-temp removed stale .disk.img.creating-test and kept disk.img"
+	else
+		fail "V6 loop-csi inspect --clean-temp did not clean .disk.img.creating-test properly"
+	fi
+else
+	fail "V6 pod did not start on $NODE_A"
+fi
+kc delete pod verify-v6-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v6-pvc --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V7 online volume clone (allowLiveClone)"
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-liveclone}
+provisioner: $DRIVER
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", allowLiveClone: "true"}
+EOF
+pvc verify-v7-src "$SC_NAME-liveclone" 1Gi
+wait_for 120 "V7 source PVC bound" pvc_bound verify-v7-src
+run_pod verify-v7-src-pod "$NODE_A" verify-v7-src
+if wait_for 180 "V7 source pod" pod_running_on verify-v7-src-pod "$NODE_A"; then
+	kc exec verify-v7-src-pod -- bash -c '
+		set -e
+		mkdir -p /data/live
+		dd if=/dev/urandom of=/data/live/blob.bin bs=1M count=32 status=none
+		echo live-clone > /data/live/note.txt
+		sync
+	'
+	V7_SRC_SHA=$(pod_sha verify-v7-src-pod /data/live)
+	pvc verify-v7-clone "$SC_NAME-liveclone" 1Gi '{name: verify-v7-src, kind: PersistentVolumeClaim}'
+	wait_for 300 "V7 live clone PVC bound" pvc_bound verify-v7-clone
+	run_pod verify-v7-clone-pod "$NODE_B" verify-v7-clone
+	if wait_for 180 "V7 clone pod" pod_running_on verify-v7-clone-pod "$NODE_B"; then
+		V7_CLONE_SHA=$(pod_sha verify-v7-clone-pod /data/live)
+		if [[ $V7_SRC_SHA == "$V7_CLONE_SHA" ]]; then
+			pass "V7 live clone of mounted RW PVC matched source digest ($V7_CLONE_SHA)"
+		else
+			fail "V7 live clone digest mismatch: $V7_SRC_SHA != $V7_CLONE_SHA"
+		fi
+	else
+		fail "V7 clone pod did not start"
+	fi
+else
+	fail "V7 source pod did not start"
+fi
+kc delete pod verify-v7-src-pod verify-v7-clone-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v7-clone verify-v7-src --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V8 multi-FS xfs, online xfs_growfs, and concurrent clone mount"
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-xfs}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", fsType: xfs}
+EOF
+pvc verify-v8-xfs "$SC_NAME-xfs" 1Gi
+wait_for 120 "V8 xfs PVC bound" pvc_bound verify-v8-xfs
+V8_VOL=$(kc get pvc verify-v8-xfs -o jsonpath='{.spec.volumeName}')
+run_pod verify-v8-pod "$NODE_A" verify-v8-xfs
+if wait_for 180 "V8 xfs pod" pod_running_on verify-v8-pod "$NODE_A"; then
+	V8_FS=$(kc exec verify-v8-pod -- stat -f -c %T /data 2>/dev/null || true)
+	kc exec verify-v8-pod -- bash -c '
+		set -e
+		mkdir -p /data/xfsdir
+		dd if=/dev/urandom of=/data/xfsdir/data.bin bs=1M count=16 status=none
+		echo xfs-ok > /data/xfsdir/hello.txt
+		sync
+	'
+	V8_SHA=$(pod_sha verify-v8-pod /data/xfsdir)
+	kc patch pvc verify-v8-xfs -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+	if wait_for 300 "V8 xfs expanded" df_mb_at_least verify-v8-pod 1800 && [[ $V8_FS == xfs ]]; then
+		pass "V8 xfs mounted ($V8_FS) and expanded online via xfs_growfs"
+	else
+		fail "V8 xfs mount or expansion failed (fs=$V8_FS)"
+	fi
+	kc delete pod verify-v8-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	wait_for 120 "V8 volume unpublished" volume_unpublished "$NODE_A" "$V8_VOL" || true
+
+	pvc verify-v8-xfs-clone "$SC_NAME-xfs" 2Gi '{name: verify-v8-xfs, kind: PersistentVolumeClaim}'
+	wait_for 300 "V8 xfs clone PVC bound" pvc_bound verify-v8-xfs-clone
+	V8_CLONE_VOL=$(kc get pvc verify-v8-xfs-clone -o jsonpath='{.spec.volumeName}')
+	run_pod verify-v8-rw1 "$NODE_A" verify-v8-xfs
+	run_pod verify-v8-rw2 "$NODE_A" verify-v8-xfs-clone
+	if wait_for 180 "V8 original xfs RW on $NODE_A" pod_running_on verify-v8-rw1 "$NODE_A" &&
+		wait_for 180 "V8 clone xfs RW on $NODE_A" pod_running_on verify-v8-rw2 "$NODE_A" &&
+		[[ $(pod_sha verify-v8-rw2 /data/xfsdir) == "$V8_SHA" ]]; then
+		pass "V8 original and cloned xfs volumes mounted concurrently RW on $NODE_A with matching data"
+	else
+		fail "V8 concurrent same-node xfs clone mount failed"
+	fi
+	kc delete pod verify-v8-rw1 verify-v8-rw2 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	wait_for 120 "V8 source unpublished" volume_unpublished "$NODE_A" "$V8_VOL" || true
+	wait_for 120 "V8 clone unpublished" volume_unpublished "$NODE_A" "$V8_CLONE_VOL" || true
+	run_pod verify-v8-ro1 "$NODE_A" verify-v8-xfs true
+	run_pod verify-v8-ro2 "$NODE_A" verify-v8-xfs-clone true
+	if wait_for 180 "V8 original xfs RO on $NODE_A" pod_running_on verify-v8-ro1 "$NODE_A" &&
+		wait_for 180 "V8 clone xfs RO on $NODE_A" pod_running_on verify-v8-ro2 "$NODE_A" &&
+		kc exec verify-v8-ro1 -- grep ' /data ' /proc/mounts | grep -q 'nouuid'; then
+		pass "V8 concurrent RO xfs mounts on $NODE_A use nouuid"
+	else
+		fail "V8 concurrent RO xfs mounts failed"
+	fi
+	kc delete pod verify-v8-ro1 verify-v8-ro2 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+else
+	fail "V8 xfs pod did not start"
+fi
+kc delete pvc verify-v8-xfs-clone verify-v8-xfs --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V9 raw block volume, online expand, and cross-node fence"
+cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: verify-v9-blk}
+spec:
+  storageClassName: $SC_NAME
+  volumeMode: Block
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+wait_for 120 "V9 block PVC bound" pvc_bound verify-v9-blk
+V9_VOL=$(kc get pvc verify-v9-blk -o jsonpath='{.spec.volumeName}')
+run_block_pod verify-v9-pod-a "$NODE_A" verify-v9-blk
+if wait_for 180 "V9 block pod on $NODE_A" pod_running_on verify-v9-pod-a "$NODE_A"; then
+	if kc exec verify-v9-pod-a -- test -b /dev/xvdblk &&
+		[[ $(kc exec verify-v9-pod-a -- blockdev --getsize64 /dev/xvdblk 2>/dev/null || true) == 1073741824 ]]; then
+		pass "V9 block device exposed at /dev/xvdblk (1GiB)"
+	else
+		fail "V9 block device missing or unexpected initial size"
+	fi
+	kc exec verify-v9-pod-a -- sh -c 'printf "BLOCK-V9-MARKER" | dd of=/dev/xvdblk bs=512 count=1 conv=notrunc,fsync status=none'
+	if [[ $(kc exec verify-v9-pod-a -- sh -c 'dd if=/dev/xvdblk bs=512 count=1 status=none | tr -d "\0"' 2>/dev/null || true) == BLOCK-V9-MARKER ]]; then
+		pass "V9 raw block write and read-back succeeded"
+	else
+		fail "V9 raw block read-back mismatch"
+	fi
+	kc patch pvc verify-v9-blk -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+	if wait_for 300 "V9 block expanded" block_size_is verify-v9-pod-a 2147483648; then
+		pass "V9 raw block device expanded online to 2GiB"
+	else
+		fail "V9 raw block device did not expand online"
+	fi
+	run_block_pod verify-v9-pod-b "$NODE_B" verify-v9-blk
+	if refused_with verify-v9-pod-b "in use|FailedPrecondition|mounted" 90; then
+		pass "V9 cross-node second block writer on $NODE_B refused"
+	else
+		fail "V9 cross-node second block writer was not refused"
+	fi
+	del_pod verify-v9-pod-b
+	kc delete pod verify-v9-pod-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	wait_for 120 "V9 block unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V9_VOL" || true
+	run_block_pod verify-v9-pod-b2 "$NODE_B" verify-v9-blk
+	if wait_for 180 "V9 block takeover on $NODE_B" pod_running_on verify-v9-pod-b2 "$NODE_B" &&
+		[[ $(kc exec verify-v9-pod-b2 -- sh -c 'dd if=/dev/xvdblk bs=512 count=1 status=none | tr -d "\0"' 2>/dev/null || true) == BLOCK-V9-MARKER ]]; then
+		pass "V9 block takeover on $NODE_B preserved raw data"
+	else
+		fail "V9 block takeover on $NODE_B failed"
+	fi
+else
+	fail "V9 block pod did not start on $NODE_A"
+fi
+kc delete pod verify-v9-pod-b2 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v9-blk --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+section "V10 CSI inline ephemeral and generic ephemeral volumes"
+cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: verify-v10-inline}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $NODE_A}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: shell
+      image: $IMAGE
+      command: ["sleep", "infinity"]
+      volumeMounts: [{name: eph, mountPath: /data}]
+  volumes:
+    - name: eph
+      csi:
+        driver: $DRIVER
+        volumeAttributes:
+          pool: $POOL_NAME
+          directIO: "$DIRECT_IO"
+          size: "1Gi"
+EOF
+if wait_for 180 "V10 inline ephemeral pod" pod_running_on verify-v10-inline "$NODE_A"; then
+	kc exec verify-v10-inline -- sh -c 'echo inline-ok > /data/inline.txt && sync'
+	if [[ -n $(on_node "$NODE_A" ls -A "$POOL_DIR/.ephemeral" 2>/dev/null) ]]; then
+		pass "V10 inline ephemeral directory created under $POOL_DIR/.ephemeral"
+	else
+		fail "V10 inline ephemeral directory missing under $POOL_DIR/.ephemeral"
+	fi
+	kc delete pod verify-v10-inline --wait=true >/dev/null 2>&1 || true
+	if wait_for 120 "V10 .ephemeral cleanup" ephemeral_dir_empty "$NODE_A"; then
+		pass "V10 inline ephemeral directory cleaned up after pod deletion"
+	else
+		fail "V10 inline ephemeral directory left behind after pod deletion"
+	fi
+else
+	fail "V10 inline ephemeral pod did not start"
+fi
+cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: verify-v10-generic}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $NODE_B}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: shell
+      image: $IMAGE
+      command: ["sleep", "infinity"]
+      volumeMounts: [{name: eph, mountPath: /data}]
+  volumes:
+    - name: eph
+      ephemeral:
+        volumeClaimTemplate:
+          spec:
+            accessModes: [ReadWriteOnce]
+            storageClassName: $SC_NAME
+            resources:
+              requests:
+                storage: 1Gi
+EOF
+if wait_for 180 "V10 generic ephemeral pod" pod_running_on verify-v10-generic "$NODE_B"; then
+	kc exec verify-v10-generic -- sh -c 'echo generic-ok > /data/generic.txt && sync'
+	if pvc_bound verify-v10-generic-eph; then
+		pass "V10 generic ephemeral PVC verify-v10-generic-eph bound and mounted"
+	else
+		fail "V10 generic ephemeral PVC verify-v10-generic-eph not bound"
+	fi
+	kc delete pod verify-v10-generic --wait=true >/dev/null 2>&1 || true
+	if wait_for 180 "V10 generic ephemeral PVC cleanup" pvc_deleted verify-v10-generic-eph; then
+		pass "V10 generic ephemeral PVC deleted after pod deletion"
+	else
+		fail "V10 generic ephemeral PVC survived pod deletion"
+	fi
+else
+	fail "V10 generic ephemeral pod did not start"
+fi
+
+section "V11 LUKS2 encrypted volume, online expand, and cross-node move"
+kc create secret generic verify-luks-secret --from-literal=passphrase='super-secret-luks2-passphrase-2026' --dry-run=client -o yaml | kc apply -f - >/dev/null
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-luks}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters:
+  pool: $POOL_NAME
+  directIO: "$DIRECT_IO"
+  encrypted: "true"
+  csi.storage.k8s.io/node-publish-secret-name: verify-luks-secret
+  csi.storage.k8s.io/node-publish-secret-namespace: $NS
+EOF
+pvc verify-v11-luks "$SC_NAME-luks" 1Gi
+wait_for 120 "V11 LUKS PVC bound" pvc_bound verify-v11-luks
+V11_VOL=$(kc get pvc verify-v11-luks -o jsonpath='{.spec.volumeName}')
+V11_IMG="$POOL_DIR/$V11_VOL/disk.img"
+V11_MARKER="SECRET-CIPHERTEXT-CHECK-V11-998877"
+run_pod verify-v11-pod-a "$NODE_A" verify-v11-luks
+if wait_for 180 "V11 encrypted pod on $NODE_A" pod_running_on verify-v11-pod-a "$NODE_A"; then
+	kc exec verify-v11-pod-a -- sh -c "printf '%s' '$V11_MARKER' > /data/secret.txt && sync"
+	LUKS_MAGIC=$(on_node "$NODE_A" head -c 6 "$V11_IMG" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+	if [[ $LUKS_MAGIC == 4c554b53babe ]] && ! on_node "$NODE_A" grep -F -q "$V11_MARKER" "$V11_IMG"; then
+		pass "V11 backing disk.img has LUKS2 header and zero plaintext marker"
+	else
+		fail "V11 backing disk.img LUKS check failed (magic=$LUKS_MAGIC)"
+	fi
+	kc patch pvc verify-v11-luks -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+	if wait_for 300 "V11 LUKS expanded" df_mb_at_least verify-v11-pod-a 1800; then
+		pass "V11 LUKS2 encrypted volume expanded online"
+	else
+		fail "V11 LUKS2 encrypted volume did not expand online"
+	fi
+	kc delete pod verify-v11-pod-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	wait_for 120 "V11 encrypted volume unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V11_VOL" || true
+	run_pod verify-v11-pod-b "$NODE_B" verify-v11-luks
+	if wait_for 180 "V11 encrypted pod on $NODE_B" pod_running_on verify-v11-pod-b "$NODE_B" &&
+		[[ $(kc exec verify-v11-pod-b -- cat /data/secret.txt 2>/dev/null || true) == "$V11_MARKER" ]]; then
+		pass "V11 encrypted volume moved to $NODE_B and read plaintext intact"
+	else
+		fail "V11 encrypted volume move to $NODE_B failed"
+	fi
+else
+	fail "V11 encrypted pod did not start on $NODE_A"
+fi
+kc delete pod verify-v11-pod-b --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v11-luks --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete secret verify-luks-secret --ignore-not-found >/dev/null 2>&1 || true
+
+section "V12 block I/O QoS (iopsLimit/bpsLimit)"
+cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-qos}
+provisioner: $DRIVER
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", iopsLimit: "500", bpsLimit: "50Mi"}
+EOF
+pvc verify-v12-qos "$SC_NAME-qos" 1Gi
+wait_for 120 "V12 QoS PVC bound" pvc_bound verify-v12-qos
+run_pod verify-v12-pod "$NODE_A" verify-v12-qos
+if wait_for 180 "V12 QoS pod on $NODE_A" pod_running_on verify-v12-pod "$NODE_A" &&
+	kc exec verify-v12-pod -- sh -c 'echo qos-ok > /data/qos.txt && sync' >/dev/null 2>&1; then
+	pass "V12 QoS-enabled volume published and writable on $NODE_A"
+	V12_UID=$(kc get pod verify-v12-pod -o jsonpath='{.metadata.uid}')
+	V12_UID_UNDER=${V12_UID//-/_}
+	if on_node "$NODE_A" grep -qw io /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+		POD_CG=$(on_node "$NODE_A" find /sys/fs/cgroup -maxdepth 4 -type d \( -name "*pod${V12_UID}*" -o -name "*pod${V12_UID_UNDER}*" \) 2>/dev/null | head -1 || true)
+		IOMAX=""
+		if [[ -n $POD_CG ]]; then
+			IOMAX=$(on_node "$NODE_A" cat "$POD_CG/io.max" 2>/dev/null || true)
+		fi
+		if grep -q 'rbps=52428800' <<<"$IOMAX" && grep -q 'riops=500' <<<"$IOMAX"; then
+			pass "V12 cgroup v2 io.max enforced on $NODE_A ($IOMAX)"
+		else
+			note "V12 cgroup v2 io controller not delegated to pod cgroup ($POD_CG); graceful fallback succeeded"
+		fi
+	else
+		note "V12 host cgroup v2 io controller not enabled on $NODE_A; graceful fallback succeeded"
+	fi
+else
+	fail "V12 QoS pod failed to start or write"
+fi
+kc delete pod verify-v12-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+kc delete pvc verify-v12-qos --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+restarts_after=$(kc get pod -l app.kubernetes.io/name=loop-csi -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
+if [[ -n $restarts_after && -z $(tr ' ' '\n' <<<"$restarts_after" | grep -v '^0$' | grep -v '^$') ]]; then
+	pass "post-V12 zero driver container restarts across full verification suite"
+else
+	fail "post-V12 driver containers restarted: $restarts_after"
 fi
 
 section "summary"
