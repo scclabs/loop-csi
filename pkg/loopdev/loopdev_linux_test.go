@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sectors(t *testing.T, d *Device) int64 {
@@ -86,17 +87,7 @@ func TestLinuxAttach(t *testing.T) {
 
 	// Autoclear: closing the last opener detaches the device.
 	_ = h.Close()
-	if found, _ := FindByBackingFile(img); len(found) != 0 {
-		// Some kernels clear asynchronously; an explicit detach must work.
-		for _, f := range found {
-			if err := Detach(f.Path); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if found, _ := FindByBackingFile(img); len(found) != 0 {
-		t.Fatalf("device survived close and detach: %+v", found)
-	}
+	waitDetached(t, img, "after close")
 
 	ro, h2, err := attachPath(img, Options{ReadOnly: true, DirectIO: DirectIOPreferred})
 	if err != nil {
@@ -107,6 +98,7 @@ func TestLinuxAttach(t *testing.T) {
 		t.Errorf("read-only attach: /sys/block/loop%d/ro = %q, %v", ro.Number, flag, err)
 	}
 	_ = h2.Close()
+	waitDetached(t, img, "after read-only close")
 
 	// KeepBound: the device survives its last opener and needs Detach.
 	kb, h3, err := attachPath(img, Options{ReadOnly: true, DirectIO: DirectIOOff, KeepBound: true})
@@ -120,8 +112,28 @@ func TestLinuxAttach(t *testing.T) {
 	if err := Detach(kb.Path); err != nil {
 		t.Fatal(err)
 	}
-	if found, _ := FindByBackingFile(img); len(found) != 0 {
-		t.Fatalf("KeepBound device survived Detach: %+v", found)
+	waitDetached(t, img, "after Detach")
+}
+
+func waitDetached(t *testing.T, img, phase string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		found, err := FindByBackingFile(img)
+		if err != nil {
+			t.Fatalf("FindByBackingFile %s: %v", phase, err)
+		}
+		if len(found) == 0 {
+			return
+		}
+		for _, f := range found {
+			// Some kernels or udev/blkid probe hold a loop device briefly after close.
+			_ = Detach(f.Path)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("loop device remained bound %s: %+v", phase, found)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
