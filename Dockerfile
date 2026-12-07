@@ -15,12 +15,13 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 	go build -a -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o loop-csi ./cmd/loop-csi
 
-# The driver uses userland tools from e2fsprogs: mkfs.ext4, e2fsck and resize2fs.
-# Bookworm ships e2fsprogs 1.47, which supports disabling orphan_file for older
-# host kernels.
+# The driver uses userland tools from e2fsprogs (mkfs.ext4, e2fsck, resize2fs,
+# tune2fs), xfsprogs (mkfs.xfs, xfs_repair, xfs_growfs, xfs_admin), and
+# cryptsetup-bin (cryptsetup for LUKS2 encryption). Bookworm ships e2fsprogs
+# 1.47, which supports disabling orphan_file for older host kernels.
 FROM debian:bookworm-slim
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends e2fsprogs \
+	&& apt-get install -y --no-install-recommends e2fsprogs xfsprogs cryptsetup-bin \
 	&& rm -rf /var/lib/apt/lists/*
 COPY --from=builder /workspace/loop-csi /loop-csi
 ENTRYPOINT ["/loop-csi"]

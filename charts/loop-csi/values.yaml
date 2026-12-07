@@ -1,8 +1,8 @@
 # Default values for loop-csi.
 #
-# loop-csi serves ReadWriteOnce volumes as sparse ext4 images (disk.img) on a
-# shared filesystem (IBM Storage Scale / GPFS, VAST NFS, CephFS) and mounts
-# them on nodes through Linux loop devices.
+# loop-csi serves ReadWriteOnce volumes as sparse ext4 or xfs images (disk.img)
+# on a shared filesystem (IBM Storage Scale / GPFS, VAST NFS, CephFS) and
+# mounts them on nodes through Linux loop devices.
 
 nameOverride: ""
 fullnameOverride: ""
@@ -21,7 +21,7 @@ imagePullSecrets: []
 
 # Shared-filesystem directories volumes are created in. Each pool must be
 # mounted at the exact same path on every node running the node DaemonSet and
-# on the node running the controller Deployment before pods start.
+# on every node running a controller Pod before pods start.
 # Example:
 #   - name: vast
 #     path: /mnt/vast/loop-csi
@@ -34,35 +34,79 @@ pools: []
 allowUnsharedPools: false
 
 # CSIDriver fsGroupPolicy. File lets kubelet apply a pod's fsGroup to the
-# ext4 filesystem of read-write volumes (read-only publishes are skipped).
+# filesystem of read-write volumes (read-only publishes are skipped).
 # None leaves ownership to the workload.
 fsGroupPolicy: File
+
+# CSIDriver podInfoOnMount passes pod UID/name/namespace in NodePublishVolume
+# (used for per-pod cgroup v2 I/O QoS limits and CSI inline ephemeral volumes).
+podInfoOnMount: true
+
+# CSIDriver storageCapacity enables CSIStorageCapacity reporting alongside
+# external-provisioner --enable-capacity.
+storageCapacity: true
+
+# Supported CSI volume lifecycle modes.
+volumeLifecycleModes:
+  - Persistent
+  - Ephemeral
+
+# Enable per-pool topology scheduling (<driverName>/pool-<pool>).
+enableTopology: true
+
+# Enable CSI VolumeAttributesClass support in csi-resizer (--feature-gates=VolumeAttributesClass=true).
+# Keep false on Kubernetes 1.32 clusters where VolumeAttributesClass is disabled by default.
+volumeAttributesClass:
+  enabled: false
 
 # One StorageClass per entry.
 # Example:
 #   - name: shared-loop-vast
 #     pool: vast
-#     directIO: required       # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
-#     readOnlyMode: mount      # mount (default: ro ext4 loop mount) | raw (ro bind-mount of disk.img dir for userspace readers like devbox-commit)
-#     trimOnUnmount: true      # FITRIM before unmount to punch holes
+#     volumeBindingMode: Immediate   # Immediate | WaitForFirstConsumer
+#     mountOptions: []               # Allowlisted ext4/xfs mount options (e.g. [noatime, discard])
+#     fsType: ext4                   # ext4 | xfs
+#     directIO: required             # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
+#     readOnlyMode: mount            # mount (default: ro loop mount) | raw (ro bind-mount of disk.img dir for userspace readers like devbox-commit)
+#     trimOnUnmount: true            # FITRIM before unmount to punch holes
 #     trimMinLength: "1048576"
-#     mmp: true                # ext4 multi-mount protection
+#     trimInterval: ""               # Periodic background FITRIM interval (e.g. 1h)
+#     mmp: true                      # ext4 multi-mount protection
+#     bytesPerInode: 0               # ext4 bytes-per-inode ratio (0 = mkfs.ext4 default, or 4096..67108864)
+#     reservedBlocksPercentage: 5    # ext4 reserved blocks percentage (0..50)
+#     allowLiveClone: false          # Allow PVC-to-PVC clone of a live RW volume via host-side freeze
+#     cloneStrategy: auto            # auto | reflink | copy
+#     encrypted: false               # LUKS2 encryption (requires nodePublishSecretName/Namespace)
+#     nodePublishSecretName: ""      # Secret containing LUKS2 passphrase (read by kubelet, never by controller)
+#     nodePublishSecretNamespace: "" # Namespace of the node-publish secret
+#     iopsLimit: 0                   # Symmetric read/write IOPS cap via cgroup v2 io.max
+#     readIopsLimit: 0
+#     writeIopsLimit: 0
+#     bpsLimit: "0"                  # Symmetric read/write bytes/sec cap (e.g. "100Mi")
+#     readBpsLimit: "0"
+#     writeBpsLimit: "0"
 #     reclaimPolicy: Delete
 #     isDefaultClass: false
 storageClasses: []
 
+# Backward-compatible default VolumeSnapshotClass.
 snapshotClass:
   create: true
   name: loop-csi-snapclass
   # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
   strategy: auto
-  # Allow a non-atomic copy of an image that is mounted read-write. Safe only
-  # when the caller freezes the filesystem around CreateSnapshot (for example
-  # FIFREEZE/FITHAW from the workload's node); otherwise the snapshot can be
-  # torn. Without it, snapshots of read-write volumes are refused with
-  # FailedPrecondition and retried until the volume is unpublished.
+  # Allow copying an image that is actively mounted read-write. When true, the
+  # controller automatically coordinates host-side FIFREEZE/FITHAW with the
+  # lease-holding node plugin around the copy (no caller-side freeze needed).
+  # Without it, copy snapshots of read-write volumes are refused with
+  # FailedPrecondition and retried until the volume is unpublished (atomic
+  # reflink and cephfs-snapdir snapshots still succeed).
   allowLiveCopy: false
   deletionPolicy: Delete
+
+# Optional list of additional VolumeSnapshotClasses (each entry accepts name,
+# strategy, allowLiveCopy, deletionPolicy, isDefaultClass, and optional create).
+snapshotClasses: []
 
 kubeletDir: /var/lib/kubelet
 leaseInterval: 10s
@@ -72,21 +116,75 @@ leaseTTL: 45s
 operationTimeout: 600s
 logLevel: info
 
+# Maximum number of volumes published on a single node.
+maxVolumesPerNode: 128
+
+# Host-side FIFREEZE/FITHAW coordination timings for live snapshots/clones.
+freezeTimeout: 30s
+freezeWait: 5s
+freezePollInterval: 100ms
+
+# Bandwidth limit for image copy operations ("0" = unlimited, e.g. "200Mi").
+copyBandwidthLimit: "0"
+
+# Capacity reservation and overprovisioning controls reported in GetCapacity /
+# CSIStorageCapacity.
+poolReservePercent: 0
+overprovisionRatio: 1.0
+
+# Background orphan temporary file garbage collection in controller.
+orphanCleanupInterval: 1h
+orphanMinAge: 1h
+
+# Maximum concurrent FITRIM operations on a single node.
+maxConcurrentTrims: 2
+
 sidecars:
   provisioner: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
   resizer: registry.k8s.io/sig-storage/csi-resizer:v1.14.0
   snapshotter: registry.k8s.io/sig-storage/csi-snapshotter:v8.3.0
   nodeDriverRegistrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
   livenessProbe: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+  # Default resource requests/limits applied to CSI sidecar containers, with
+  # optional per-sidecar overrides (provisioner, resizer, snapshotter,
+  # nodeDriverRegistrar, livenessProbe).
+  resources:
+    defaults:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+    provisioner: {}
+    resizer: {}
+    snapshotter: {}
+    nodeDriverRegistrar: {}
+    livenessProbe: {}
 
 # livenessprobe sidecar port (/healthz) for the controller and node pods. The
 # node plugin reports unhealthy when /dev/loop-control cannot be opened.
 healthPort: 9808
 
+# Prometheus metrics HTTP server (/metrics and /healthz) for controller & node.
+metrics:
+  enabled: true
+  port: 9809
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
 controller:
+  replicas: 2
+  # Defaults to RollingUpdate when replicas > 1 and Recreate when replicas <= 1.
+  strategy: {}
+  # PodDisruptionBudget rendered when enabled and replicas > 1.
+  pdb:
+    enabled: true
+    minAvailable: 1
   priorityClassName: system-cluster-critical
   nodeSelector: {}
   tolerations: []
+  # Defaults to soft podAntiAffinity (topologyKey: kubernetes.io/hostname) when empty.
+  affinity: {}
   resources:
     requests:
       cpu: 10m
@@ -94,9 +192,14 @@ controller:
 
 node:
   priorityClassName: system-node-critical
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
   nodeSelector: {}
   tolerations:
     - operator: Exists
+  affinity: {}
   resources:
     requests:
       cpu: 10m

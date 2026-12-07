@@ -35,3 +35,97 @@ helm.sh/chart: {{ include "loop-csi.chart" . }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: loop-csi
 {{- end }}
+
+{{/* Resolve sidecar container resources: per-sidecar overrides -> defaults. */}}
+{{- define "loop-csi.sidecarResources" -}}
+{{- $root := .root -}}
+{{- $scope := .scope -}}
+{{- $name := .name -}}
+{{- $res := dict -}}
+{{- if $scope -}}
+  {{- if hasKey $scope "sidecarResources" -}}
+    {{- $sr := $scope.sidecarResources -}}
+    {{- if kindIs "map" $sr -}}
+      {{- if hasKey $sr $name -}}
+        {{- if index $sr $name -}}
+          {{- $res = index $sr $name -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not $res) $root.Values -}}
+  {{- if hasKey $root.Values "sidecarResources" -}}
+    {{- $sr := $root.Values.sidecarResources -}}
+    {{- if kindIs "map" $sr -}}
+      {{- if hasKey $sr $name -}}
+        {{- if index $sr $name -}}
+          {{- $res = index $sr $name -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not $res) $root.Values.sidecars -}}
+  {{- if kindIs "map" $root.Values.sidecars -}}
+    {{- if hasKey $root.Values.sidecars "resources" -}}
+      {{- $sr := $root.Values.sidecars.resources -}}
+      {{- if kindIs "map" $sr -}}
+        {{- if hasKey $sr $name -}}
+          {{- if index $sr $name -}}
+            {{- $res = index $sr $name -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not $res) $scope -}}
+  {{- if hasKey $scope "sidecarResources" -}}
+    {{- $sr := $scope.sidecarResources -}}
+    {{- if kindIs "map" $sr -}}
+      {{- if or (hasKey $sr "requests") (hasKey $sr "limits") -}}
+        {{- $res = $sr -}}
+      {{- else if hasKey $sr "defaults" -}}
+        {{- if $sr.defaults -}}
+          {{- $res = $sr.defaults -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not $res) $root.Values -}}
+  {{- if hasKey $root.Values "sidecarResources" -}}
+    {{- $sr := $root.Values.sidecarResources -}}
+    {{- if kindIs "map" $sr -}}
+      {{- if or (hasKey $sr "requests") (hasKey $sr "limits") -}}
+        {{- $res = $sr -}}
+      {{- else if hasKey $sr "defaults" -}}
+        {{- if $sr.defaults -}}
+          {{- $res = $sr.defaults -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not $res) $root.Values.sidecars -}}
+  {{- if kindIs "map" $root.Values.sidecars -}}
+    {{- if hasKey $root.Values.sidecars "resources" -}}
+      {{- $sr := $root.Values.sidecars.resources -}}
+      {{- if kindIs "map" $sr -}}
+        {{- if or (hasKey $sr "requests") (hasKey $sr "limits") -}}
+          {{- $res = $sr -}}
+        {{- else if hasKey $sr "defaults" -}}
+          {{- if $sr.defaults -}}
+            {{- $res = $sr.defaults -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $res -}}
+resources:
+{{- toYaml $res | nindent 2 }}
+{{- end -}}
+{{- end -}}

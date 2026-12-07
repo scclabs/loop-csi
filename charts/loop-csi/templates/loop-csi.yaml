@@ -6,6 +6,64 @@
 {{- if not .Values.pools }}
 {{- fail "pools must list at least one pool (name and path)" }}
 {{- end }}
+{{- $podInfoOnMount := true }}
+{{- if hasKey .Values "podInfoOnMount" }}
+{{- $podInfoOnMount = .Values.podInfoOnMount }}
+{{- end }}
+{{- $storageCapacity := true }}
+{{- if hasKey .Values "storageCapacity" }}
+{{- $storageCapacity = .Values.storageCapacity }}
+{{- end }}
+{{- $enableTopology := true }}
+{{- if hasKey .Values "enableTopology" }}
+{{- $enableTopology = .Values.enableTopology }}
+{{- end }}
+{{- $ctrlReplicas := 2 }}
+{{- if .Values.controller }}
+{{- if hasKey .Values.controller "replicas" }}
+{{- $ctrlReplicas = int .Values.controller.replicas }}
+{{- end }}
+{{- end }}
+{{- $vacEnabled := false }}
+{{- if .Values.volumeAttributesClass }}
+{{- $vacEnabled = .Values.volumeAttributesClass.enabled }}
+{{- end }}
+{{- $poolReservePercent := 0 }}
+{{- if hasKey .Values "poolReservePercent" }}
+{{- $poolReservePercent = .Values.poolReservePercent }}
+{{- end }}
+{{- $overprovisionRatio := "1.0" }}
+{{- if and (hasKey .Values "overprovisionRatio") (ne (toString .Values.overprovisionRatio) "") }}
+{{- $overprovisionRatio = toString .Values.overprovisionRatio }}
+{{- end }}
+{{- $copyBandwidthLimit := "0" }}
+{{- if and (hasKey .Values "copyBandwidthLimit") (ne (toString .Values.copyBandwidthLimit) "") }}
+{{- $copyBandwidthLimit = toString .Values.copyBandwidthLimit }}
+{{- end }}
+{{- $maxVolumesPerNode := 128 }}
+{{- if hasKey .Values "maxVolumesPerNode" }}
+{{- $maxVolumesPerNode = .Values.maxVolumesPerNode }}
+{{- end }}
+{{- $maxConcurrentTrims := 2 }}
+{{- if hasKey .Values "maxConcurrentTrims" }}
+{{- $maxConcurrentTrims = .Values.maxConcurrentTrims }}
+{{- end }}
+{{- $metricsEnabled := false }}
+{{- $metricsPort := 9809 }}
+{{- $smEnabled := false }}
+{{- if .Values.metrics }}
+{{- if hasKey .Values.metrics "enabled" }}
+{{- $metricsEnabled = .Values.metrics.enabled }}
+{{- else }}
+{{- $metricsEnabled = true }}
+{{- end }}
+{{- with .Values.metrics.port }}
+{{- $metricsPort = int . }}
+{{- end }}
+{{- if .Values.metrics.serviceMonitor }}
+{{- $smEnabled = .Values.metrics.serviceMonitor.enabled }}
+{{- end }}
+{{- end }}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
@@ -17,10 +75,13 @@ spec:
   # so no attach step is needed and read-only consumers can open stopped disks
   # or snapshots from any node.
   attachRequired: false
-  podInfoOnMount: false
+  podInfoOnMount: {{ $podInfoOnMount }}
+  storageCapacity: {{ $storageCapacity }}
   fsGroupPolicy: {{ .Values.fsGroupPolicy | default "File" }}
   volumeLifecycleModes:
-    - Persistent
+    {{- range (.Values.volumeLifecycleModes | default (list "Persistent" "Ephemeral")) }}
+    - {{ . }}
+    {{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -39,6 +100,7 @@ metadata:
     {{- include "loop-csi.labels" . | nindent 4 }}
 ---
 # Permissions of csi-provisioner, csi-resizer and csi-snapshotter.
+# Security invariant: least-privilege RBAC only (never grant credential access).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -64,6 +126,14 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattributesclasses"]
     verbs: ["get", "list", "watch"]
+  {{- if $storageCapacity }}
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csistoragecapacities"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  {{- end }}
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots", "volumesnapshotclasses"]
     verbs: ["get", "list", "watch"]
@@ -101,9 +171,19 @@ metadata:
     app.kubernetes.io/component: controller
     {{- include "loop-csi.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ $ctrlReplicas }}
   strategy:
+    {{- if .Values.controller.strategy }}
+    {{- if kindIs "string" .Values.controller.strategy }}
+    type: {{ .Values.controller.strategy }}
+    {{- else }}
+    {{- toYaml .Values.controller.strategy | nindent 4 }}
+    {{- end }}
+    {{- else if gt $ctrlReplicas 1 }}
+    type: RollingUpdate
+    {{- else }}
     type: Recreate
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/component: controller
@@ -132,6 +212,17 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --lease-ttl={{ .Values.leaseTTL }}
             - --log-level={{ .Values.logLevel }}
+            {{- if $metricsEnabled }}
+            - --metrics-addr=:{{ $metricsPort }}
+            {{- end }}
+            - --enable-topology={{ $enableTopology }}
+            - --freeze-timeout={{ .Values.freezeTimeout | default "30s" }}
+            - --freeze-wait={{ .Values.freezeWait | default "5s" }}
+            - --copy-bandwidth-limit={{ $copyBandwidthLimit }}
+            - --pool-reserve-percent={{ $poolReservePercent }}
+            - --overprovision-ratio={{ $overprovisionRatio }}
+            - --orphan-cleanup-interval={{ .Values.orphanCleanupInterval | default "1h" }}
+            - --orphan-min-age={{ .Values.orphanMinAge | default "1h" }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
             {{- end }}
@@ -141,6 +232,11 @@ spec:
           ports:
             - name: healthz
               containerPort: {{ .Values.healthPort }}
+            {{- if $metricsEnabled }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -179,6 +275,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "livenessProbe")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
         - name: csi-provisioner
           image: {{ .Values.sidecars.provisioner }}
           args:
@@ -186,7 +285,21 @@ spec:
             - --leader-election
             - --leader-election-namespace={{ $ns }}
             - --timeout={{ .Values.operationTimeout }}
+            {{- if $storageCapacity }}
+            - --enable-capacity
+            {{- end }}
             - --v=2
+          {{- if $storageCapacity }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -195,6 +308,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "provisioner")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
         - name: csi-resizer
           image: {{ .Values.sidecars.resizer }}
           args:
@@ -202,6 +318,9 @@ spec:
             - --leader-election
             - --leader-election-namespace={{ $ns }}
             - --timeout={{ .Values.operationTimeout }}
+            {{- if $vacEnabled }}
+            - --feature-gates=VolumeAttributesClass=true
+            {{- end }}
             - --v=2
           securityContext:
             allowPrivilegeEscalation: false
@@ -211,6 +330,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "resizer")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
         - name: csi-snapshotter
           image: {{ .Values.sidecars.snapshotter }}
           args:
@@ -227,6 +349,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "snapshotter")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
       volumes:
         - name: socket-dir
           emptyDir: {}
@@ -244,6 +369,44 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.controller.affinity }}
+      affinity:
+        {{- toYaml .Values.controller.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: controller
+                    {{- include "loop-csi.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+{{- if .Values.controller.pdb }}
+{{- if and .Values.controller.pdb.enabled (gt $ctrlReplicas 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: controller
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  {{- if and (hasKey .Values.controller.pdb "maxUnavailable") (ne (toString .Values.controller.pdb.maxUnavailable) "") }}
+  maxUnavailable: {{ .Values.controller.pdb.maxUnavailable }}
+  {{- else if hasKey .Values.controller.pdb "minAvailable" }}
+  minAvailable: {{ .Values.controller.pdb.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: controller
+      {{- include "loop-csi.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -259,7 +422,13 @@ spec:
       app.kubernetes.io/component: node
       {{- include "loop-csi.selectorLabels" . | nindent 6 }}
   updateStrategy:
+    {{- if .Values.node.updateStrategy }}
+    {{- toYaml .Values.node.updateStrategy | nindent 4 }}
+    {{- else }}
     type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+    {{- end }}
   template:
     metadata:
       labels:
@@ -286,6 +455,14 @@ spec:
             - --lease-interval={{ .Values.leaseInterval }}
             - --lease-ttl={{ .Values.leaseTTL }}
             - --log-level={{ .Values.logLevel }}
+            {{- if $metricsEnabled }}
+            - --metrics-addr=:{{ $metricsPort }}
+            {{- end }}
+            - --enable-topology={{ $enableTopology }}
+            - --max-volumes-per-node={{ $maxVolumesPerNode }}
+            - --freeze-poll-interval={{ .Values.freezePollInterval | default "100ms" }}
+            - --max-concurrent-trims={{ $maxConcurrentTrims }}
+            - --cgroup-root=/sys/fs/cgroup
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
             {{- end }}
@@ -300,6 +477,11 @@ spec:
           ports:
             - name: healthz
               containerPort: {{ .Values.healthPort }}
+            {{- if $metricsEnabled }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -309,9 +491,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 5
           securityContext:
-            # Loop devices, mount(2) and FITRIM need host device access and
-            # CAP_SYS_ADMIN. Only this node agent is privileged; workload pods
-            # never see a block device.
+            # Loop devices, mount(2), FITRIM, cryptsetup, and cgroup v2 io.max
+            # need host device access and CAP_SYS_ADMIN. Only this node agent
+            # is privileged; workload pods never see a block device.
             privileged: true
           volumeMounts:
             - name: kubelet-dir
@@ -319,6 +501,8 @@ spec:
               mountPropagation: Bidirectional
             - name: dev
               mountPath: /dev
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
             {{- range .Values.pools }}
             - name: pool-{{ .name }}
               mountPath: {{ .path }}
@@ -339,6 +523,9 @@ spec:
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.node "name" "livenessProbe")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
         - name: node-driver-registrar
           image: {{ .Values.sidecars.nodeDriverRegistrar }}
           args:
@@ -355,6 +542,9 @@ spec:
               mountPath: /csi
             - name: registration-dir
               mountPath: /registration
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.node "name" "nodeDriverRegistrar")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
       volumes:
         - name: kubelet-dir
           hostPath:
@@ -372,6 +562,10 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: DirectoryOrCreate
         {{- range .Values.pools }}
         - name: pool-{{ .name }}
           hostPath:
@@ -384,6 +578,77 @@ spec:
       {{- end }}
       tolerations:
         {{- toYaml .Values.node.tolerations | nindent 8 }}
+      {{- with .Values.node.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if $metricsEnabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-controller-metrics
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/metrics: "true"
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    app.kubernetes.io/component: controller
+    {{- include "loop-csi.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-node-metrics
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: node
+    app.kubernetes.io/metrics: "true"
+    {{- include "loop-csi.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    app.kubernetes.io/component: node
+    {{- include "loop-csi.selectorLabels" . | nindent 4 }}
+{{- if $smEnabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/metrics: "true"
+      {{- include "loop-csi.selectorLabels" . | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ $ns }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval | default "30s" }}
+{{- end }}
+{{- end }}
 {{- range .Values.storageClasses }}
 ---
 apiVersion: storage.k8s.io/v1
@@ -399,8 +664,15 @@ metadata:
 provisioner: {{ $driver }}
 allowVolumeExpansion: true
 reclaimPolicy: {{ .reclaimPolicy | default "Delete" }}
-volumeBindingMode: Immediate
+volumeBindingMode: {{ .volumeBindingMode | default "Immediate" }}
+{{- with .mountOptions }}
+mountOptions:
+  {{- range . }}
+  - {{ . | quote }}
+  {{- end }}
+{{- end }}
 parameters:
+  {{- $sc := . }}
   pool: {{ .pool | quote }}
   {{- $dio := "required" }}
   {{- if hasKey . "directIO" }}
@@ -419,9 +691,73 @@ parameters:
   {{- if eq (toString .mmp) "false" }}
   mmp: "false"
   {{- end }}
+  {{- with .fsType }}
+  fsType: {{ toString . | quote }}
+  {{- end }}
+  {{- if hasKey . "bytesPerInode" }}
+  {{- if and (ne (kindOf .bytesPerInode) "invalid") (ne (toString .bytesPerInode) "") }}
+  bytesPerInode: {{ toString .bytesPerInode | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if hasKey . "reservedBlocksPercentage" }}
+  {{- if and (ne (kindOf .reservedBlocksPercentage) "invalid") (ne (toString .reservedBlocksPercentage) "") }}
+  reservedBlocksPercentage: {{ toString .reservedBlocksPercentage | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .trimInterval }}
+  trimInterval: {{ toString . | quote }}
+  {{- end }}
+  {{- if hasKey . "allowLiveClone" }}
+  {{- if and (ne (kindOf .allowLiveClone) "invalid") (ne (toString .allowLiveClone) "") }}
+  allowLiveClone: {{ ternary "true" "false" (eq (toString .allowLiveClone) "true") | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .cloneStrategy }}
+  cloneStrategy: {{ toString . | quote }}
+  {{- end }}
+  {{- if hasKey . "encrypted" }}
+  {{- if and (ne (kindOf .encrypted) "invalid") (ne (toString .encrypted) "") }}
+  encrypted: {{ ternary "true" "false" (eq (toString .encrypted) "true") | quote }}
+  {{- end }}
+  {{- end }}
+  {{- range $k := (list "iopsLimit" "readIopsLimit" "writeIopsLimit" "bpsLimit" "readBpsLimit" "writeBpsLimit") }}
+  {{- if hasKey $sc $k }}
+  {{- $val := index $sc $k }}
+  {{- if and (ne (kindOf $val) "invalid") (ne (toString $val) "") }}
+  {{ $k }}: {{ toString $val | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- with .nodePublishSecretName }}
+  csi.storage.k8s.io/node-publish-secret-name: {{ toString . | quote }}
+  {{- end }}
+  {{- with .nodePublishSecretNamespace }}
+  csi.storage.k8s.io/node-publish-secret-namespace: {{ toString . | quote }}
+  {{- end }}
+{{- end }}
+{{- $snapClasses := list }}
+{{- $seenSnapNames := dict }}
+{{- range .Values.snapshotClasses }}
+{{- $create := true }}
+{{- if hasKey . "create" }}
+{{- $create = ne (toString .create) "false" }}
+{{- end }}
+{{- if $create }}
+{{- $snapClasses = append $snapClasses . }}
+{{- if .name }}
+{{- $_ := set $seenSnapNames .name true }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- with .Values.snapshotClass }}
 {{- if .create }}
+{{- $defaultSnapName := .name | default "loop-csi-snapclass" }}
+{{- if not (hasKey $seenSnapNames $defaultSnapName) }}
+{{- $snapClasses = prepend $snapClasses . }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $snapClasses }}
 ---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
@@ -429,10 +765,13 @@ metadata:
   name: {{ .name }}
   labels:
     {{- include "loop-csi.labels" $ | nindent 4 }}
+  {{- if .isDefaultClass }}
+  annotations:
+    snapshot.storage.k8s.io/is-default-class: "true"
+  {{- end }}
 driver: {{ $driver }}
 deletionPolicy: {{ .deletionPolicy | default "Delete" }}
 parameters:
   snapshotStrategy: {{ .strategy | default "auto" | quote }}
   allowLiveCopy: {{ ternary "true" "false" (eq (toString .allowLiveCopy) "true") | quote }}
-{{- end }}
 {{- end }}
