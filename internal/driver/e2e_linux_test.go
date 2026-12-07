@@ -19,10 +19,16 @@ limitations under the License.
 package driver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -321,4 +327,745 @@ func make1(n int) []byte {
 		b[i] = byte(i*7 + 1)
 	}
 	return b
+}
+
+const (
+	e2eNodeB        = "node-b"
+	e2eSecretKey    = "passphrase"
+	e2eSecretMarker = "LUKS2-PLAINTEXT-FORBIDDEN-MARKER-42"
+	e2eBadMountFlag = "errors=panic"
+)
+
+type e2eCluster struct {
+	t     *testing.T
+	ctx   context.Context
+	pool  Pool
+	pools Pools
+	ctrl  *ControllerServer
+	nodeA *NodeServer
+	nodeB *NodeServer
+}
+
+func setupE2ECluster(t *testing.T, leaseInterval time.Duration) *e2eCluster {
+	t.Helper()
+	poolRoot := os.Getenv("LOOP_CSI_E2E_POOL")
+	if poolRoot == "" {
+		t.Skip("LOOP_CSI_E2E_POOL is not set")
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	ctx := context.Background()
+	poolDir := filepath.Join(poolRoot, strings.ReplaceAll(t.Name(), "/", "_")+"_"+time.Now().Format("150405.000"))
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(poolDir) })
+
+	pools, err := NewPools([]Pool{{Name: testPoolE2E, Path: poolDir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := testr.New(t)
+	ctrl := &ControllerServer{Pools: pools, Log: log, AllowUnsharedPools: true}
+	if leaseInterval <= 0 {
+		leaseInterval = time.Second
+	}
+	newNode := func(name string) *NodeServer {
+		n := &NodeServer{
+			NodeID:             name,
+			Pools:              pools,
+			StateDir:           filepath.Join(t.TempDir(), name),
+			Host:               LinuxHost{},
+			LeaseInterval:      leaseInterval,
+			FreezePollInterval: 25 * time.Millisecond,
+			Log:                log.WithName(name),
+			AllowUnsharedPools: true,
+		}
+		if err := n.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(n.Close)
+		return n
+	}
+	return &e2eCluster{
+		t:     t,
+		ctx:   ctx,
+		pool:  pools[testPoolE2E],
+		pools: pools,
+		ctrl:  ctrl,
+		nodeA: newNode(testNodeA),
+		nodeB: newNode(e2eNodeB),
+	}
+}
+
+func e2eMountCap(fsType string, flags []string, ro bool) *csi.VolumeCapability {
+	mode := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	if ro {
+		mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
+	}
+	return &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{
+			Mount: &csi.VolumeCapability_MountVolume{FsType: fsType, MountFlags: flags},
+		},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+	}
+}
+
+func e2eBlockCap(ro bool) *csi.VolumeCapability {
+	mode := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	if ro {
+		mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
+	}
+	return &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+	}
+}
+
+func (c *e2eCluster) createVolume(name string, size int64, vc *csi.VolumeCapability, params map[string]string, src *csi.VolumeContentSource) *csi.Volume {
+	c.t.Helper()
+	p := map[string]string{ParamPool: testPoolE2E}
+	for k, v := range params {
+		p[k] = v
+	}
+	resp, err := c.ctrl.CreateVolume(c.ctx, &csi.CreateVolumeRequest{
+		Name:                name,
+		VolumeCapabilities:  []*csi.VolumeCapability{vc},
+		CapacityRange:       &csi.CapacityRange{RequiredBytes: size},
+		Parameters:          p,
+		VolumeContentSource: src,
+	})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return resp.GetVolume()
+}
+
+func (c *e2eCluster) publish(n *NodeServer, vol *csi.Volume, target string, ro bool, vc *csi.VolumeCapability, secrets map[string]string) error {
+	_, err := n.NodePublishVolume(c.ctx, &csi.NodePublishVolumeRequest{
+		VolumeId:         vol.GetVolumeId(),
+		TargetPath:       target,
+		VolumeCapability: vc,
+		Readonly:         ro,
+		VolumeContext:    vol.GetVolumeContext(),
+		Secrets:          secrets,
+	})
+	return err
+}
+
+func e2eProcMountEntry(t *testing.T, target string) (fsType string, opts []string, found bool) {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		resolved = filepath.Clean(target)
+	}
+	b, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[1] == resolved {
+			return fields[2], strings.Split(fields[3], ","), true
+		}
+	}
+	return "", nil, false
+}
+
+func (c *e2eCluster) deleteVolumes(ids ...string) {
+	c.t.Helper()
+	for _, id := range ids {
+		if _, err := c.ctrl.DeleteVolume(c.ctx, &csi.DeleteVolumeRequest{VolumeId: id}); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+}
+
+func TestE2EMountOptionsAndBytesPerInode(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+
+	// Invalid mountOptions rejected by both controller and node.
+	for _, badFlags := range [][]string{{e2eBadMountFlag}, {"bad,comma"}} {
+		_, err := c.ctrl.CreateVolume(c.ctx, &csi.CreateVolumeRequest{
+			Name:               "pvc-bad-mountopts",
+			VolumeCapabilities: []*csi.VolumeCapability{e2eMountCap(string(FSTypeExt4), badFlags, false)},
+			CapacityRange:      &csi.CapacityRange{RequiredBytes: MinVolumeSize},
+			Parameters:         map[string]string{ParamPool: testPoolE2E},
+		})
+		wantCode(t, err, codes.InvalidArgument, "invalid mount flags "+strings.Join(badFlags, ","))
+	}
+
+	vol := c.createVolume("pvc-mountopts", MinVolumeSize, rwCap, nil, nil)
+	badTarget := filepath.Join(t.TempDir(), "bad")
+	wantCode(t, c.publish(c.nodeA, vol, badTarget, false, e2eMountCap(string(FSTypeExt4), []string{e2eBadMountFlag}, false), nil),
+		codes.InvalidArgument, "node invalid mount flags")
+
+	// Valid mountOptions applied and visible in /proc/mounts.
+	ta := filepath.Join(t.TempDir(), "opts")
+	optCap := e2eMountCap(string(FSTypeExt4), []string{mountOptRelatime, mountOptNosuid, mountOptNodiratime}, false)
+	if err := c.publish(c.nodeA, vol, ta, false, optCap, nil); err != nil {
+		t.Fatal(err)
+	}
+	fsType, opts, found := e2eProcMountEntry(t, ta)
+	if !found || fsType != string(FSTypeExt4) {
+		t.Fatalf("mount entry for %s = (%q, %v, found=%v)", ta, fsType, opts, found)
+	}
+	for _, want := range []string{mountOptRelatime, mountOptNosuid, mountOptNodiratime} {
+		if !slices.Contains(opts, want) {
+			t.Errorf("/proc/mounts options %v missing %q", opts, want)
+		}
+	}
+	defUsage, err := c.nodeA.Host.Statfs(ta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+
+	// bytesPerInode=4096 yields significantly more inodes than default.
+	volDense := c.createVolume("pvc-dense-inodes", MinVolumeSize, rwCap,
+		map[string]string{ParamBytesPerInode: "4096"}, nil)
+	td := filepath.Join(t.TempDir(), "dense")
+	if err := publish(c.nodeA, volDense, td, false); err != nil {
+		t.Fatal(err)
+	}
+	denseUsage, err := c.nodeA.Host.Statfs(td)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if denseUsage.TotalInodes < defUsage.TotalInodes*3 {
+		t.Fatalf("bytesPerInode=4096 total inodes = %d, default = %d (want >= 3x)", denseUsage.TotalInodes, defUsage.TotalInodes)
+	}
+	if err := unpublish(c.nodeA, volDense, td); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId(), volDense.GetVolumeId())
+}
+
+func xfsUUIDOf(t *testing.T, img string) string {
+	t.Helper()
+	out, err := exec.Command(cmdXFSAdmin, "-u", img).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s -u %s: %v (%s)", cmdXFSAdmin, img, err, strings.TrimSpace(string(out)))
+	}
+	_, uuid, ok := strings.Cut(string(out), "=")
+	if !ok {
+		t.Fatalf("unexpected xfs_admin -u output: %q", string(out))
+	}
+	return strings.TrimSpace(uuid)
+}
+
+func TestE2EXFS(t *testing.T) {
+	if _, err := exec.LookPath(cmdMkfsXFS); err != nil {
+		t.Skipf("%s not installed: %v", cmdMkfsXFS, err)
+	}
+	c := setupE2ECluster(t, 0)
+	xfsCap := e2eMountCap(string(FSTypeXFS), nil, false)
+	vol := c.createVolume("pvc-xfs", MinVolumeSize, xfsCap,
+		map[string]string{ParamFsType: string(FSTypeXFS)}, nil)
+	img := imagePath(c.pool, "pvc-xfs")
+	if ft, err := detectFSType(img); err != nil || ft != FSTypeXFS {
+		t.Fatalf("detectFSType = %q, %v", ft, err)
+	}
+
+	ta := filepath.Join(t.TempDir(), "xfs-rw")
+	if err := c.publish(c.nodeA, vol, ta, false, xfsCap, nil); err != nil {
+		t.Fatal(err)
+	}
+	if fsType, _, found := e2eProcMountEntry(t, ta); !found || fsType != string(FSTypeXFS) {
+		t.Fatalf("mounted fsType = %q (found=%v), want xfs", fsType, found)
+	}
+	const payload = "xfs-e2e-data\n"
+	if err := os.WriteFile(filepath.Join(ta, "xfs-file"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ta, "xfs-big"), make1(8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+
+	// Online xfs_growfs expansion.
+	if _, err := c.ctrl.ControllerExpandVolume(c.ctx, &csi.ControllerExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), CapacityRange: &csi.CapacityRange{RequiredBytes: 2 << 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.nodeA.NodeExpandVolume(c.ctx, &csi.NodeExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), VolumePath: ta,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := c.nodeA.NodeGetVolumeStats(c.ctx, &csi.NodeGetVolumeStatsRequest{
+		VolumeId: vol.GetVolumeId(), VolumePath: ta,
+	})
+	if err != nil || stats.GetUsage()[0].GetTotal() < 1800<<20 {
+		t.Fatalf("xfs stats after expand = %+v, %v", stats, err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clone regenerates XFS UUID; both source and clone mount concurrently RO on the same node with nouuid.
+	clone := c.createVolume("pvc-xfs-clone", 2<<30, xfsCap,
+		map[string]string{ParamFsType: string(FSTypeXFS)},
+		&csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: vol.GetVolumeId()},
+		}})
+	srcUUID := xfsUUIDOf(t, img)
+	cloneUUID := xfsUUIDOf(t, imagePath(c.pool, "pvc-xfs-clone"))
+	if srcUUID == "" || cloneUUID == "" || srcUUID == cloneUUID {
+		t.Fatalf("XFS clone did not regenerate UUID: src=%q clone=%q", srcUUID, cloneUUID)
+	}
+
+	xfsROCap := e2eMountCap(string(FSTypeXFS), nil, true)
+	tSrcRO := filepath.Join(t.TempDir(), "xfs-src-ro")
+	tCloneRO := filepath.Join(t.TempDir(), "xfs-clone-ro")
+	if err := c.publish(c.nodeA, vol, tSrcRO, true, xfsROCap, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.publish(c.nodeA, clone, tCloneRO, true, xfsROCap, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{tSrcRO, tCloneRO} {
+		fsType, opts, found := e2eProcMountEntry(t, target)
+		if !found || fsType != string(FSTypeXFS) || !slices.Contains(opts, "nouuid") {
+			t.Fatalf("RO xfs mount %s = (%q, %v, found=%v), want nouuid", target, fsType, opts, found)
+		}
+		got, err := os.ReadFile(filepath.Join(target, "xfs-file"))
+		if err != nil || string(got) != payload {
+			t.Fatalf("read %s/xfs-file = %q, %v", target, got, err)
+		}
+	}
+	if err := unpublish(c.nodeA, vol, tSrcRO); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpublish(c.nodeA, clone, tCloneRO); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId(), clone.GetVolumeId())
+}
+
+func TestE2EBlockVolume(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	blkRW := e2eBlockCap(false)
+	blkRO := e2eBlockCap(true)
+
+	vol := c.createVolume("pvc-block", MinVolumeSize, blkRW,
+		map[string]string{ParamVolumeMode: string(VolModeBlock)}, nil)
+	img := imagePath(c.pool, "pvc-block")
+	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+		t.Fatalf("block volume should be unformatted sparse image, readSuperblock err = %v", err)
+	}
+
+	ta := filepath.Join(t.TempDir(), "blk-a")
+	if err := c.publish(c.nodeA, vol, ta, false, blkRW, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(ta)
+	if err != nil || !isBlockDevice(st.Mode()) {
+		t.Fatalf("block target %s stat = %v, %v", ta, st, err)
+	}
+	loops, err := loopdev.FindByBackingFile(img)
+	if err != nil || len(loops) != 1 {
+		t.Fatalf("loops for block image = %+v, %v", loops, err)
+	}
+	if ac, acErr := os.ReadFile(fmt.Sprintf("/sys/block/loop%d/loop/autoclear", loops[0].Number)); acErr == nil {
+		if strings.TrimSpace(string(ac)) != "0" {
+			t.Fatalf("block loop device autoclear = %q, want 0 (KeepBound)", strings.TrimSpace(string(ac)))
+		}
+	}
+
+	pattern := make1(4096)
+	f, err := os.OpenFile(ta, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(pattern, 0); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	got := make([]byte, len(pattern))
+	if _, err := f.ReadAt(got, 0); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if !bytes.Equal(got, pattern) {
+		t.Fatal("raw block read-back mismatch")
+	}
+
+	// Cross-node single-writer fencing.
+	tb := filepath.Join(t.TempDir(), "blk-b")
+	wantCode(t, c.publish(c.nodeB, vol, tb, false, blkRW, nil), codes.FailedPrecondition, "second block writer")
+	wantCode(t, c.publish(c.nodeB, vol, tb, true, blkRO, nil), codes.FailedPrecondition, "block reader during writer")
+
+	// Online SetCapacity expansion.
+	if _, err := c.ctrl.ControllerExpandVolume(c.ctx, &csi.ControllerExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), CapacityRange: &csi.CapacityRange{RequiredBytes: 2 << 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.nodeA.NodeExpandVolume(c.ctx, &csi.NodeExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), VolumePath: ta,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fSize, err := os.Open(ta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizeEnd, seekErr := fSize.Seek(0, io.SeekEnd)
+	_ = fSize.Close()
+	if seekErr != nil || sizeEnd != 2<<30 {
+		t.Fatalf("expanded block device size = %d, %v; want %d", sizeEnd, seekErr, int64(2<<30))
+	}
+
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	if remLoops, _ := loopdev.FindByBackingFile(img); len(remLoops) != 0 {
+		t.Fatalf("KeepBound loop devices left after block unpublish: %+v", remLoops)
+	}
+	if held, _, _ := probeLock(img); held {
+		t.Fatal("lock left after block unpublish")
+	}
+
+	// Node-b takeover reads back previously written raw data.
+	if err := c.publish(c.nodeB, vol, tb, false, blkRW, nil); err != nil {
+		t.Fatal(err)
+	}
+	fb, err := os.Open(tb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB := make([]byte, len(pattern))
+	_, readErr := fb.ReadAt(gotB, 0)
+	_ = fb.Close()
+	if readErr != nil || !bytes.Equal(gotB, pattern) {
+		t.Fatalf("node-b block read mismatch (err=%v)", readErr)
+	}
+	if err := unpublish(c.nodeB, vol, tb); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId())
+}
+
+func isDMCryptUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCryptUnsupported) {
+		return true
+	}
+	msg := err.Error()
+	for _, needle := range []string{"device-mapper", "dm-crypt", "Cannot initialize device-mapper", "Required kernel"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertFileLacksPlaintext(t *testing.T, path string, needle []byte) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	header := make([]byte, 6)
+	if _, err := io.ReadFull(f, header); err != nil {
+		t.Fatalf("read LUKS header: %v", err)
+	}
+	if !bytes.Equal(header, []byte{'L', 'U', 'K', 'S', 0xba, 0xbe}) {
+		t.Fatalf("disk.img header = %x, want LUKS magic", header)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1<<20)
+	overlap := max(len(needle)-1, 0)
+	window := make([]byte, 0, len(buf)+overlap)
+	for {
+		n, rErr := f.Read(buf)
+		if n > 0 {
+			window = append(window, buf[:n]...)
+			if bytes.Contains(window, needle) {
+				t.Fatalf("plaintext marker %q found inside encrypted %s", needle, path)
+			}
+			if len(window) > overlap {
+				copy(window, window[len(window)-overlap:])
+				window = window[:overlap]
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+	}
+}
+
+func TestE2ELUKS2Encrypted(t *testing.T) {
+	if _, err := exec.LookPath(cmdCryptset); err != nil {
+		t.Skipf("%s not installed: %v", cmdCryptset, err)
+	}
+	if _, err := os.Stat("/dev/mapper/control"); err != nil {
+		t.Skipf("dm-crypt unsupported (/dev/mapper/control missing): %v", err)
+	}
+	c := setupE2ECluster(t, 0)
+	vol := c.createVolume("pvc-luks", MinVolumeSize, rwCap,
+		map[string]string{ParamEncrypted: testBoolTrue}, nil)
+	img := imagePath(c.pool, "pvc-luks")
+	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+		t.Fatalf("encrypted volume should skip controller formatting, err = %v", err)
+	}
+
+	ta := filepath.Join(t.TempDir(), "luks-a")
+	missingTarget := filepath.Join(t.TempDir(), "luks-missing")
+	wantCode(t, c.publish(c.nodeA, vol, missingTarget, false, rwCap, nil), codes.InvalidArgument, "missing LUKS passphrase")
+
+	goodSecrets := map[string]string{e2eSecretKey: testCryptPassphrase}
+	if err := c.publish(c.nodeA, vol, ta, false, rwCap, goodSecrets); err != nil {
+		if isDMCryptUnsupported(err) {
+			t.Skipf("kernel lacks dm-crypt support: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ta, "secret.txt"), []byte(e2eSecretMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+	assertFileLacksPlaintext(t, img, []byte(e2eSecretMarker))
+
+	// Online LUKS2 + ext4 expand.
+	if _, err := c.ctrl.ControllerExpandVolume(c.ctx, &csi.ControllerExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), CapacityRange: &csi.CapacityRange{RequiredBytes: 2 << 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.nodeA.NodeExpandVolume(c.ctx, &csi.NodeExpandVolumeRequest{
+		VolumeId: vol.GetVolumeId(), VolumePath: ta,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := c.nodeA.NodeGetVolumeStats(c.ctx, &csi.NodeGetVolumeStatsRequest{
+		VolumeId: vol.GetVolumeId(), VolumePath: ta,
+	})
+	if err != nil || stats.GetUsage()[0].GetTotal() < 1800<<20 {
+		t.Fatalf("encrypted stats after expand = %+v, %v", stats, err)
+	}
+
+	// Close on node-a and verify mapper + loop detach cleanly.
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	vid, _ := ParseVolumeID(vol.GetVolumeId())
+	if c.nodeA.Crypt.IsOpen(c.nodeA.Crypt.MapperName(vid)) {
+		t.Fatal("LUKS mapper device still open after unpublish")
+	}
+	if loops, _ := loopdev.FindByBackingFile(img); len(loops) != 0 {
+		t.Fatalf("loop devices left after encrypted unpublish: %+v", loops)
+	}
+
+	// Wrong passphrase fails; right passphrase on node-b reads back marker.
+	wrongTarget := filepath.Join(t.TempDir(), "luks-wrong")
+	if err := c.publish(c.nodeB, vol, wrongTarget, false, rwCap, map[string]string{e2eSecretKey: "wrong-passphrase"}); err == nil {
+		t.Fatal("encrypted publish succeeded with wrong passphrase")
+	}
+	tb := filepath.Join(t.TempDir(), "luks-b")
+	if err := c.publish(c.nodeB, vol, tb, false, rwCap, goodSecrets); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(tb, "secret.txt"))
+	if err != nil || string(got) != e2eSecretMarker {
+		t.Fatalf("reopened secret.txt = %q, %v", got, err)
+	}
+	if err := unpublish(c.nodeB, vol, tb); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId())
+}
+
+func TestE2ELiveFreezeEarlyThaw(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	c.ctrl.FreezeTimeout = 400 * time.Millisecond
+	c.ctrl.FreezeWait = 5 * time.Second
+
+	vol := c.createVolume("pvc-freeze-e2e", MinVolumeSize, rwCap, nil, nil)
+	ta := filepath.Join(t.TempDir(), "freeze")
+	if err := publish(c.nodeA, vol, ta, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Real kernel FIFREEZE expires on node safety timeout mid-copy -> ErrFreezeExpired.
+	frozen, err := c.ctrl.withLiveFreezeCtx(c.ctx, c.pool, "pvc-freeze-e2e", func(context.Context) error {
+		time.Sleep(850 * time.Millisecond)
+		return nil
+	})
+	if !frozen || !errors.Is(err, ErrFreezeExpired) {
+		t.Fatalf("withLiveFreezeCtx early thaw = (frozen=%v, err=%v), want frozen=true, ErrFreezeExpired", frozen, err)
+	}
+	if err := os.WriteFile(filepath.Join(ta, "after-auto-thaw"), []byte("thawed-1"), 0o644); err != nil {
+		t.Fatalf("mount remained frozen after timeout: %v", err)
+	}
+
+	// 2. Throttled live snapshot exceeding short freeze timeout maps ErrFreezeExpired -> codes.Aborted.
+	if err := os.WriteFile(filepath.Join(ta, "payload"), make1(8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+	c.ctrl.FreezeTimeout = 500 * time.Millisecond
+	c.ctrl.CopyBandwidthLimit = 1 << 20
+	_, snapErr := c.ctrl.CreateSnapshot(c.ctx, &csi.CreateSnapshotRequest{
+		Name:           "snap-freeze-expire",
+		SourceVolumeId: vol.GetVolumeId(),
+		Parameters:     map[string]string{ParamSnapshotStrategy: string(StrategyCopy), ParamAllowLiveCopy: testBoolTrue},
+	})
+	wantCode(t, snapErr, codes.Aborted, "live snapshot exceeding freeze timeout")
+
+	if err := os.WriteFile(filepath.Join(ta, "after-snap-abort"), []byte("thawed-2"), 0o644); err != nil {
+		t.Fatalf("mount remained frozen after aborted snapshot: %v", err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId())
+}
+
+func TestE2EPeriodicTrim(t *testing.T) {
+	c := setupE2ECluster(t, 100*time.Millisecond)
+	m := NewMetrics()
+	c.nodeA.Metrics = m
+	c.nodeA.MaxConcurrentTrims = 2
+
+	vol := c.createVolume("pvc-periodic-trim", MinVolumeSize, rwCap,
+		map[string]string{ParamTrimInterval: "200ms", ParamTrimMinLength: "1048576"}, nil)
+	img := imagePath(c.pool, "pvc-periodic-trim")
+	ta := filepath.Join(t.TempDir(), "trim")
+	if err := publish(c.nodeA, vol, ta, false); err != nil {
+		t.Fatal(err)
+	}
+
+	big := filepath.Join(ta, "trim-big")
+	if err := os.WriteFile(big, make1(64<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+	var stBefore syscall.Stat_t
+	if err := syscall.Stat(img, &stBefore); err != nil {
+		t.Fatal(err)
+	}
+	beforeKiB := stBefore.Blocks / 2
+
+	if err := os.Remove(big); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterKiB int64
+	reclaimed := false
+	for time.Now().Before(deadline) {
+		var stAfter syscall.Stat_t
+		if err := syscall.Stat(img, &stAfter); err == nil {
+			afterKiB = stAfter.Blocks / 2
+			if afterKiB <= beforeKiB-32<<10 {
+				reclaimed = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !reclaimed {
+		t.Fatalf("periodic FITRIM did not reclaim deleted 64MiB while mounted (%d -> %d KiB)", beforeKiB, afterKiB)
+	}
+	body := scrapeMetricsOK(t, newMetricsHandler(m.Registry()), metricsTestPath)
+	if !strings.Contains(body, `loop_csi_trim_runs_total{result="ok",trigger="periodic"}`) {
+		t.Errorf("periodic trim metric missing:\n%s", body)
+	}
+	if err := os.WriteFile(filepath.Join(ta, "still-writable"), []byte("alive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(vol.GetVolumeId())
+}
+
+func TestE2EInspectAndCleanTemp(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	const idleVolName = "pvc-inspect-idle"
+	live := c.createVolume("pvc-inspect-live", MinVolumeSize, rwCap, nil, nil)
+	idle := c.createVolume(idleVolName, MinVolumeSize, rwCap, nil, nil)
+
+	ta := filepath.Join(t.TempDir(), "inspect")
+	if err := publish(c.nodeA, live, ta, false); err != nil {
+		t.Fatal(err)
+	}
+
+	idleDir := volumeDir(c.pool, idleVolName)
+	staleTmp := filepath.Join(idleDir, ".disk.img.creating-stale")
+	freshTmp := filepath.Join(idleDir, ".disk.img.copying-fresh")
+	now := time.Now()
+	if err := os.WriteFile(staleTmp, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staleTmp, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(freshTmp, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reports, err := InspectPools(c.pools, DefaultLeaseTTL, true, now)
+	if err != nil || len(reports) != 1 || !reports[0].Usable || len(reports[0].Volumes) != 2 {
+		t.Fatalf("InspectPools = %+v, %v", reports, err)
+	}
+	byName := make(map[string]VolumeReport, len(reports[0].Volumes))
+	for _, vr := range reports[0].Volumes {
+		byName[vr.Name] = vr
+	}
+	if lv := byName["pvc-inspect-live"]; lv.LockState != lockStateExcl || lv.Lease == nil || !lv.LeaseFresh {
+		t.Fatalf("live inspect report = %+v", lv)
+	}
+	if iv := byName[idleVolName]; iv.LockState != inspectNone || len(iv.TempFiles) != 2 {
+		t.Fatalf("idle inspect report = %+v", iv)
+	}
+
+	var tableBuf, jsonBuf bytes.Buffer
+	if err := FormatInspectTable(&tableBuf, reports); err != nil || !strings.Contains(tableBuf.String(), live.GetVolumeId()) {
+		t.Fatalf("FormatInspectTable = %v\n%s", err, tableBuf.String())
+	}
+	if err := FormatInspectJSON(&jsonBuf, reports); err != nil {
+		t.Fatal(err)
+	}
+	var decoded []PoolReport
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil || len(decoded) != 1 {
+		t.Fatalf("FormatInspectJSON decode = %+v, %v", decoded, err)
+	}
+
+	removed, err := CleanPoolTempFiles(c.pool, time.Hour, now, nil)
+	if err != nil || removed != 1 {
+		t.Fatalf("CleanPoolTempFiles = %d, %v; want 1, nil", removed, err)
+	}
+	if _, err := os.Lstat(staleTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale temp file still present: %v", err)
+	}
+	if _, err := os.Lstat(freshTmp); err != nil {
+		t.Errorf("fresh temp file removed unexpectedly: %v", err)
+	}
+
+	if err := unpublish(c.nodeA, live, ta); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(live.GetVolumeId(), idle.GetVolumeId())
 }
