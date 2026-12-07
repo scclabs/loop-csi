@@ -265,6 +265,15 @@ func TestGetCapacityAndTopology(t *testing.T) {
 		t.Errorf("AvailableCapacity = %d, want ~%d", matchResp.GetAvailableCapacity(), wantAvail)
 	}
 
+	// Empty topology (non-nil Topology{}) returns positive capacity like nil.
+	emptyTopoResp, err := ctrl.GetCapacity(ctx, &csi.GetCapacityRequest{
+		Parameters:         map[string]string{ParamPool: ctrlTestPoolAlpha},
+		AccessibleTopology: &csi.Topology{},
+	})
+	if err != nil || emptyTopoResp.GetAvailableCapacity() <= 0 {
+		t.Fatalf("empty topology GetCapacity = %+v, %v; want > 0", emptyTopoResp, err)
+	}
+
 	// Unusable pool -> 0 capacity without error.
 	ctrl.AllowUnsharedPools = false
 	unusableResp, err := ctrl.GetCapacity(ctx, &csi.GetCapacityRequest{

@@ -315,7 +315,7 @@ func (c *ControllerServer) GetCapacity(_ context.Context, req *csi.GetCapacityRe
 	if err := CheckPool(p, c.AllowUnsharedPools); err != nil {
 		return zeroResp, nil
 	}
-	if c.EnableTopology && req.GetAccessibleTopology() != nil {
+	if c.EnableTopology && len(req.GetAccessibleTopology().GetSegments()) > 0 {
 		if !topologyMatchesPool([]*csi.Topology{req.GetAccessibleTopology()}, c.DriverName, p.Name) {
 			return zeroResp, nil
 		}

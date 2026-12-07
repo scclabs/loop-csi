@@ -280,7 +280,7 @@ cleanup() {
 		return
 	fi
 	section "cleanup"
-	kc delete pod -l 'app.kubernetes.io/component!=verify-shell' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	kc delete pod -l '!app.kubernetes.io/name,app.kubernetes.io/component!=verify-shell' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kc delete volumesnapshot --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kc delete pvc --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	# The driver has to outlive the snapshots and volumes: their finalizers are
@@ -913,7 +913,7 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata: {name: $SC_NAME-opts}
 provisioner: $DRIVER
-mountOptions: [relatime, nosuid]
+mountOptions: [relatime, nodelalloc, nosuid]
 parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO"}
 ---
 apiVersion: storage.k8s.io/v1
@@ -947,13 +947,16 @@ kc delete pvc verify-v2-def verify-v2-ino --wait=true --ignore-not-found >/dev/n
 
 pvc verify-v2-opts "$SC_NAME-opts" 1Gi
 wait_for 120 "V2 mountOptions PVC bound" pvc_bound verify-v2-opts
+V2_OPTS_VOL=$(kc get pvc verify-v2-opts -o jsonpath='{.spec.volumeName}')
 run_pod verify-v2-opts-pod "$NODE_A" verify-v2-opts
 if wait_for 180 "V2 mountOptions pod" pod_running_on verify-v2-opts-pod "$NODE_A"; then
 	MOUNT_LINE=$(kc exec verify-v2-opts-pod -- grep ' /data ' /proc/mounts || true)
-	if grep -q 'relatime' <<<"$MOUNT_LINE" && grep -q 'nosuid' <<<"$MOUNT_LINE"; then
-		pass "V2 mountOptions visible in /proc/mounts ($MOUNT_LINE)"
+	HOST_MOUNT_LINE=$(on_node "$NODE_A" grep "$V2_OPTS_VOL" /proc/mounts | head -1 || true)
+	if grep -q 'relatime' <<<"$MOUNT_LINE" && grep -q 'nodelalloc' <<<"$MOUNT_LINE" &&
+		grep -q 'relatime' <<<"$HOST_MOUNT_LINE" && grep -q 'nodelalloc' <<<"$HOST_MOUNT_LINE" && grep -q 'nosuid' <<<"$HOST_MOUNT_LINE"; then
+		pass "V2 mountOptions applied in pod ($MOUNT_LINE) and host mount ($HOST_MOUNT_LINE)"
 	else
-		fail "V2 mountOptions missing in /proc/mounts: $MOUNT_LINE"
+		fail "V2 mountOptions missing (pod: $MOUNT_LINE ; host: $HOST_MOUNT_LINE)"
 	fi
 else
 	fail "V2 mountOptions pod did not start"

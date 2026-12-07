@@ -131,7 +131,7 @@ rules:
     resources: ["csistoragecapacities"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["apps"]
-    resources: ["replicasets"]
+    resources: ["replicasets", "deployments"]
     verbs: ["get"]
   {{- end }}
   - apiGroups: ["snapshot.storage.k8s.io"]
@@ -287,6 +287,8 @@ spec:
             - --timeout={{ .Values.operationTimeout }}
             {{- if $storageCapacity }}
             - --enable-capacity
+            - --capacity-ownerref-level=2
+            - --capacity-for-immediate-binding
             {{- end }}
             - --v=2
           {{- if $storageCapacity }}
