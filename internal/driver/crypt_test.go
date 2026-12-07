@@ -1,0 +1,391 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testCryptLoopDev    = "/dev/loop0"
+	testCryptPassphrase = "correct-horse-battery-staple"
+	testCryptPool       = "shared"
+	testCryptVolName    = "pvc-crypt"
+	testCryptBadMapper  = "bad-name"
+)
+
+type recordedCryptCall struct {
+	args  []string
+	stdin []byte
+}
+
+type fakeCryptRunner struct {
+	calls []recordedCryptCall
+	fn    func(ctx context.Context, stdin []byte, args ...string) error
+}
+
+func (f *fakeCryptRunner) run(ctx context.Context, stdin []byte, args ...string) error {
+	f.calls = append(f.calls, recordedCryptCall{
+		args:  slices.Clone(args),
+		stdin: slices.Clone(stdin),
+	})
+	if f.fn != nil {
+		return f.fn(ctx, stdin, args...)
+	}
+	return nil
+}
+
+type fakeExitError struct {
+	code int
+	msg  string
+}
+
+func (e fakeExitError) Error() string { return e.msg }
+func (e fakeExitError) ExitCode() int { return e.code }
+
+func TestCryptMapperNameAndValidation(t *testing.T) {
+	mgr := cryptManager{}
+	idA := VolumeID{Pool: testCryptPool, Name: "pvc-1"}
+	idB := VolumeID{Pool: testCryptPool, Name: "pvc-2"}
+
+	m1 := mgr.MapperName(idA)
+	m2 := mgr.MapperName(idA)
+	m3 := mgr.MapperName(idB)
+
+	if m1 != m2 {
+		t.Fatalf("MapperName not deterministic: %q != %q", m1, m2)
+	}
+	if m1 == m3 {
+		t.Fatalf("MapperName collided for distinct volumes: %q", m1)
+	}
+	if !validMapperNameRe.MatchString(m1) {
+		t.Fatalf("MapperName %q does not match %s", m1, validMapperNameRe)
+	}
+	if got := mgr.DevicePath(m1); got != "/dev/mapper/"+m1 {
+		t.Fatalf("DevicePath = %q, want %q", got, "/dev/mapper/"+m1)
+	}
+
+	if err := validateMapperName(m1); err != nil {
+		t.Fatalf("valid mapperName %q rejected: %v", m1, err)
+	}
+	for _, bad := range []string{
+		"",
+		"loop-csi-",
+		"loop-csi-1234",
+		"loop-csi-0123456789abcdef0",
+		"loop-csi-0123456789ABCEDF",
+		"loop-csi-0123456789abcdeg",
+		"../loop-csi-0123456789abcdef",
+		"other-0123456789abcdef",
+	} {
+		if err := validateMapperName(bad); err == nil {
+			t.Errorf("validateMapperName(%q) succeeded", bad)
+		}
+		if mgr.IsOpen(bad) {
+			t.Errorf("IsOpen(%q) returned true for invalid mapper name", bad)
+		}
+	}
+}
+
+func TestCryptManagerIsLuks(t *testing.T) {
+	ctx := t.Context()
+	runner := &fakeCryptRunner{}
+	mgr := cryptManager{runner: runner}
+
+	ok, err := mgr.IsLuks(ctx, testCryptLoopDev)
+	if err != nil || !ok {
+		t.Fatalf("IsLuks(0) = %v, %v; want true, nil", ok, err)
+	}
+	wantArgs := []string{"isLuks", cryptArgEnd, testCryptLoopDev}
+	if len(runner.calls) != 1 || !slices.Equal(runner.calls[0].args, wantArgs) {
+		t.Fatalf("IsLuks args = %+v, want %v", runner.calls, wantArgs)
+	}
+
+	runner.fn = func(context.Context, []byte, ...string) error {
+		return fmt.Errorf("not luks: %w", fakeExitError{code: 1, msg: "exit status 1"})
+	}
+	ok, err = mgr.IsLuks(ctx, testCryptLoopDev)
+	if err != nil || ok {
+		t.Fatalf("IsLuks(1) = %v, %v; want false, nil", ok, err)
+	}
+
+	runner.fn = func(context.Context, []byte, ...string) error {
+		return fmt.Errorf("io err: %w", fakeExitError{code: 4, msg: "exit status 4"})
+	}
+	if ok, err = mgr.IsLuks(ctx, testCryptLoopDev); err == nil || ok {
+		t.Fatalf("IsLuks(4) = %v, %v; want false, error", ok, err)
+	}
+}
+
+func TestCryptManagerFormatAndOpen(t *testing.T) {
+	mapperName := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: testCryptVolName})
+	pass := []byte(testCryptPassphrase)
+	ctx := t.Context()
+	runner := &fakeCryptRunner{}
+	mgr := cryptManager{runner: runner}
+
+	if err := mgr.Format(ctx, testCryptLoopDev, pass); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	wantFormatArgs := []string{"luksFormat", cryptTypeFlag, cryptLuks2, "--batch-mode", cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev}
+	if !slices.Equal(runner.calls[0].args, wantFormatArgs) {
+		t.Fatalf("Format args = %v, want %v", runner.calls[0].args, wantFormatArgs)
+	}
+	if !bytes.Equal(runner.calls[0].stdin, pass) {
+		t.Fatalf("Format stdin mismatch")
+	}
+	for _, arg := range runner.calls[0].args {
+		if strings.Contains(arg, testCryptPassphrase) {
+			t.Fatalf("passphrase leaked into Format CLI args: %q", arg)
+		}
+	}
+
+	devPath, err := mgr.Open(ctx, testCryptLoopDev, mapperName, pass)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if devPath != "/dev/mapper/"+mapperName {
+		t.Fatalf("Open devPath = %q, want %q", devPath, "/dev/mapper/"+mapperName)
+	}
+	wantOpenArgs := []string{"open", cryptTypeFlag, cryptLuks2, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev, mapperName}
+	if !slices.Equal(runner.calls[1].args, wantOpenArgs) {
+		t.Fatalf("Open args = %v, want %v", runner.calls[1].args, wantOpenArgs)
+	}
+	if !bytes.Equal(runner.calls[1].stdin, pass) {
+		t.Fatalf("Open stdin mismatch")
+	}
+	for _, arg := range runner.calls[1].args {
+		if strings.Contains(arg, testCryptPassphrase) {
+			t.Fatalf("passphrase leaked into Open CLI args: %q", arg)
+		}
+	}
+}
+
+func TestCryptManagerCloseAndResize(t *testing.T) {
+	mapperName := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: testCryptVolName})
+	ctx := t.Context()
+	runner := &fakeCryptRunner{}
+	mgr := cryptManager{runner: runner}
+
+	if err := mgr.Resize(ctx, mapperName); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	if !slices.Equal(runner.calls[0].args, []string{"resize", cryptArgEnd, mapperName}) {
+		t.Fatalf("Resize args = %v", runner.calls[0].args)
+	}
+
+	if err := mgr.Close(ctx, mapperName); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !slices.Equal(runner.calls[1].args, []string{"close", cryptArgEnd, mapperName}) {
+		t.Fatalf("Close args = %v", runner.calls[1].args)
+	}
+}
+
+func TestCryptManagerRejectsInvalidInputs(t *testing.T) {
+	mapperName := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: testCryptVolName})
+	pass := []byte(testCryptPassphrase)
+	ctx := t.Context()
+	runner := &fakeCryptRunner{}
+	mgr := cryptManager{runner: runner}
+
+	for _, badDev := range []string{"", "/dev/nvme0n1", "/dev/loopx", "/dev/loop1p1", "/tmp/loop1"} {
+		if _, err := mgr.IsLuks(ctx, badDev); err == nil {
+			t.Errorf("IsLuks accepted %q", badDev)
+		}
+		if err := mgr.Format(ctx, badDev, pass); err == nil {
+			t.Errorf("Format accepted %q", badDev)
+		}
+		if _, err := mgr.Open(ctx, badDev, mapperName, pass); err == nil {
+			t.Errorf("Open accepted %q", badDev)
+		}
+	}
+	if err := mgr.Format(ctx, testCryptLoopDev, nil); err == nil {
+		t.Error("Format accepted empty passphrase")
+	}
+	if _, err := mgr.Open(ctx, testCryptLoopDev, mapperName, []byte{}); err == nil {
+		t.Error("Open accepted empty passphrase")
+	}
+	if _, err := mgr.Open(ctx, testCryptLoopDev, testCryptBadMapper, pass); err == nil {
+		t.Error("Open accepted bad mapperName")
+	}
+	if err := mgr.Close(ctx, testCryptBadMapper); err == nil {
+		t.Error("Close accepted bad mapperName")
+	}
+	if err := mgr.Resize(ctx, testCryptBadMapper); err == nil {
+		t.Error("Resize accepted bad mapperName")
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("runner invoked on invalid inputs: %+v", runner.calls)
+	}
+}
+
+func TestCryptManagerIsOpen(t *testing.T) {
+	mapperName := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: testCryptVolName})
+	mapperDir := t.TempDir()
+	mgr := cryptManager{mapperDir: mapperDir}
+	if mgr.IsOpen(mapperName) {
+		t.Fatal("IsOpen returned true for absent mapper")
+	}
+	dmTarget := filepath.Join(t.TempDir(), "dm-0")
+	if err := os.WriteFile(dmTarget, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(mapperDir, mapperName)
+	if err := os.Symlink(dmTarget, link); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.IsOpen(mapperName) {
+		t.Fatal("IsOpen returned false for symlink to existing dm device")
+	}
+	_ = os.Remove(dmTarget)
+	if mgr.IsOpen(mapperName) {
+		t.Fatal("IsOpen returned true for dangling symlink")
+	}
+}
+
+func TestExecCryptRunnerBuildAndRedaction(t *testing.T) {
+	ctx := t.Context()
+	pass := []byte(testCryptPassphrase)
+	r := execCryptRunner{}
+
+	if _, _, err := r.buildCommand(ctx, pass, "rm", "-rf", "/"); err == nil {
+		t.Fatal("expected non-allowlisted command to fail")
+	}
+
+	cmd, cancel, err := r.buildCommand(ctx, pass, cryptsetupBin, "luksFormat", cryptTypeFlag, cryptLuks2, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev)
+	if err != nil {
+		t.Fatalf("buildCommand: %v", err)
+	}
+	defer cancel()
+
+	if cmd.WaitDelay != 5*time.Second {
+		t.Errorf("WaitDelay = %s, want 5s", cmd.WaitDelay)
+	}
+	if cmd.Stdin == nil {
+		t.Fatal("expected cmd.Stdin to be populated")
+	}
+	stdinBytes, err := io.ReadAll(cmd.Stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stdinBytes, pass) {
+		t.Fatalf("cmd.Stdin = %q, want %q", stdinBytes, pass)
+	}
+	for _, arg := range cmd.Args {
+		if strings.Contains(arg, testCryptPassphrase) {
+			t.Fatalf("passphrase found in cmd.Args: %q", arg)
+		}
+	}
+
+	// Execute subprocess helper to verify real Stdin delivery, exit code 1, and error redaction.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperRunner := func(exitCode int, echoSecret bool) execCryptRunner {
+		return execCryptRunner{
+			cmdFactory: func(c context.Context, _ string, args ...string) *exec.Cmd {
+				helperArgs := append([]string{"-test.run=TestCryptHelperProcess", cryptArgEnd}, args...)
+				hc := exec.CommandContext(c, exe, helperArgs...)
+				hc.Env = append(os.Environ(),
+					"GO_WANT_HELPER_PROCESS=1",
+					"GO_HELPER_EXIT_CODE="+strconv.Itoa(exitCode),
+					"GO_HELPER_ECHO_SECRET="+strconv.FormatBool(echoSecret),
+				)
+				return hc
+			},
+		}
+	}
+
+	// Missing binary translates to ErrCryptUnsupported.
+	missingRunner := execCryptRunner{
+		cmdFactory: func(c context.Context, _ string, args ...string) *exec.Cmd {
+			return exec.CommandContext(c, "nonexistent-cryptsetup-binary-xyz", args...)
+		},
+	}
+	if _, err := (cryptManager{runner: missingRunner}).IsLuks(ctx, testCryptLoopDev); !errors.Is(err, ErrCryptUnsupported) {
+		t.Errorf("missing cryptsetup = %v, want ErrCryptUnsupported", err)
+	}
+
+	// Subprocess IsLuks exit 1 -> (false, nil).
+	ok, err := (cryptManager{runner: helperRunner(1, false)}).IsLuks(ctx, testCryptLoopDev)
+	if err != nil || ok {
+		t.Errorf("helper IsLuks(1) = %v, %v; want false, nil", ok, err)
+	}
+
+	// Subprocess failure echoing secret -> secret redacted from error!
+	err = (cryptManager{runner: helperRunner(2, true)}).Format(ctx, testCryptLoopDev, pass)
+	if err == nil {
+		t.Fatal("expected Format error on exit code 2")
+	}
+	if strings.Contains(err.Error(), testCryptPassphrase) {
+		t.Fatalf("passphrase leaked into error string: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted marker in error: %v", err)
+	}
+
+	// Non-Linux NewCryptManager returns ErrCryptUnsupported.
+	if runtime.GOOS != "linux" {
+		m := NewCryptManager()
+		sampleMapper := mapperNameForVolume(VolumeID{Pool: testCryptPool, Name: "v"})
+		if _, err := m.IsLuks(ctx, testCryptLoopDev); !errors.Is(err, ErrCryptUnsupported) {
+			t.Errorf("non-Linux IsLuks = %v", err)
+		}
+		if err := m.Format(ctx, testCryptLoopDev, pass); !errors.Is(err, ErrCryptUnsupported) {
+			t.Errorf("non-Linux Format = %v", err)
+		}
+		if _, err := m.Open(ctx, testCryptLoopDev, sampleMapper, pass); !errors.Is(err, ErrCryptUnsupported) {
+			t.Errorf("non-Linux Open = %v", err)
+		}
+		if err := m.Close(ctx, sampleMapper); !errors.Is(err, ErrCryptUnsupported) {
+			t.Errorf("non-Linux Close = %v", err)
+		}
+		if err := m.Resize(ctx, sampleMapper); !errors.Is(err, ErrCryptUnsupported) {
+			t.Errorf("non-Linux Resize = %v", err)
+		}
+		if m.IsOpen(sampleMapper) {
+			t.Error("non-Linux IsOpen returned true")
+		}
+	}
+}
+
+func TestCryptHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	code, _ := strconv.Atoi(os.Getenv("GO_HELPER_EXIT_CODE"))
+	stdinBytes, _ := io.ReadAll(os.Stdin)
+	if os.Getenv("GO_HELPER_ECHO_SECRET") == "true" {
+		_, _ = fmt.Fprintf(os.Stderr, "failed key: %s\n", string(stdinBytes))
+	}
+	os.Exit(code)
+}
