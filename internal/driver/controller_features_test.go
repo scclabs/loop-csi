@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,12 +48,19 @@ type ctrlTestRunner struct {
 	t     *testing.T
 	mu    sync.Mutex
 	calls []string
+	errFn func(name string, args []string) error
 }
 
 func (r *ctrlTestRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	r.mu.Lock()
 	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
+	errFn := r.errFn
 	r.mu.Unlock()
+	if errFn != nil {
+		if err := errFn(name, args); err != nil {
+			return nil, err
+		}
+	}
 	if len(args) > 0 {
 		target := args[len(args)-1]
 		switch name {
@@ -1058,4 +1066,74 @@ func TestControllerStartGCAndPoolMetricSamples(t *testing.T) {
 	if !strings.Contains(body, "loop_csi_orphan_files_cleaned_total 1") {
 		t.Errorf("expected orphan metric count 1 in:\n%s", body)
 	}
+}
+
+func TestRegenerateFSUUIDLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	pool := Pool{Name: testPoolShared, Path: t.TempDir()}
+	pools, err := NewPools([]Pool{pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &ctrlTestRunner{t: t}
+	ctrl := &ControllerServer{
+		Pools:              pools,
+		Runner:             runner,
+		Log:                logr.Discard(),
+		AllowUnsharedPools: true,
+	}
+
+	extSrc, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "legacy-ext4-src",
+		VolumeCapabilities: []*csi.VolumeCapability{rwCap},
+		Parameters:         map[string]string{ParamPool: testPoolShared},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xfsCap := newMountCap(string(FSTypeXFS), nil, csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)
+	xfsSrc, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "legacy-xfs-src",
+		VolumeCapabilities: []*csi.VolumeCapability{xfsCap},
+		Parameters:         map[string]string{ParamPool: testPoolShared, ParamFsType: string(FSTypeXFS)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner.errFn = func(name string, _ []string) error {
+		switch name {
+		case cmdTune2fs:
+			return errors.New("This operation requires a freshly checked filesystem. Please run e2fsck -f on the filesystem.")
+		case cmdXFSAdmin:
+			return errors.New("xfs_admin failed")
+		default:
+			return nil
+		}
+	}
+
+	if _, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "legacy-ext4-clone",
+		VolumeCapabilities: []*csi.VolumeCapability{rwCap},
+		Parameters:         map[string]string{ParamPool: testPoolShared},
+		VolumeContentSource: &csi.VolumeContentSource{
+			Type: &csi.VolumeContentSource_Volume{
+				Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: extSrc.GetVolume().GetVolumeId()},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("expected graceful ext4 legacy UUID fallback, got: %v", err)
+	}
+
+	_, err = ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "legacy-xfs-clone",
+		VolumeCapabilities: []*csi.VolumeCapability{xfsCap},
+		Parameters:         map[string]string{ParamPool: testPoolShared, ParamFsType: string(FSTypeXFS)},
+		VolumeContentSource: &csi.VolumeContentSource{
+			Type: &csi.VolumeContentSource_Volume{
+				Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: xfsSrc.GetVolume().GetVolumeId()},
+			},
+		},
+	})
+	wantCode(t, err, codes.Internal, "XFS UUID regeneration failure must not be ignored")
 }

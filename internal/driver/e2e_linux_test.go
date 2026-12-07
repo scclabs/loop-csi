@@ -1074,3 +1074,77 @@ func TestE2EInspectAndCleanTemp(t *testing.T) {
 	}
 	c.deleteVolumes(live.GetVolumeId(), idle.GetVolumeId())
 }
+
+func ext4UUIDOf(t *testing.T, img string) string {
+	t.Helper()
+	out, err := exec.Command(cmdTune2fs, "-l", img).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s -l %s: %v (%s)", cmdTune2fs, img, err, strings.TrimSpace(string(out)))
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(k) == "Filesystem UUID" {
+			return strings.TrimSpace(v)
+		}
+	}
+	t.Fatalf("missing Filesystem UUID in tune2fs -l %s:\n%s", img, string(out))
+	return ""
+}
+
+func TestE2ELiveSnapshotRestoreUUID(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	vol := c.createVolume("pvc-live-uuid-src", MinVolumeSize, rwCap,
+		map[string]string{ParamMMP: strTrue}, nil)
+	srcImg := imagePath(c.pool, "pvc-live-uuid-src")
+	srcUUID := ext4UUIDOf(t, srcImg)
+
+	// Advance past mkfs second boundary so s_mtime > s_lastcheck on mount.
+	time.Sleep(1500 * time.Millisecond)
+
+	ta := filepath.Join(t.TempDir(), "src")
+	if err := publish(c.nodeA, vol, ta, false); err != nil {
+		t.Fatal(err)
+	}
+	const payload = "live-snapshot-uuid-payload\n"
+	if err := os.WriteFile(filepath.Join(ta, "data"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syscall.Sync()
+
+	snap, err := c.ctrl.CreateSnapshot(c.ctx, &csi.CreateSnapshotRequest{
+		Name:           "snap-live-uuid",
+		SourceVolumeId: vol.GetVolumeId(),
+		Parameters:     map[string]string{ParamAllowLiveCopy: strTrue},
+	})
+	if err != nil {
+		t.Fatalf("live snapshot failed: %v", err)
+	}
+
+	restored := c.createVolume("pvc-live-uuid-restored", MinVolumeSize, rwCap, nil,
+		&csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.GetSnapshot().GetSnapshotId()},
+		}})
+	restoredUUID := ext4UUIDOf(t, imagePath(c.pool, "pvc-live-uuid-restored"))
+	if restoredUUID == "" || restoredUUID == srcUUID {
+		t.Fatalf("expected regenerated UUID != %q, got %q", srcUUID, restoredUUID)
+	}
+
+	tb := filepath.Join(t.TempDir(), "restored")
+	if err := publish(c.nodeB, restored, tb, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(tb, "data"))
+	if err != nil || string(got) != payload {
+		t.Fatalf("restored payload = %q, %v; want %q", got, err, payload)
+	}
+
+	if err := unpublish(c.nodeB, restored, tb); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(restored.GetVolumeId(), vol.GetVolumeId())
+	if _, err := c.ctrl.DeleteSnapshot(c.ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap.GetSnapshot().GetSnapshotId()}); err != nil {
+		t.Fatal(err)
+	}
+}

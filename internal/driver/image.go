@@ -380,7 +380,9 @@ func formatImage(ctx context.Context, run Runner, tmp string, fsType FSType, opt
 		_, err := run.Run(ctx, cmdMkfsXFS, "-f", "-b", "size=4096", "-s", "size=4096", "--", tmp)
 		return err
 	}
-	features := "^orphan_file"
+	// metadata_csum_seed lets tune2fs -U random update a cloned or live-frozen
+	// image's UUID immediately without requiring an e2fsck -f pass.
+	features := "^orphan_file,metadata_csum_seed"
 	ext := "lazy_itable_init=1,lazy_journal_init=1,nodiscard"
 	if opts.MMP {
 		features += ",mmp"

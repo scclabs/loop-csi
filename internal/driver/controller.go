@@ -661,6 +661,15 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 		detectedFS, err := detectFSType(img)
 		if err == nil {
 			if uuidErr := regenerateFSUUID(ctx, c.runner(), img, detectedFS); uuidErr != nil {
+				if ctx.Err() != nil {
+					return mapCopyError(ctx.Err(), false)
+				}
+				// Legacy ext4 images formatted without metadata_csum_seed fail tune2fs -U random
+				// once mounted (s_mtime > s_lastcheck); ext4 permits duplicate UUIDs across mounts.
+				if detectedFS == FSTypeExt4 && strings.Contains(uuidErr.Error(), "e2fsck -f") {
+					c.Log.Info("Skipping ext4 UUID regeneration on legacy image without metadata_csum_seed", "image", img, "err", uuidErr)
+					return nil
+				}
 				return status.Errorf(codes.Internal, "regenerate filesystem uuid: %v", uuidErr)
 			}
 		} else if !errors.Is(err, errNoExt4) {

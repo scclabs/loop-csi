@@ -792,9 +792,10 @@ func TestSuperblockXFSAndCreateImageWithOptions(t *testing.T) {
 		t.Fatalf("detectFSType(ext4) = %q, %v", ft, err)
 	}
 	if !slices.ContainsFunc(runner.calls, func(c string) bool {
-		return strings.HasPrefix(c, "mkfs.ext4 ") && strings.Contains(c, "-m 5") && strings.Contains(c, "-i 16384")
+		return strings.HasPrefix(c, "mkfs.ext4 ") && strings.Contains(c, "-m 5") &&
+			strings.Contains(c, "-i 16384") && strings.Contains(c, "metadata_csum_seed")
 	}) {
-		t.Errorf("mkfs.ext4 args missing -m/-i: %v", runner.calls)
+		t.Errorf("mkfs.ext4 args missing -m/-i/metadata_csum_seed: %v", runner.calls)
 	}
 
 	xfsPath := filepath.Join(dir, "xfs.img")
