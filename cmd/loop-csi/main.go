@@ -24,12 +24,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
@@ -42,6 +45,8 @@ import (
 
 // version is set with -ldflags "-X main.version=...".
 var version = "dev"
+
+const poolRequiredMsg = "at least one --pool is required"
 
 type poolFlags []driver.Pool
 
@@ -62,57 +67,169 @@ func (p *poolFlags) Set(v string) error {
 	return nil
 }
 
-func main() {
-	var (
-		driverName string
-		endpoint   string
-		mode       string
-		nodeID     string
-		stateDir   string
-		logLevel   string
-		allowLocal bool
-		pools      poolFlags
-		node       driver.NodeServer
-	)
-	flag.StringVar(&driverName, "driver-name", driver.DefaultDriverName, "CSI driver name.")
-	flag.StringVar(&endpoint, "endpoint", "unix:///csi/csi.sock", "CSI endpoint.")
-	flag.StringVar(&mode, "mode", "", "controller or node.")
-	flag.StringVar(&nodeID, "node-id", os.Getenv("NODE_NAME"), "Node name (node mode).")
-	flag.StringVar(&stateDir, "state-dir", "",
-		"Node-local state and private mounts; defaults to /var/lib/kubelet/plugins/<driver-name> "+
-			"and must be under the kubelet root with Bidirectional propagation (node mode).")
-	flag.Var(&pools, "pool",
-		"Shared-filesystem pool as name=/path, repeatable. The path must match across nodes and controller.")
-	flag.DurationVar(&node.LeaseInterval, "lease-interval", driver.DefaultLeaseInterval,
-		"How often a node renews the lease of a read-write volume.")
-	flag.DurationVar(&node.LeaseTTL, "lease-ttl", driver.DefaultLeaseTTL,
-		"How long a lease without renewal blocks other nodes.")
-	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error.")
-	flag.BoolVar(&allowLocal, "allow-unshared-pools", false,
-		"Accept pools that are not on a shared filesystem (nfs, gpfs, ceph, lustre). "+
-			"Only for tests and single-node clusters: without the check, a missing mount "+
-			"puts volumes on a node's local disk.")
-	flag.Parse()
+type runConfig struct {
+	driverName            string
+	endpoint              string
+	mode                  string
+	nodeID                string
+	stateDir              string
+	logLevel              string
+	allowLocal            bool
+	pools                 poolFlags
+	metricsAddr           string
+	enableTopology        bool
+	maxVolumesPerNode     int64
+	freezeTimeout         time.Duration
+	freezeWait            time.Duration
+	copyBandwidthLimit    string
+	poolReservePercent    int
+	overprovisionRatio    float64
+	orphanCleanupInterval time.Duration
+	orphanMinAge          time.Duration
+	maxConcurrentTrims    int
+	cgroupRoot            string
+}
 
-	if stateDir == "" {
-		stateDir = "/var/lib/kubelet/plugins/" + driverName
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "inspect" {
+		if err := runInspect(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "inspect: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
-	log, cleanup, err := newLogger(logLevel)
+	var (
+		cfg  runConfig
+		node driver.NodeServer
+	)
+	bindMainFlags(&cfg, &node)
+	flag.Parse()
+
+	if cfg.stateDir == "" {
+		cfg.stateDir = "/var/lib/kubelet/plugins/" + cfg.driverName
+	}
+
+	log, cleanup, err := newLogger(cfg.logLevel)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --log-level: %v\n", err)
 		os.Exit(1)
 	}
 	defer cleanup()
-	log = log.WithValues("mode", mode, "driver", driverName)
+	log = log.WithValues("mode", cfg.mode, "driver", cfg.driverName)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	err = run(logr.NewContext(ctx, log), driverName, mode, endpoint, nodeID, stateDir, pools, allowLocal, &node)
-	if err != nil {
+	if err := run(logr.NewContext(ctx, log), &cfg, &node); err != nil {
 		log.Error(err, "Exiting")
 		os.Exit(1)
 	}
+}
+
+func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
+	flag.StringVar(&cfg.driverName, "driver-name", driver.DefaultDriverName, "CSI driver name.")
+	flag.StringVar(&cfg.endpoint, "endpoint", "unix:///csi/csi.sock", "CSI endpoint.")
+	flag.StringVar(&cfg.mode, "mode", "", "controller or node.")
+	flag.StringVar(&cfg.nodeID, "node-id", os.Getenv("NODE_NAME"), "Node name (node mode).")
+	flag.StringVar(&cfg.stateDir, "state-dir", "",
+		"Node-local state and private mounts; defaults to /var/lib/kubelet/plugins/<driver-name> "+
+			"and must be under the kubelet root with Bidirectional propagation (node mode).")
+	flag.Var(&cfg.pools, "pool",
+		"Shared-filesystem pool as name=/path, repeatable. The path must match across nodes and controller.")
+	flag.DurationVar(&node.LeaseInterval, "lease-interval", driver.DefaultLeaseInterval,
+		"How often a node renews the lease of a read-write volume.")
+	flag.DurationVar(&node.LeaseTTL, "lease-ttl", driver.DefaultLeaseTTL,
+		"How long a lease without renewal blocks other nodes.")
+	flag.StringVar(&cfg.logLevel, "log-level", "info", "Log level: debug, info, warn, error.")
+	flag.BoolVar(&cfg.allowLocal, "allow-unshared-pools", false,
+		"Accept pools that are not on a shared filesystem (nfs, gpfs, ceph, lustre). "+
+			"Only for tests and single-node clusters: without the check, a missing mount "+
+			"puts volumes on a node's local disk.")
+	flag.StringVar(&cfg.metricsAddr, "metrics-addr", "",
+		"Address to expose Prometheus /metrics and /healthz (disabled when empty).")
+	flag.BoolVar(&cfg.enableTopology, "enable-topology", true,
+		"Advertise per-pool CSI topology segments (<driver-name>/pool-<pool>).")
+	flag.Int64Var(&cfg.maxVolumesPerNode, "max-volumes-per-node", 0,
+		"Maximum volumes reportable per node in NodeGetInfo (0 means unlimited).")
+	flag.DurationVar(&cfg.freezeTimeout, "freeze-timeout", driver.DefaultFreezeTimeout,
+		"Maximum time a node keeps a volume frozen during a live snapshot or clone.")
+	flag.DurationVar(&cfg.freezeWait, "freeze-wait", driver.DefaultFreezeWait,
+		"How long CreateSnapshot or live Clone waits for node freeze acknowledgement.")
+	flag.DurationVar(&node.FreezePollInterval, "freeze-poll-interval", driver.DefaultFreezePollInterval,
+		"How often the node polls for live freeze requests.")
+	flag.StringVar(&cfg.copyBandwidthLimit, "copy-bandwidth-limit", "0",
+		"Bandwidth limit for snapshot/clone image copies (e.g. 200Mi; 0 means unlimited).")
+	flag.IntVar(&cfg.poolReservePercent, "pool-reserve-percent", 0,
+		"Percentage of pool capacity reserved from scheduling/provisioning (0-95).")
+	flag.Float64Var(&cfg.overprovisionRatio, "overprovision-ratio", 1.0,
+		"Capacity overprovisioning multiplier reported in GetCapacity (>= 1.0).")
+	flag.DurationVar(&cfg.orphanCleanupInterval, "orphan-cleanup-interval", time.Hour,
+		"Interval for controller background orphan temp file cleanup (0 disables).")
+	flag.DurationVar(&cfg.orphanMinAge, "orphan-min-age", time.Hour,
+		"Minimum age before an orphan temporary file is removed by garbage collection.")
+	flag.IntVar(&cfg.maxConcurrentTrims, "max-concurrent-trims", 2,
+		"Maximum concurrent periodic FITRIM operations on a node.")
+	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
+		"Cgroup v2 filesystem root used for per-pod block I/O QoS limits.")
+}
+
+func runInspect(args []string) error {
+	fs := flag.NewFlagSet("inspect", flag.ExitOnError)
+	var (
+		pools      poolFlags
+		leaseTTL   time.Duration
+		allowLocal bool
+		jsonOut    bool
+		cleanTemp  bool
+		minAge     time.Duration
+	)
+	fs.Var(&pools, "pool",
+		"Pool as name=/path, repeatable.")
+	fs.DurationVar(&leaseTTL, "lease-ttl", driver.DefaultLeaseTTL,
+		"Lease TTL used to evaluate lease freshness.")
+	fs.BoolVar(&allowLocal, "allow-unshared-pools", false,
+		"Treat local pools as usable rather than reporting an error.")
+	fs.BoolVar(&jsonOut, "json", false, "Output inspection report as JSON.")
+	fs.BoolVar(&cleanTemp, "clean-temp", false,
+		"Clean stale orphan temporary files from usable pools before inspecting.")
+	fs.DurationVar(&minAge, "min-age", time.Hour,
+		"Minimum age of orphan temporary files eligible for --clean-temp.")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if len(pools) == 0 {
+		return errors.New(poolRequiredMsg)
+	}
+	if minAge < 0 {
+		return fmt.Errorf("--min-age must not be negative")
+	}
+	poolMap, err := driver.NewPools(pools)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if cleanTemp {
+		for _, p := range pools {
+			if driver.CheckPool(p, allowLocal) != nil {
+				continue
+			}
+			removed, cleanErr := driver.CleanPoolTempFiles(p, minAge, now, nil)
+			if cleanErr != nil {
+				return fmt.Errorf("clean temp files in pool %s: %w", p.Name, cleanErr)
+			}
+			if removed > 0 {
+				fmt.Fprintf(os.Stderr, "cleaned %d temp file(s) in pool %s\n", removed, p.Name)
+			}
+		}
+	}
+	reports, err := driver.InspectPools(poolMap, leaseTTL, allowLocal, now)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return driver.FormatInspectJSON(os.Stdout, reports)
+	}
+	return driver.FormatInspectTable(os.Stdout, reports)
 }
 
 func newLogger(level string) (logr.Logger, func(), error) {
@@ -129,18 +246,42 @@ func newLogger(level string) (logr.Logger, func(), error) {
 	return zapr.NewLogger(zl), func() { _ = zl.Sync() }, nil
 }
 
-func run(
-	ctx context.Context,
-	driverName, mode, endpoint, nodeID, stateDir string,
-	list poolFlags,
-	allowLocal bool,
-	node *driver.NodeServer,
-) error {
-	log := logr.FromContextOrDiscard(ctx)
-	if len(list) == 0 {
-		return fmt.Errorf("at least one --pool is required")
+func validateRunConfig(cfg *runConfig) (int64, error) {
+	if len(cfg.pools) == 0 {
+		return 0, errors.New(poolRequiredMsg)
 	}
-	pools, err := driver.NewPools(list)
+	copyBW, err := driver.ParseByteRate(cfg.copyBandwidthLimit)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --copy-bandwidth-limit %q: %w", cfg.copyBandwidthLimit, err)
+	}
+	if cfg.poolReservePercent < 0 || cfg.poolReservePercent > 95 {
+		return 0, fmt.Errorf("--pool-reserve-percent must be between 0 and 95, got %d", cfg.poolReservePercent)
+	}
+	if math.IsNaN(cfg.overprovisionRatio) || math.IsInf(cfg.overprovisionRatio, 0) || cfg.overprovisionRatio < 1.0 {
+		return 0, fmt.Errorf("--overprovision-ratio must be >= 1.0, got %v", cfg.overprovisionRatio)
+	}
+	if cfg.maxVolumesPerNode < 0 {
+		return 0, fmt.Errorf("--max-volumes-per-node must not be negative")
+	}
+	if cfg.orphanCleanupInterval < 0 {
+		return 0, fmt.Errorf("--orphan-cleanup-interval must not be negative")
+	}
+	if cfg.orphanMinAge < 0 {
+		return 0, fmt.Errorf("--orphan-min-age must not be negative")
+	}
+	if cfg.maxConcurrentTrims < 0 {
+		return 0, fmt.Errorf("--max-concurrent-trims must not be negative")
+	}
+	return copyBW, nil
+}
+
+func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
+	log := logr.FromContextOrDiscard(ctx)
+	copyBW, err := validateRunConfig(cfg)
+	if err != nil {
+		return err
+	}
+	pools, err := driver.NewPools(cfg.pools)
 	if err != nil {
 		return err
 	}
@@ -148,40 +289,88 @@ func run(
 	// on it re-checks and is refused until the mount appears, and the other
 	// pools keep working.
 	for _, p := range pools {
-		if err := driver.CheckPool(p, allowLocal); err != nil {
+		if err := driver.CheckPool(p, cfg.allowLocal); err != nil {
 			log.Error(err, "Pool is not usable; operations on it are refused until it is fixed", "pool", p.Name)
 		}
 	}
-	identity := &driver.IdentityServer{Name: driverName, Version: version}
-	switch mode {
+
+	metrics := driver.NewMetrics()
+	if cfg.metricsAddr != "" {
+		go func() {
+			mErr := driver.ServeMetrics(ctx, cfg.metricsAddr, metrics.Registry())
+			if mErr != nil && !errors.Is(mErr, context.Canceled) {
+				log.Error(mErr, "Metrics server failed", "addr", cfg.metricsAddr)
+			}
+		}()
+	}
+
+	identity := &driver.IdentityServer{
+		Name:           cfg.driverName,
+		Version:        version,
+		EnableTopology: cfg.enableTopology,
+	}
+	switch cfg.mode {
 	case "controller":
 		ctrl := &driver.ControllerServer{
-			Pools:              pools,
-			LeaseTTL:           node.LeaseTTL,
-			Log:                log.WithName("controller"),
-			AllowUnsharedPools: allowLocal,
+			DriverName:            cfg.driverName,
+			Pools:                 pools,
+			LeaseTTL:              node.LeaseTTL,
+			FreezeTimeout:         cfg.freezeTimeout,
+			FreezeWait:            cfg.freezeWait,
+			CopyBandwidthLimit:    copyBW,
+			PoolReservePercent:    cfg.poolReservePercent,
+			OverprovisionRatio:    cfg.overprovisionRatio,
+			OrphanCleanupInterval: cfg.orphanCleanupInterval,
+			OrphanMinAge:          cfg.orphanMinAge,
+			EnableTopology:        cfg.enableTopology,
+			Metrics:               metrics,
+			Log:                   log.WithName("controller"),
+			AllowUnsharedPools:    cfg.allowLocal,
 		}
-		return driver.Serve(ctx, endpoint, identity, ctrl, nil)
+		metrics.RegisterPoolCollector(ctrl.PoolMetricSamples)
+		go ctrl.StartGC(ctx)
+		return driver.ServeWithOptions(ctx, cfg.endpoint, identity, ctrl, nil,
+			driver.ServeOptions{Metrics: metrics})
 	case "node":
-		if nodeID == "" {
-			return fmt.Errorf("--node-id (or NODE_NAME) is required in node mode")
-		}
-		host, err := driver.NewHost() //nolint:staticcheck // non-Linux host stub always returns an error
-		if err != nil {               //nolint:staticcheck // non-Linux host stub always returns an error
-			return err
-		}
-		node.NodeID = nodeID
-		node.Pools = pools
-		node.AllowUnsharedPools = allowLocal
-		identity.Ready = loopdev.Available
-		node.StateDir = stateDir
-		node.Host = host
-		node.Log = log.WithName("node")
-		if err := node.Start(ctx); err != nil {
-			return fmt.Errorf("recover node state: %w", err)
-		}
-		defer node.Close()
-		return driver.Serve(ctx, endpoint, identity, nil, node)
+		return runNodeMode(ctx, cfg, pools, identity, metrics, node, log)
 	}
-	return fmt.Errorf("--mode must be controller or node, not %q", mode)
+	return fmt.Errorf("--mode must be controller or node, not %q", cfg.mode)
+}
+
+func runNodeMode(
+	ctx context.Context,
+	cfg *runConfig,
+	pools driver.Pools,
+	identity *driver.IdentityServer,
+	metrics *driver.Metrics,
+	node *driver.NodeServer,
+	log logr.Logger,
+) error {
+	if cfg.nodeID == "" {
+		return fmt.Errorf("--node-id (or NODE_NAME) is required in node mode")
+	}
+	host, err := driver.NewHost() //nolint:staticcheck // non-Linux host stub always returns an error
+	if err != nil {               //nolint:staticcheck // non-Linux host stub always returns an error
+		return err
+	}
+	node.DriverName = cfg.driverName
+	node.NodeID = cfg.nodeID
+	node.Pools = pools
+	node.AllowUnsharedPools = cfg.allowLocal
+	node.EnableTopology = cfg.enableTopology
+	node.MaxVolumesPerNode = cfg.maxVolumesPerNode
+	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
+	node.CgroupRoot = cfg.cgroupRoot
+	node.Metrics = metrics
+	identity.Ready = loopdev.Available
+	node.StateDir = cfg.stateDir
+	node.Host = host
+	node.Log = log.WithName("node")
+	if err := node.Start(ctx); err != nil {
+		return fmt.Errorf("recover node state: %w", err)
+	}
+	defer node.Close()
+	metrics.RegisterNodeCollector(node.MetricSnapshot)
+	return driver.ServeWithOptions(ctx, cfg.endpoint, identity, nil, node,
+		driver.ServeOptions{Metrics: metrics})
 }
