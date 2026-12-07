@@ -19,6 +19,7 @@ limitations under the License.
 package driver
 
 import (
+	"context"
 	"errors"
 	"os"
 
@@ -32,7 +33,10 @@ const (
 
 func reflink(_, _ *os.File) error { return errReflinkUnsupported }
 
-func sparseCopy(out, in *os.File) error {
+func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var st unix.Stat_t
 	if err := unix.Fstat(int(in.Fd()), &st); err != nil {
 		return err
@@ -41,12 +45,16 @@ func sparseCopy(out, in *os.File) error {
 	if err := out.Truncate(size); err != nil {
 		return err
 	}
+	limiter := newCopyRateLimiter(rateLimitBytesPerSec)
 	firstHole, err := unix.Seek(int(in.Fd()), 0, darwinSeekHole)
 	if err != nil || (firstHole >= size && st.Blocks*512 < size*9/10) {
-		return copyRangeSkippingZeros(out, in, 0, size)
+		return copyRangeSkippingZerosCtx(ctx, out, in, 0, size, limiter)
 	}
 	off := int64(0)
 	for off < size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, err := unix.Seek(int(in.Fd()), off, darwinSeekData)
 		if errors.Is(err, unix.ENXIO) {
 			break
@@ -58,7 +66,7 @@ func sparseCopy(out, in *os.File) error {
 		if err != nil {
 			return err
 		}
-		if err := copyRangeSkippingZeros(out, in, data, hole); err != nil {
+		if err := copyRangeSkippingZerosCtx(ctx, out, in, data, hole, limiter); err != nil {
 			return err
 		}
 		off = hole

@@ -48,6 +48,10 @@ const (
 	DefaultFreezePollInterval = 100 * time.Millisecond
 )
 
+// ErrFreezeExpired is returned when a live freeze expires or is thawed early
+// before the caller's operation completes.
+var ErrFreezeExpired = errors.New("live freeze expired before copy completed")
+
 type freezeRequest struct {
 	ID         string `json:"id"`
 	DurationMs int64  `json:"durationMs"`
@@ -111,13 +115,28 @@ func readFreezeAck(path string) (*freezeAck, error) {
 }
 
 // withLiveFreeze asks the node holding a live read-write volume to FIFREEZE
-// its private ext4 mount before fn runs, and always cleans up the request file
+// its private mount before fn runs, and always cleans up the request file
 // afterward so the node immediately calls FITHAW.
 //
 // Returns frozen=true when the node acknowledged the freeze. If the wait
 // window expires without a node response (e.g. an older node plugin), fn still
 // runs and frozen=false is returned so callers can log the fallback.
 func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volName string, fn func() error) (frozen bool, err error) {
+	return c.withLiveFreezeCtx(ctx, pool, volName, func(context.Context) error {
+		return fn()
+	})
+}
+
+// withLiveFreezeCtx coordinates host-side FIFREEZE/FITHAW around fn, bounding
+// fn's context by the freeze deadline (with a 500ms safety margin when timeout
+// exceeds 2s) and verifying after fn returns that the node did not thaw early.
+func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, volName string, fn func(context.Context) error) (frozen bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	volDir := volumeDir(pool, volName)
 	reqPath := freezeReqPath(volDir)
 	ackPath := freezeAckPath(volDir)
@@ -140,6 +159,7 @@ func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volNam
 		return false, err
 	}
 	_ = os.Remove(ackPath)
+	freezeStart := time.Now()
 	if err := writeFileAtomic(reqPath, b); err != nil {
 		return false, fmt.Errorf("write freeze request: %w", err)
 	}
@@ -148,52 +168,82 @@ func (c *ControllerServer) withLiveFreeze(ctx context.Context, pool Pool, volNam
 		_ = os.Remove(ackPath)
 	}()
 
+	var nodeManagedFreeze bool
+	frozen, nodeManagedFreeze, err = waitForFreezeAck(ctx, ackPath, req.ID, wait)
+	if err != nil {
+		return false, err
+	}
+
+	copyCtx := ctx
+	if nodeManagedFreeze {
+		freezeDeadline := freezeStart.Add(timeout)
+		if timeout > 2*time.Second {
+			freezeDeadline = freezeDeadline.Add(-500 * time.Millisecond)
+		}
+		var cancelCopy context.CancelFunc
+		copyCtx, cancelCopy = context.WithDeadline(ctx, freezeDeadline)
+		defer cancelCopy()
+	}
+
+	fnErr := fn(copyCtx)
+
+	if nodeManagedFreeze {
+		// Verify before deleting reqPath that the node did not auto-thaw early
+		// while fn was still running.
+		elapsed := time.Since(freezeStart)
+		ack, readErr := readFreezeAck(ackPath)
+		earlyThawed := readErr != nil || ack == nil || ack.ID != req.ID || elapsed >= timeout
+		if fnErr == nil && earlyThawed {
+			return frozen, ErrFreezeExpired
+		}
+		if fnErr != nil && ctx.Err() == nil && (earlyThawed || errors.Is(copyCtx.Err(), context.DeadlineExceeded)) {
+			return frozen, fmt.Errorf("%w: %w", ErrFreezeExpired, fnErr)
+		}
+		_ = os.Remove(reqPath)
+		waitForThawAck(ctx, ackPath)
+	}
+
+	return frozen, fnErr
+}
+
+func waitForFreezeAck(ctx context.Context, ackPath, reqID string, wait time.Duration) (frozen, nodeManaged bool, err error) {
 	deadline := time.Now().Add(wait)
 	poll := time.NewTicker(25 * time.Millisecond)
 	defer poll.Stop()
 
-	nodeManagedFreeze := false
-WaitLoop:
 	for {
 		ack, readErr := readFreezeAck(ackPath)
-		if readErr == nil && ack != nil && ack.ID == req.ID {
+		if readErr == nil && ack != nil && ack.ID == reqID {
 			if ack.Error != "" {
-				return false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
+				return false, false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
 			}
-			frozen = true
-			nodeManagedFreeze = !ack.AlreadyFrozen
-			break WaitLoop
+			return true, !ack.AlreadyFrozen, nil
 		}
 		if time.Now().After(deadline) {
-			break WaitLoop
+			return false, false, nil
 		}
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return false, false, ctx.Err()
 		case <-poll.C:
 		}
 	}
+}
 
-	fnErr := fn()
-
-	// Remove reqPath before returning and wait briefly for the node watcher to
-	// run FITHAW and unlink ackPath so callers see an unfrozen mount immediately.
-	if nodeManagedFreeze {
-		_ = os.Remove(reqPath)
-		thawDeadline := time.Now().Add(500 * time.Millisecond)
-		for time.Now().Before(thawDeadline) {
-			if _, statErr := os.Stat(ackPath); errors.Is(statErr, os.ErrNotExist) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return frozen, fnErr
-			case <-time.After(15 * time.Millisecond):
-			}
+func waitForThawAck(ctx context.Context, ackPath string) {
+	thawDeadline := time.Now().Add(500 * time.Millisecond)
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(thawDeadline) {
+		if _, statErr := os.Stat(ackPath); errors.Is(statErr, os.ErrNotExist) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
-
-	return frozen, fnErr
 }
 
 // freezeWatcher tracks one active freeze handled by the node heartbeat loop.

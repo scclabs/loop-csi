@@ -34,7 +34,11 @@ import (
 // LinuxHost is the production Host.
 type LinuxHost struct{}
 
-var _ Host = LinuxHost{}
+var (
+	_ Host            = LinuxHost{}
+	_ FSMounter       = LinuxHost{}
+	_ FileBindMounter = LinuxHost{}
+)
 
 // NewHost returns the production Host.
 func NewHost() (Host, error) { return LinuxHost{}, nil }
@@ -70,33 +74,61 @@ func (LinuxHost) Detach(dev string) error { return loopdev.Detach(dev) }
 func (LinuxHost) SetCapacity(dev string) error { return loopdev.SetCapacity(dev) }
 
 // MountExt4 mounts dev at target.
-func (LinuxHost) MountExt4(dev, target string, options []string) error {
+func (h LinuxHost) MountExt4(dev, target string, options []string) error {
+	return h.MountFS(dev, target, string(FSTypeExt4), options)
+}
+
+// MountFS mounts an ext4 or xfs filesystem on loop device dev at target.
+func (LinuxHost) MountFS(dev, target, fsType string, options []string) error {
 	if !loopdev.IsLoopDevicePath(dev) {
 		return fmt.Errorf("invalid loop device %q", dev)
 	}
-	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
+	ft, err := ParseFSType(fsType)
+	if err != nil {
+		return err
+	}
+	if st, lErr := os.Lstat(target); lErr == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("mount target %s: %w", target, ErrSymlink)
 	}
+	flags, data := parseMountOptions(options)
+	if err := unix.Mount(dev, target, string(ft), flags, strings.Join(data, ",")); err != nil {
+		return fmt.Errorf("mount %s on %s: %w", dev, target, err)
+	}
+	return nil
+}
+
+func parseMountOptions(options []string) (uintptr, []string) {
 	var flags uintptr
 	var data []string
 	for _, o := range options {
 		switch o {
 		case optNoatime:
 			flags |= unix.MS_NOATIME
-		case "nodev":
+		case mountOptRelatime:
+			flags |= unix.MS_RELATIME
+		case mountOptStrictatime:
+			flags |= unix.MS_STRICTATIME
+		case mountOptNodiratime:
+			flags |= unix.MS_NODIRATIME
+		case mountOptNodev:
 			flags |= unix.MS_NODEV
-		case "nosuid":
+		case mountOptNosuid:
 			flags |= unix.MS_NOSUID
+		case mountOptNoexec:
+			flags |= unix.MS_NOEXEC
 		case "ro":
 			flags |= unix.MS_RDONLY
+		case "rw":
+			flags &^= unix.MS_RDONLY
+		case mountOptSync:
+			flags |= unix.MS_SYNCHRONOUS
+		case mountOptDirsync:
+			flags |= unix.MS_DIRSYNC
 		default:
 			data = append(data, o)
 		}
 	}
-	if err := unix.Mount(dev, target, "ext4", flags, strings.Join(data, ",")); err != nil {
-		return fmt.Errorf("mount %s on %s: %w", dev, target, err)
-	}
-	return nil
+	return flags, data
 }
 
 // BindMount binds source onto target, optionally read-only.
@@ -118,6 +150,102 @@ func (LinuxHost) BindMount(source, target string, readOnly bool) error {
 		}
 	}
 	return nil
+}
+
+// BindMountFile bind-mounts a regular file or block device source onto a
+// regular file target without symlink traversal.
+func (LinuxHost) BindMountFile(source, target string, readOnly bool) error {
+	if err := validateCleanNoDotDotAbs(source, "bind source"); err != nil {
+		return err
+	}
+	srcInfo, err := os.Lstat(source)
+	if err != nil {
+		return fmt.Errorf("bind source %s: %w", source, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("bind source %s: %w", source, ErrSymlink)
+	}
+	if srcInfo.IsDir() || (!srcInfo.Mode().IsRegular() && (srcInfo.Mode()&os.ModeDevice == 0 || srcInfo.Mode()&os.ModeCharDevice != 0)) {
+		return fmt.Errorf("bind source %s must be a regular file or block device", source)
+	}
+	cleanTarget, err := ensureBindFileTarget(target)
+	if err != nil {
+		return err
+	}
+	if err := unix.Mount(source, cleanTarget, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s on %s: %w", source, cleanTarget, err)
+	}
+	if readOnly {
+		// Omit MS_NODEV on file/block device bind mounts so opening a read-only
+		// block device target does not fail with EACCES.
+		if err := unix.Mount("", cleanTarget, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID, ""); err != nil {
+			_ = unix.Unmount(cleanTarget, 0)
+			return fmt.Errorf("remount %s read-only: %w", cleanTarget, err)
+		}
+	}
+	return nil
+}
+
+func validateCleanNoDotDotAbs(p, label string) error {
+	if err := checkCleanAbsPath(p); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("%s %q must be an absolute path", label, p)
+	}
+	for part := range strings.SplitSeq(p, string(filepath.Separator)) {
+		if part == ".." {
+			return fmt.Errorf("%s %q must not contain '..'", label, p)
+		}
+	}
+	return nil
+}
+
+func ensureBindFileTarget(target string) (string, error) {
+	if err := validateCleanNoDotDotAbs(target, "bind target"); err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(target)
+	if clean == "/" {
+		return "", fmt.Errorf("bind target must not be '/'")
+	}
+	parent := filepath.Dir(clean)
+	if pst, err := os.Lstat(parent); err == nil {
+		if pst.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("bind target parent %s: %w", parent, ErrSymlink)
+		}
+		if !pst.IsDir() {
+			return "", fmt.Errorf("bind target parent %s is not a directory", parent)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(parent, 0o750); mkErr != nil {
+			return "", fmt.Errorf("create bind target parent %s: %w", parent, mkErr)
+		}
+	} else {
+		return "", err
+	}
+	if st, err := os.Lstat(clean); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("bind target %s: %w", clean, ErrSymlink)
+		}
+		if st.IsDir() {
+			return "", fmt.Errorf("bind target %s is a directory", clean)
+		}
+		return clean, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	f, err := os.OpenFile(clean, os.O_CREATE|os.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return "", fmt.Errorf("bind target %s: %w", clean, ErrSymlink)
+		}
+		return "", fmt.Errorf("create bind target %s: %w", clean, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return clean, nil
 }
 
 // Unmount unmounts target; a path that is not mounted or does not exist is
