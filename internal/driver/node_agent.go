@@ -114,9 +114,12 @@ func (n *NodeServer) kickAgent() {
 }
 
 // poolRootOf returns the configured pool directory containing path.
-func (n *NodeServer) poolRootOf(path string) string {
+func (n *NodeServer) poolRootOf(path string) string { return poolRootFor(n.Pools, path) }
+
+// poolRootFor returns the directory of the pool containing path, or "".
+func poolRootFor(pools Pools, path string) string {
 	best := ""
-	for _, p := range n.Pools {
+	for _, p := range pools {
 		root := filepath.Clean(p.Path)
 		if strings.HasPrefix(path, root+string(filepath.Separator)) && len(root) > len(best) {
 			best = root

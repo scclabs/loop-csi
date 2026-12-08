@@ -167,7 +167,7 @@ func BenchmarkSparseCopy_64MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := copyImageWithContext(context.Background(), src, dst, StrategyCopy, 0); err != nil {
+		if _, err := copyImageWithContext(context.Background(), src, dst, "", StrategyCopy, 0); err != nil {
 			b.Fatal(err)
 		}
 	}

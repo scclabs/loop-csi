@@ -689,6 +689,7 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 		meta.CopyMethod = string(method)
 	default:
 		err := createImageWithOptions(ctx, c.runner(), img, CreateImageOptions{
+			StagingDir:        c.stagingFor(img),
 			Size:              size,
 			FSType:            params.FSType,
 			MMP:               params.MMP,
@@ -708,6 +709,16 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 			if uuidErr := regenerateFSUUID(ctx, c.runner(), img, detectedFS); uuidErr != nil {
 				if ctx.Err() != nil {
 					return mapCopyError(ctx.Err(), false)
+				}
+				if detectedFS == FSTypeXFS && errors.Is(uuidErr, errUUIDUnchanged) {
+					// The copy carries an unreplayed log; the node replays it
+					// and changes the UUID on the first read-write publish.
+					marker := filepath.Join(filepath.Dir(img), UUIDPendingName)
+					if err := writeFileAtomic(marker, nil); err != nil {
+						return status.Errorf(codes.Internal, "mark xfs uuid pending: %v", err)
+					}
+					c.Log.Info("XFS image has a dirty log; deferring UUID regeneration to the node", "image", img)
+					return nil
 				}
 				// Legacy ext4 images formatted without metadata_csum_seed fail tune2fs -U random
 				// once mounted (s_mtime > s_lastcheck); ext4 permits duplicate UUIDs across mounts.
@@ -801,7 +812,7 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 		return "", err
 	}
 	start := time.Now()
-	method, err := copyImageWithContext(ctx, srcImg, img, StrategyAuto, c.CopyBandwidthLimit)
+	method, err := copyImageWithContext(ctx, srcImg, img, c.stagingFor(img), StrategyAuto, c.CopyBandwidthLimit)
 	if err != nil {
 		c.Metrics.ObserveSnapshot(string(StrategyAuto), false, snapResultError, time.Since(start))
 		return "", mapCopyError(err, false)
@@ -838,7 +849,7 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 	var method CopyMethod
 	switch {
 	case !use.writer:
-		method, err = copyImageWithContext(ctx, srcImg, img, strategy, c.CopyBandwidthLimit)
+		method, err = copyImageWithContext(ctx, srcImg, img, c.stagingFor(img), strategy, c.CopyBandwidthLimit)
 		if err != nil {
 			c.Metrics.ObserveSnapshot(string(strategy), false, snapResultError, time.Since(start))
 			return "", mapCopyError(err, false)
@@ -850,7 +861,7 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 			return "", status.Errorf(codes.FailedPrecondition,
 				"source volume %s is %s; clone a stopped volume, use reflink, set %s, or create a snapshot first", vid, use.why, ParamAllowLiveClone)
 		}
-		method, err = copyImageWithContext(ctx, srcImg, img, StrategyReflink, c.CopyBandwidthLimit)
+		method, err = copyImageWithContext(ctx, srcImg, img, c.stagingFor(img), StrategyReflink, c.CopyBandwidthLimit)
 		if err != nil {
 			if errors.Is(err, errReflinkUnsupported) {
 				c.Metrics.IncLockConflict(lockRoleController)
@@ -866,7 +877,7 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 		var frozen bool
 		frozen, err = c.withLiveFreezeCtx(ctx, vp, vid.Name, func(copyCtx context.Context) error {
 			var copyErr error
-			method, copyErr = copyImageWithContext(copyCtx, srcImg, img, strategy, c.CopyBandwidthLimit)
+			method, copyErr = copyImageWithContext(copyCtx, srcImg, img, c.stagingFor(img), strategy, c.CopyBandwidthLimit)
 			return copyErr
 		})
 		c.observeFreezeResult(frozen, err, time.Since(freezeStart))
@@ -1516,14 +1527,14 @@ func (c *ControllerServer) resolveSnapshotStrategy(pool Pool, vid VolumeID, sp S
 
 func (c *ControllerServer) copySnapshotImage(ctx context.Context, pool Pool, vid VolumeID, srcImg, snapImg string, strategy SnapshotStrategy, freeze bool, log logr.Logger) (CopyMethod, bool, error) {
 	if !freeze {
-		method, err := copyImageWithContext(ctx, srcImg, snapImg, strategy, c.CopyBandwidthLimit)
+		method, err := copyImageWithContext(ctx, srcImg, snapImg, c.stagingFor(snapImg), strategy, c.CopyBandwidthLimit)
 		return method, false, err
 	}
 	freezeStart := time.Now()
 	var method CopyMethod
 	frozen, err := c.withLiveFreezeCtx(ctx, pool, vid.Name, func(copyCtx context.Context) error {
 		var copyErr error
-		method, copyErr = copyImageWithContext(copyCtx, srcImg, snapImg, strategy, c.CopyBandwidthLimit)
+		method, copyErr = copyImageWithContext(copyCtx, srcImg, snapImg, c.stagingFor(snapImg), strategy, c.CopyBandwidthLimit)
 		return copyErr
 	})
 	c.observeFreezeResult(frozen, err, time.Since(freezeStart))
@@ -1897,4 +1908,10 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return writeFileAtomic(path, append(b, '\n'))
+}
+
+// stagingFor returns the .staging directory of the pool containing path, or
+// "" when there is none (the temporary then goes next to path).
+func (c *ControllerServer) stagingFor(path string) string {
+	return stagingDir(poolRootFor(c.Pools, path))
 }

@@ -252,15 +252,16 @@ type NodeServer struct {
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
 
-	readDevSB  func(string) (Superblock, error)
-	readDevSz  func(string) (int64, error)
-	bootID     string
-	stopCtx    context.Context
-	stopCancel context.CancelFunc
-	trimSem    chan struct{}
-	volLock    stripedMutex
-	mu         sync.RWMutex
-	vols       map[VolumeID]*nodeVolume
+	readDevSB   func(string) (Superblock, error)
+	readDevUUID func(string) ([uuidLen]byte, FSType, error)
+	readDevSz   func(string) (int64, error)
+	bootID      string
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
+	trimSem     chan struct{}
+	volLock     stripedMutex
+	mu          sync.RWMutex
+	vols        map[VolumeID]*nodeVolume
 
 	legacyFreezeUntil time.Time
 	agentKick         chan struct{}
@@ -814,6 +815,7 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 			return publishSpec{}, false, status.Error(codes.Internal, err.Error())
 		}
 		err := createImageWithOptions(ctx, n.runner(), spec.img, CreateImageOptions{
+			StagingDir:        stagingDir(n.poolRootOf(spec.img)),
 			Size:              in.ephSize,
 			FSType:            in.effFS,
 			MMP:               in.params.MMP,
@@ -1494,6 +1496,14 @@ func (n *NodeServer) mountAndFinalizeFS(
 		closeCrypt()
 		_ = devHandle.Close()
 		return status.Errorf(codes.Internal, "create mount dir: %v", err)
+	}
+	if effFS == FSTypeXFS && !readOnly {
+		if err := n.settleXFSUUID(ctx, filepath.Dir(spec.img), mountDev, v.Mount); err != nil {
+			closeCrypt()
+			_ = devHandle.Close()
+			_ = os.Remove(v.Mount)
+			return volumeInternalError(spec.id, err)
+		}
 	}
 	opts := buildMountOptions(effFS, readOnly, userFlags)
 	// Guard 3 for ext4: with MMP enabled this mount waits about
@@ -2657,4 +2667,45 @@ func imageUsage(img string) (*csi.VolumeUsage, error) {
 	}
 	used = min(used, st.Size())
 	return &csi.VolumeUsage{Unit: csi.VolumeUsage_BYTES, Total: st.Size(), Used: used, Available: st.Size() - used}, nil
+}
+
+// settleXFSUUID finishes a UUID change the controller had to defer (see
+// UUIDPendingName): mounting with nouuid replays the copied log, after which
+// xfs_admin can change the UUID of the now clean filesystem.
+func (n *NodeServer) settleXFSUUID(ctx context.Context, imgDir, dev, mnt string) error {
+	marker := filepath.Join(imgDir, UUIDPendingName)
+	if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	readUUID := n.readDevUUID
+	if readUUID == nil {
+		readUUID = readFSUUID
+	}
+	if err := n.Host.MountFS(dev, mnt, string(FSTypeXFS), []string{"nouuid"}); err != nil {
+		return fmt.Errorf("replay xfs log of %s: %w", dev, err)
+	}
+	if err := n.Host.Unmount(mnt); err != nil {
+		return fmt.Errorf("unmount after xfs log replay: %w", err)
+	}
+	before, _, err := readUUID(dev)
+	if err != nil {
+		return err
+	}
+	if _, err := n.Runner.Run(ctx, cmdXFSAdmin, "-U", "generate", "--", dev); err != nil {
+		return fmt.Errorf("xfs_admin -U generate: %w", err)
+	}
+	after, _, err := readUUID(dev)
+	if err != nil {
+		return err
+	}
+	if after == before {
+		return fmt.Errorf("%s: %w after log replay", dev, errUUIDUnchanged)
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	n.Log.Info("Regenerated XFS UUID after log replay", logKeyDevice, dev)
+	return nil
 }

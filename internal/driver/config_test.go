@@ -328,7 +328,7 @@ func TestSparseCopy(t *testing.T) {
 	}
 	_ = f.Close()
 	dst := filepath.Join(dir, "dst")
-	method, err := copyImageWithContext(context.Background(), src, dst, StrategyAuto, 0)
+	method, err := copyImageWithContext(context.Background(), src, dst, "", StrategyAuto, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestSparseCopy(t *testing.T) {
 	if _, err := os.Stat(dst + ".copying"); !os.IsNotExist(err) {
 		t.Error("temporary copy left behind")
 	}
-	if _, err := copyImageWithContext(context.Background(), src, filepath.Join(dir, "r"), StrategyReflink, 0); err != nil && !strings.Contains(err.Error(), "reflink") {
+	if _, err := copyImageWithContext(context.Background(), src, filepath.Join(dir, "r"), "", StrategyReflink, 0); err != nil && !strings.Contains(err.Error(), "reflink") {
 		t.Errorf("reflink failure not reported as such: %v", err)
 	}
 }
@@ -893,8 +893,10 @@ func TestCreateImageSkipFormatAndRegenerateUUID(t *testing.T) {
 	if err := regenerateFSUUID(context.Background(), runner, ext4Path, FSTypeExt4); err != nil {
 		t.Fatal(err)
 	}
-	if err := regenerateFSUUID(context.Background(), runner, xfsPath, FSTypeXFS); err != nil {
-		t.Fatal(err)
+	// The fake xfs_admin leaves the UUID alone, as the real one does on an
+	// image with a dirty log; that must be detected, not trusted.
+	if err := regenerateFSUUID(context.Background(), runner, xfsPath, FSTypeXFS); !errors.Is(err, errUUIDUnchanged) {
+		t.Fatalf("regenerateFSUUID(xfs, unchanged) = %v, want errUUIDUnchanged", err)
 	}
 	if !slices.Contains(runner.calls, "tune2fs -U random -- "+ext4Path) {
 		t.Errorf("missing tune2fs call in %v", runner.calls)
@@ -918,7 +920,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	// Rate-limited copy with a non-zero bandwidth limit.
 	dst := filepath.Join(dir, "dst-paced")
 	start := time.Now()
-	method, err := copyImageWithContext(context.Background(), src, dst, StrategyCopy, 512<<10)
+	method, err := copyImageWithContext(context.Background(), src, dst, "", StrategyCopy, 512<<10)
 	elapsed := time.Since(start)
 	if err != nil || method != CopySparse {
 		t.Fatalf("paced copy = %q, %v", method, err)
@@ -935,7 +937,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	dstCancel := filepath.Join(dir, "dst-cancel")
-	_, err = copyImageWithContext(ctx, src, dstCancel, StrategyCopy, 128<<10)
+	_, err = copyImageWithContext(ctx, src, dstCancel, "", StrategyCopy, 128<<10)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed-out copy error = %v, want DeadlineExceeded", err)
 	}

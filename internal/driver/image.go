@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -332,6 +333,9 @@ type CreateImageOptions struct {
 	BytesPerInode     uint64
 	ReservedBlocksPct int
 	SkipFormat        bool
+	// StagingDir, when set, holds the temporary image while it is created
+	// (<pool>/.staging); otherwise it is created next to the image.
+	StagingDir string
 }
 
 // createImageWithOptions creates a sparse image of opts.Size bytes at path and
@@ -351,7 +355,7 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return createSparseTemp(path, opts.Size, nil)
+		return createSparseTemp(path, opts.StagingDir, opts.Size, nil)
 	}
 	fsType, err := ParseFSType(string(opts.FSType))
 	if err != nil {
@@ -374,7 +378,7 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 	if run == nil {
 		run = ExecRunner{}
 	}
-	return createSparseTemp(path, opts.Size, func(tmp string) error {
+	return createSparseTemp(path, opts.StagingDir, opts.Size, func(tmp string) error {
 		return formatImage(ctx, run, tmp, fsType, opts)
 	})
 }
@@ -401,12 +405,29 @@ func formatImage(ctx context.Context, run Runner, tmp string, fsType FSType, opt
 	return err
 }
 
-func createSparseTemp(path string, size int64, format func(tmp string) error) error {
+// createSparseTemp builds the image under a temporary name in staging (or
+// next to path when staging is empty, or on another filesystem) and renames
+// it into place.
+func createSparseTemp(path, staging string, size int64, format func(tmp string) error) error {
+	if staging != "" {
+		err := createSparseTempIn(path, staging, size, format)
+		if !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+	}
+	return createSparseTempIn(path, "", size, format)
+}
+
+func createSparseTempIn(path, staging string, size int64, format func(tmp string) error) error {
 	dir := filepath.Dir(path)
 	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s: %w", dir, ErrSymlink)
 	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".creating-*")
+	tmpDir := dir
+	if staging != "" {
+		tmpDir = staging
+	}
+	f, err := os.CreateTemp(tmpDir, "."+filepath.Base(path)+".creating-*")
 	if err != nil {
 		return err
 	}
@@ -459,11 +480,29 @@ func regenerateFSUUID(ctx context.Context, run Runner, path string, fsType FSTyp
 	}
 	switch fsType {
 	case FSTypeExt4:
+		if handled, err := regenerateExt4UUID(path); handled || err != nil {
+			return err
+		}
 		_, err := run.Run(ctx, cmdTune2fs, "-U", "random", "--", path)
 		return err
 	case FSTypeXFS:
-		_, err := run.Run(ctx, cmdXFSAdmin, "-U", "generate", "--", path)
-		return err
+		before, _, err := readFSUUID(path)
+		if err != nil {
+			return err
+		}
+		if _, err := run.Run(ctx, cmdXFSAdmin, "-U", "generate", "--", path); err != nil {
+			return err
+		}
+		// xfs_admin exits 0 without changing anything when the log is dirty
+		// (a copy of a frozen, mounted XFS), so check the result.
+		after, _, err := readFSUUID(path)
+		if err != nil {
+			return err
+		}
+		if after == before {
+			return errUUIDUnchanged
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported fsType %q for UUID regeneration", fsType)
 	}
@@ -514,10 +553,20 @@ const (
 // files.
 var errReflinkUnsupported = errors.New("reflink is not supported by this filesystem")
 
-// copyImageWithContext copies src to dst through a temporary file that is
-// atomically renamed into place, respecting ctx cancellation and optional
-// rateLimitBytesPerSec bandwidth pacing (> 0).
-func copyImageWithContext(ctx context.Context, src, dst string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+// copyImageWithContext copies src to dst through a temporary file (in
+// staging when set) that is atomically renamed into place, respecting ctx
+// cancellation and rateLimitBytesPerSec bandwidth pacing (> 0).
+func copyImageWithContext(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+	if staging != "" {
+		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec)
+		if !errors.Is(err, syscall.EXDEV) {
+			return method, err
+		}
+	}
+	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec)
+}
+
+func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -533,7 +582,11 @@ func copyImageWithContext(ctx context.Context, src, dst string, strategy Snapsho
 	if st, lErr := os.Lstat(dstDir); lErr == nil && st.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%s: %w", dstDir, ErrSymlink)
 	}
-	out, err := os.CreateTemp(dstDir, "."+filepath.Base(dst)+".copying-*")
+	tmpDir := dstDir
+	if staging != "" {
+		tmpDir = staging
+	}
+	out, err := os.CreateTemp(tmpDir, "."+filepath.Base(dst)+".copying-*")
 	if err != nil {
 		return "", err
 	}

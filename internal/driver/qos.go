@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -125,6 +126,42 @@ func writeVolumeAttrs(path string, a *VolumeAttrs) error {
 type qosIOMaxWriter struct {
 	root    string
 	statDev func(devPath string) (major, minor uint32, err error)
+	cache   *podCgroupCache
+}
+
+// maxCachedPodCgroups bounds podCgroupCache; past it the cache starts over.
+const maxCachedPodCgroups = 4096
+
+// podCgroupCache remembers where each pod's cgroup was found, so dynamic QoS
+// updates do not search /sys/fs/cgroup again (B-9). An entry is used only
+// while the directory still exists.
+type podCgroupCache struct {
+	mu   sync.Mutex
+	dirs map[string]string
+}
+
+func (c *podCgroupCache) find(root, podUID string) (string, error) {
+	if c == nil {
+		return findPodCgroupDir(root, podUID)
+	}
+	c.mu.Lock()
+	dir, ok := c.dirs[podUID]
+	c.mu.Unlock()
+	if ok && isRealDir(dir) {
+		return dir, nil
+	}
+	dir, err := findPodCgroupDir(root, podUID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		delete(c.dirs, podUID)
+		return "", err
+	}
+	if c.dirs == nil || len(c.dirs) >= maxCachedPodCgroups {
+		c.dirs = make(map[string]string)
+	}
+	c.dirs[podUID] = dir
+	return dir, nil
 }
 
 func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
@@ -145,7 +182,7 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 		root = DefaultCgroupRoot
 	}
 	root = filepath.Clean(root)
-	podDir, err := findPodCgroupDir(root, podUID)
+	podDir, err := w.cache.find(root, podUID)
 	if err != nil {
 		return err
 	}
@@ -231,6 +268,10 @@ func matchesPodCgroupName(dirName, uidDash, uidUnder string) bool {
 	return uidUnder != uidDash && matchesPodUIDForm(dirName, uidUnder)
 }
 
+// maxCgroupWalkDepth bounds the fallback search for a pod cgroup in
+// non-standard layouts.
+const maxCgroupWalkDepth = 5
+
 func findPodCgroupDir(root, podUID string) (string, error) {
 	if err := validatePodUID(podUID); err != nil {
 		return "", err
@@ -288,13 +329,13 @@ func findPodCgroupDir(root, podUID string) (string, error) {
 		filepath.Join(cleanRoot, cgroupKubepodsDir),
 	}
 	for _, sr := range searchRoots {
-		if found, err := walkPodCgroupSubtree(cleanRoot, sr, uidDash, uidUnder, 4); err != nil {
+		if found, err := walkPodCgroupSubtree(cleanRoot, sr, uidDash, uidUnder, maxCgroupWalkDepth); err != nil {
 			return "", err
 		} else if found != "" {
 			return found, nil
 		}
 	}
-	if found, err := walkPodCgroupSubtree(cleanRoot, cleanRoot, uidDash, uidUnder, 3); err != nil {
+	if found, err := walkPodCgroupSubtree(cleanRoot, cleanRoot, uidDash, uidUnder, maxCgroupWalkDepth); err != nil {
 		return "", err
 	} else if found != "" {
 		return found, nil

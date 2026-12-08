@@ -307,3 +307,28 @@ func TestQoSUnsupportedAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestPodCgroupCacheRevalidates(t *testing.T) {
+	root := t.TempDir()
+	const uid = "1234-abcd"
+	podDir := filepath.Join(root, cgroupKubepodsSlice, "kubepods-pod1234_abcd.slice")
+	if err := os.MkdirAll(podDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var c podCgroupCache
+	got, err := c.find(root, uid)
+	if err != nil || got != podDir {
+		t.Fatalf("find = %q, %v", got, err)
+	}
+	// The pod moved (e.g. QoS class change): the stale entry is not used.
+	if err := os.RemoveAll(podDir); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, cgroupKubepodsSlice, "kubepods-burstable.slice", "kubepods-burstable-pod1234_abcd.slice")
+	if err := os.MkdirAll(moved, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.find(root, uid); err != nil || got != moved {
+		t.Fatalf("find after move = %q, %v; want %q", got, err, moved)
+	}
+}

@@ -151,9 +151,12 @@ func snapshotImagePath(p Pool, id SnapshotID) string {
 // returns "" when the directory cannot be created, and callers then stage
 // next to the destination instead.
 func stagingDir(root string) string {
+	if root == "" {
+		return ""
+	}
 	d := filepath.Join(root, StagingDir)
 	if st, err := os.Lstat(d); err == nil {
-		if st.IsDir() {
+		if st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
 			return d
 		}
 		return ""
