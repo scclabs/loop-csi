@@ -924,6 +924,20 @@ func (c *ControllerServer) ControllerExpandVolume(_ context.Context, req *csi.Co
 	if err := ensurePoolPathSafe(pool.Path, img); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	cur, err := os.Lstat(img)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, status.Errorf(codes.NotFound, errFmtVolumeNotFound, id)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if cur.Size() < size {
+		// Growing a sparse file is free now but commits the pool to back the
+		// new size; apply the same reserve floor as CreateVolume.
+		if err := c.checkPoolReserve(pool); err != nil {
+			return nil, err
+		}
+	}
 	if err := growImage(img, size); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, status.Errorf(codes.NotFound, errFmtVolumeNotFound, id)
@@ -934,8 +948,30 @@ func (c *ControllerServer) ControllerExpandVolume(_ context.Context, req *csi.Co
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	if err := c.recordCapacity(pool, id, st.Size()); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	c.Log.Info("Expanded image", "volumeID", id.String(), "bytes", st.Size())
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: st.Size(), NodeExpansionRequired: true}, nil
+}
+
+// recordCapacity keeps volume.json's CapacityBytes in step with the image
+// size so ListVolumes and capacity accounting report the expanded size.
+// Volumes without metadata (pre-metadata layouts) are left alone.
+func (c *ControllerServer) recordCapacity(pool Pool, id VolumeID, size int64) error {
+	mp := volumeMetaPath(pool, id.Name)
+	m, err := readJSON[volumeMeta](mp)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if m.CapacityBytes == size {
+		return nil
+	}
+	m.CapacityBytes = size
+	return writeJSON(mp, m)
 }
 
 // ValidateVolumeCapabilities confirms capabilities this driver supports.
@@ -1353,6 +1389,9 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 		if status.Code(err) == codes.FailedPrecondition {
 			c.Metrics.ObserveSnapshot(string(sp.Strategy), true, snapResultRefused, time.Since(start))
 		}
+		return nil, err
+	}
+	if err := c.checkPoolReserve(pool); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(sdir, 0o750); err != nil {

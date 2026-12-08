@@ -34,8 +34,8 @@ import (
 )
 
 func TestParsePool(t *testing.T) {
-	p, err := ParsePool("gpfs=/mnt/gpfs/devbox/")
-	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/devbox" {
+	p, err := ParsePool("gpfs=/mnt/gpfs/loop-csi/")
+	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/loop-csi" {
 		t.Fatalf("ParsePool = %+v, %v", p, err)
 	}
 	for _, bad := range []string{"gpfs", "GPFS=/x", "gpfs=relative", "=/x", "a_b=/x"} {

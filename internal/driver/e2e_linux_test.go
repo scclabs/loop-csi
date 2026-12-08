@@ -44,7 +44,7 @@ import (
 
 const (
 	testPoolE2E  = "e2e"
-	e2eBasePin   = `{"imageRef":"example.com/base:v1","imageDigest":"sha256:abcd"}`
+	e2eAppMeta   = `{"app":"example","version":"v1"}`
 	e2eHelloBody = "from node-a\n"
 )
 
@@ -96,8 +96,8 @@ func TestE2ERealKernel(t *testing.T) {
 	// Online expansion.
 	e2eTestExpand(ctx, t, ctrl, a, vol.GetVolumeId(), ta)
 
-	// Online snapshot under a freeze, restore, and read raw via ext4 + commit.WriteLayer.
-	restoredID, snapID := e2eTestSnapshotRestoreAndCommit(ctx, t, ctrl, b, pools[testPoolE2E], vol.GetVolumeId(), ta)
+	// Online snapshot under a freeze, restore, and read the raw image from userspace.
+	restoredID, snapID := e2eTestSnapshotRestoreAndRawRead(ctx, t, ctrl, b, pools[testPoolE2E], vol.GetVolumeId(), ta)
 
 	// Trim on unpublish and takeover on node-b.
 	e2eTestTrimAndTakeover(t, a, b, vol, img, ta, tb, big)
@@ -165,10 +165,10 @@ func e2ePopulateVolume(t *testing.T, ta string) string {
 	if err := syscall.Setxattr(filepath.Join(ta, "upper", "replaced"), "trusted.overlay.opaque", []byte("y"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(ta, ".meta"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(ta, "app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ta, ".meta", "base-image.json"), []byte(e2eBasePin), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ta, "app", "metadata.json"), []byte(e2eAppMeta), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	big := filepath.Join(ta, "big")
@@ -221,7 +221,7 @@ func e2eTestExpand(ctx context.Context, t *testing.T, ctrl *ControllerServer, no
 	}
 }
 
-func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *ControllerServer, node *NodeServer, pool Pool, volID, ta string) (string, string) {
+func e2eTestSnapshotRestoreAndRawRead(ctx context.Context, t *testing.T, ctrl *ControllerServer, node *NodeServer, pool Pool, volID, ta string) (string, string) {
 	t.Helper()
 	// 1. Automatic host-side freeze coordinated between ControllerServer and NodeServer.
 	snap, err := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
@@ -272,9 +272,9 @@ func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *Co
 	if err != nil || string(out) != e2eHelloBody {
 		t.Fatalf("debugfs cat /hello from the raw restored image = %q, %v", out, err)
 	}
-	pinOut, err := exec.Command("debugfs", "-R", "cat /.meta/base-image.json", rawDiskPath).Output()
-	if err != nil || string(pinOut) != e2eBasePin {
-		t.Fatalf("debugfs cat /.meta/base-image.json = %q, %v", pinOut, err)
+	metaOut, err := exec.Command("debugfs", "-R", "cat /app/metadata.json", rawDiskPath).Output()
+	if err != nil || string(metaOut) != e2eAppMeta {
+		t.Fatalf("debugfs cat /app/metadata.json = %q, %v", metaOut, err)
 	}
 	if err := os.WriteFile(filepath.Join(traw, "x"), nil, 0o644); err == nil {
 		t.Fatal("raw publish is writable")

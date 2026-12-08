@@ -51,6 +51,8 @@ type fakeHost struct {
 	noDIO      bool
 	gpfsUnsafe bool
 	freezeErr  error
+	// unmountHook, when set, can fail Unmount for a target.
+	unmountHook func(target string) error
 }
 
 type fakeLoop struct {
@@ -190,6 +192,11 @@ func (h *fakeHost) BindMountFile(source, target string, readOnly bool) error {
 func (h *fakeHost) Unmount(target string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.unmountHook != nil {
+		if err := h.unmountHook(target); err != nil {
+			return err
+		}
+	}
 	src, ok := h.mounts[target]
 	if !ok {
 		return nil

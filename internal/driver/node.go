@@ -55,8 +55,8 @@ const (
 	ModeReadOnlyMount = "ro"
 	// ModeRaw is the volume directory itself, bind-mounted read-only, so a
 	// reader sees disk.img as a file. Used when the StorageClass sets
-	// readOnlyMode=raw (e.g. unprivileged userspace ext4 readers such as
-	// devbox-commit). A read-only loop device that is never mounted holds the
+	// readOnlyMode=raw (unprivileged userspace readers that parse the image
+	// directly, e.g. backup or export tooling). A read-only loop device that is never mounted holds the
 	// shared lock, so the lock survives plugin restarts like the other modes.
 	ModeRaw = "raw"
 	// ModeBlock exposes the loop device (or dm-crypt mapper device) directly
@@ -127,6 +127,16 @@ type nodeVolume struct {
 	CryptName     string        `json:"cryptName,omitempty"`
 	Mount         string        `json:"mount,omitempty"`
 	Targets       []string      `json:"targets"`
+	// TargetOpts records how each target was published so a repeated
+	// NodePublishVolume can be checked for compatibility (CSI ALREADY_EXISTS).
+	// State files written before it existed have no entries; those targets
+	// are accepted as compatible.
+	TargetOpts map[string]targetOpts `json:"targetOpts,omitempty"`
+	// TearingDown is set (and persisted) once the last target is gone and
+	// teardown has started. A volume in this state never gains new targets:
+	// NodePublishVolume first completes the teardown and then publishes
+	// from scratch.
+	TearingDown bool `json:"tearingDown,omitempty"`
 	DirectIO      bool          `json:"directIO,omitempty"`
 	ReadOnly      bool          `json:"readOnly,omitempty"`
 	Ephemeral     bool          `json:"ephemeral,omitempty"`
@@ -141,6 +151,31 @@ type nodeVolume struct {
 	acquired     time.Time
 	lastAttrsRaw []byte
 	heartbeat    atomic.Pointer[heartbeat]
+}
+
+// targetOpts are the per-target publish attributes compared on re-entry.
+type targetOpts struct {
+	ReadOnly   bool     `json:"readOnly,omitempty"`
+	Block      bool     `json:"block,omitempty"`
+	FSType     FSType   `json:"fsType,omitempty"`
+	MountFlags []string `json:"mountFlags,omitempty"`
+}
+
+func newTargetOpts(readOnly, block bool, fs FSType, flags []string) targetOpts {
+	o := targetOpts{ReadOnly: readOnly, Block: block}
+	if !block {
+		o.FSType = fs
+		if len(flags) > 0 {
+			o.MountFlags = slices.Clone(flags)
+			slices.Sort(o.MountFlags)
+			o.MountFlags = slices.Compact(o.MountFlags)
+		}
+	}
+	return o
+}
+
+func (o targetOpts) equal(p targetOpts) bool {
+	return o.ReadOnly == p.ReadOnly && o.Block == p.Block && o.FSType == p.FSType && slices.Equal(o.MountFlags, p.MountFlags)
 }
 
 // heartbeat renews the lease of one read-write volume.
@@ -536,6 +571,7 @@ type publishSpec struct {
 	qos        QoSLimits
 	rawAttrs   []byte
 	target     string
+	opts       targetOpts
 }
 
 // NodePublishVolume mounts the volume filesystem (read-write or read-only),
@@ -577,19 +613,43 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	readOnly := isReadOnlyPublish(req, vc)
 	mode := publishMode(isBlock, readOnly, params.ReadOnlyMode)
 
+	opts := newTargetOpts(readOnly, isBlock, effFS, userFlags)
+	if v := n.get(id); v != nil && v.TearingDown {
+		// A previous unpublish failed half-way. Finish it before publishing
+		// again so the new target never binds to a half-destroyed volume.
+		if err := n.teardown(id, v); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "volume %s is still being torn down on this node: %v", rawID, err)
+		}
+	}
 	if v := n.get(id); v != nil {
+		v.mu.Lock()
+		prev, known := v.TargetOpts[target]
+		listed := slices.Contains(v.Targets, target)
+		v.mu.Unlock()
+		if listed && known && !prev.equal(opts) {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s is already published at %s with incompatible options", rawID, target)
+		}
 		if v.Mode != mode {
 			return nil, status.Errorf(codes.FailedPrecondition,
 				"volume %s is already published %s on this node; a %s publish must wait until it is unpublished", rawID, v.Mode, mode)
 		}
-		if mode == ModeBlock && v.ReadOnly && !readOnly {
+		if mode == ModeBlock && v.ReadOnly != readOnly {
+			// A read-only bind of a device node does not stop writes through
+			// it, so mixing read-only and read-write targets of one block
+			// volume would silently grant write access.
 			return nil, status.Errorf(codes.FailedPrecondition,
-				"volume %s is already published read-only on this node; a read-write publish must wait until it is unpublished", rawID)
+				"volume %s is already published %s on this node as a block device; a %s publish must wait until it is unpublished",
+				rawID, rwWord(v.ReadOnly), rwWord(readOnly))
+		}
+		if !isBlock && v.FSType != "" && effFS != "" && v.FSType != effFS {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"volume %s is mounted as %s on this node; fsType %s was requested", rawID, v.FSType, effFS)
 		}
 		if _, err := ensurePublishTarget(target, isBlock); err != nil {
 			return nil, status.Errorf(codes.Internal, "create target: %v", err)
 		}
-		return &csi.NodePublishVolumeResponse{}, n.addTarget(id, v, target, readOnly)
+		return &csi.NodePublishVolumeResponse{}, n.addTarget(id, v, target, opts)
 	}
 
 	// A pool whose shared filesystem is missing on this node would show an
@@ -616,6 +676,7 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	if err != nil {
 		return nil, err
 	}
+	spec.opts = opts
 	cleanupEph := func() {
 		if createdEph && spec.ephDir != "" {
 			_ = os.RemoveAll(spec.ephDir)
@@ -1028,7 +1089,15 @@ func saveStateError(err error) error {
 	return status.Errorf(codes.Internal, "save state: %v", err)
 }
 
-func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, readOnly bool) error {
+func rwWord(readOnly bool) string {
+	if readOnly {
+		return "read-only"
+	}
+	return "read-write"
+}
+
+func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, opts targetOpts) error {
+	readOnly := opts.ReadOnly
 	v.mu.Lock()
 	alreadyListed := slices.Contains(v.Targets, target)
 	v.mu.Unlock()
@@ -1062,15 +1131,30 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, readOn
 
 	v.mu.Lock()
 	v.Targets = append(v.Targets, target)
+	prevOpts, hadOpts := v.TargetOpts[target]
+	v.setTargetOpts(target, opts)
 	v.mu.Unlock()
 	if err := n.save(id, v); err != nil {
 		v.mu.Lock()
 		v.Targets = slices.DeleteFunc(v.Targets, func(t string) bool { return t == target })
+		if hadOpts {
+			v.TargetOpts[target] = prevOpts
+		} else {
+			delete(v.TargetOpts, target)
+		}
 		v.mu.Unlock()
 		_ = n.Host.Unmount(target)
 		return saveStateError(err)
 	}
 	return nil
+}
+
+// setTargetOpts records opts for target. Callers hold v.mu.
+func (v *nodeVolume) setTargetOpts(target string, opts targetOpts) {
+	if v.TargetOpts == nil {
+		v.TargetOpts = make(map[string]targetOpts)
+	}
+	v.TargetOpts[target] = opts
 }
 
 // imageError maps an error from opening or attaching an image to a CSI
@@ -1399,7 +1483,7 @@ func (n *NodeServer) mountAndFinalizeFS(
 		cleanupMounted()
 		return err
 	}
-	if err := n.finishPublish(spec.id, v, spec.target, readOnly); err != nil {
+	if err := n.finishPublish(spec.id, v, spec.target, spec.opts); err != nil {
 		if v.PodUID != "" && !v.QoS.IsZero() {
 			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
 		}
@@ -1489,7 +1573,8 @@ func (n *NodeServer) openEncryptedFS(ctx context.Context, spec publishSpec, v *n
 
 // finishPublish bind-mounts the private mount to the first target and saves
 // the node state, undoing both mounts on failure.
-func (n *NodeServer) finishPublish(id VolumeID, v *nodeVolume, target string, readOnly bool) error {
+func (n *NodeServer) finishPublish(id VolumeID, v *nodeVolume, target string, opts targetOpts) error {
+	readOnly := opts.ReadOnly
 	cleanupMount := func() {
 		_ = n.Host.Unmount(v.Mount)
 		_ = os.Remove(v.Mount)
@@ -1499,6 +1584,7 @@ func (n *NodeServer) finishPublish(id VolumeID, v *nodeVolume, target string, re
 		return status.Error(codes.Internal, err.Error())
 	}
 	v.Targets = []string{target}
+	v.TargetOpts = map[string]targetOpts{target: opts}
 	if err := n.save(id, v); err != nil {
 		_ = n.Host.Unmount(target)
 		cleanupMount()
@@ -1596,6 +1682,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	v.Targets = []string{spec.target}
+	v.TargetOpts = map[string]targetOpts{spec.target: spec.opts}
 	if err := n.save(spec.id, v); err != nil {
 		_ = n.Host.Unmount(spec.target)
 		if v.PodUID != "" && !v.QoS.IsZero() {
@@ -1634,6 +1721,7 @@ func (n *NodeServer) publishRaw(spec publishSpec) (*nodeVolume, error) {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	v.Targets = []string{spec.target}
+	v.TargetOpts = map[string]targetOpts{spec.target: spec.opts}
 	if err := n.save(spec.id, v); err != nil {
 		_ = n.Host.Unmount(spec.target)
 		release()
@@ -2081,12 +2169,19 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	}
 	v.mu.Lock()
 	v.Targets = slices.DeleteFunc(v.Targets, func(t string) bool { return t == target })
+	delete(v.TargetOpts, target)
 	remaining := len(v.Targets)
+	if remaining == 0 {
+		v.TearingDown = true
+	}
 	v.mu.Unlock()
+	// Persist the removed target (and the tearing-down mark) before any
+	// teardown step, so a crash or a failed teardown never leaves state that
+	// still lists a target that is gone.
+	if err := n.save(id, v); err != nil {
+		return nil, saveStateError(err)
+	}
 	if remaining > 0 {
-		if err := n.save(id, v); err != nil {
-			return nil, saveStateError(err)
-		}
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	}
 	if err := n.teardown(id, v); err != nil {

@@ -618,7 +618,8 @@ const (
 	ReadOnlyMount ReadOnlyMode = "mount"
 	// ReadOnlyRaw bind-mounts the volume directory read-only so the workload
 	// sees disk.img as a regular file and never mounts the filesystem. Used by
-	// unprivileged userspace ext4 readers such as devbox-commit. The node
+	// unprivileged userspace readers that parse the image directly (backup,
+	// export, image-layer tooling). The node
 	// still binds a read-only loop device without autoclear, only so that the
 	// kernel holds the shared lock across plugin restarts.
 	ReadOnlyRaw ReadOnlyMode = "raw"
