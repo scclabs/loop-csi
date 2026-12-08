@@ -40,6 +40,9 @@
 #   KEEP=1           keep everything on exit instead of cleaning up
 #   PULL_SECRET_SRC  <namespace>/<name> of an image pull secret to copy into NS (optional)
 #   PULL_SECRET      name of the copied secret (default: harbor-pull)
+#   DRIVER           CSI driver name (default: loop.csi.scclabs.dev); set another
+#                    name, e.g. verify.loop.csi.scclabs.dev, to verify next to an
+#                    installed release of the driver
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -56,7 +59,7 @@ NS=${NS:-loop-csi-verify}
 KEEP=${KEEP:-0}
 PULL_SECRET=${PULL_SECRET:-harbor-pull}
 PULL_SECRET_SRC=${PULL_SECRET_SRC:-}
-DRIVER=loop.csi.scclabs.dev
+DRIVER=${DRIVER:-loop.csi.scclabs.dev}
 # LOCAL_DIR is a pool on the node's local disk: the driver must refuse it.
 LOCAL_DIR=/var/lib/loop-csi-verify-local
 SHELL_IMAGE=${SHELL_IMAGE:-ubuntu:22.04}
@@ -172,9 +175,19 @@ restart_node_plugin() { # restart_node_plugin <node>
 			-o jsonpath='{.items[0].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true) == 3 ]]"
 }
 
-lease_heartbeat() { # lease_heartbeat <node> <volume-dir> -> "node heartbeat"
-	on_node "$1" cat "$2/disk.img.lease" 2>/dev/null |
-		python3 -c 'import json,sys; l=json.load(sys.stdin); print(l["node"], l["heartbeat"])' 2>/dev/null || true
+vol_dir() { # vol_dir <volume-name> -> the volume directory in the sharded v1 layout
+	python3 -c 'import hashlib, sys
+h = hashlib.sha256(sys.argv[2].encode()).hexdigest()
+print(f"{sys.argv[1]}/volumes/{h[0:2]}/{h[2:4]}/{sys.argv[2]}")' "$POOL_DIR" "$1"
+}
+
+lease_heartbeat() { # lease_heartbeat <node> <lease-file> -> "node heartbeat [activeVolumes]"
+	on_node "$1" cat "$2" 2>/dev/null |
+		python3 -c 'import json,sys; l=json.load(sys.stdin); print(l["node"], l["heartbeat"], l.get("activeVolumes", ""))' 2>/dev/null || true
+}
+
+fs_uuid() { # fs_uuid <node> <image> -> filesystem UUID
+	on_node "$1" blkid -p -o value -s UUID "$2" 2>/dev/null || true
 }
 
 pod_sha() { # pod_sha <pod> <dir> -> stable digest of the tree's names and contents
@@ -200,8 +213,12 @@ spec:
 EOF
 }
 
+ephemeral_dirs() { # ephemeral_dirs <node> -> CSI ephemeral volume directories in the pool
+	on_node "$1" find "$POOL_DIR/ephemeral" "$POOL_DIR/.ephemeral" -mindepth 1 -maxdepth 3 -type d -name 'csi-*' 2>/dev/null || true
+}
+
 ephemeral_dir_empty() {
-	[[ -z $(on_node "$1" ls -A "$POOL_DIR/.ephemeral" 2>/dev/null) ]]
+	[[ -z $(ephemeral_dirs "$1") ]]
 }
 
 pvc_deleted() {
@@ -479,7 +496,7 @@ spec:
 EOF
 wait_for 120 "PVC bound" bash -c "[[ \$(kubectl -n $NS get pvc verify-a -o jsonpath='{.status.phase}') == Bound ]]"
 VOL=$(kc get pvc verify-a -o jsonpath='{.spec.volumeName}')
-IMG="$POOL_DIR/$VOL/disk.img"
+IMG="$(vol_dir "$VOL")/disk.img"
 if on_node "$NODE_A" test -f "$IMG"; then
 	pass "T1 disk.img created at $IMG ($(on_node "$NODE_A" du -sh "$IMG" | cut -f1) allocated)"
 else
@@ -536,16 +553,24 @@ else
 	pass "S1 the workload pod cannot mount (no CAP_SYS_ADMIN needed for the volume)"
 fi
 
-section "S2 heartbeat lease"
-VOLDIR="$POOL_DIR/$VOL"
-l1=$(lease_heartbeat "$NODE_B" "$VOLDIR")
+section "S2 node lease and static claim"
+VOLDIR=$(vol_dir "$VOL")
+NODE_LEASE="$POOL_DIR/.nodes/$NODE_A.lease"
+c1=$(lease_heartbeat "$NODE_B" "$VOLDIR/disk.img.lease")
+n1=$(lease_heartbeat "$NODE_B" "$NODE_LEASE")
 sleep 12
-l2=$(lease_heartbeat "$NODE_B" "$VOLDIR")
-note "S2 lease seen from $NODE_B: '$l1' -> '$l2'"
-if [[ ${l1%% *} == "$NODE_A" && -n $l2 && $l1 != "$l2" ]]; then
-	pass "S2 $NODE_A holds the lease and renews it"
+c2=$(lease_heartbeat "$NODE_B" "$VOLDIR/disk.img.lease")
+n2=$(lease_heartbeat "$NODE_B" "$NODE_LEASE")
+note "S2 seen from $NODE_B: claim '$c1' -> '$c2', node lease '$n1' -> '$n2'"
+if [[ ${c1%% *} == "$NODE_A" && $c1 == "$c2" && ${n1%% *} == "$NODE_A" && -n $n2 && $n1 != "$n2" ]]; then
+	pass "S2 $NODE_A holds a static claim kept alive by its renewed node lease"
 else
-	fail "S2 lease is not held or not renewed by $NODE_A"
+	fail "S2 claim not held by $NODE_A, rewritten on renewal, or node lease not renewed"
+fi
+if on_node "$NODE_B" test -d "$POOL_DIR/.nodes/$NODE_A/inbox"; then
+	pass "S2 $NODE_A has a control inbox in the pool"
+else
+	fail "S2 control inbox of $NODE_A missing"
 fi
 
 section "S3 read-only publish is fenced by a writer"
@@ -586,11 +611,11 @@ if kc exec verify-a-a -- sh -c 'echo after-restart > /data/restart.txt && sync' 
 else
 	fail "S5 volume not writable after the node plugin restarted"
 fi
-l3=$(lease_heartbeat "$NODE_B" "$VOLDIR")
+l3=$(lease_heartbeat "$NODE_B" "$NODE_LEASE")
 sleep 12
-l4=$(lease_heartbeat "$NODE_B" "$VOLDIR")
+l4=$(lease_heartbeat "$NODE_B" "$NODE_LEASE")
 if [[ ${l4%% *} == "$NODE_A" && $l3 != "$l4" ]]; then
-	pass "S5 restarted plugin resumed lease renewal"
+	pass "S5 restarted plugin resumed node lease renewal"
 else
 	fail "S5 lease not renewed after the restart ('$l3' -> '$l4')"
 fi
@@ -770,7 +795,7 @@ section "R3 raw read-only publish"
 pvc verify-raw "$SC_NAME-raw" 1Gi
 wait_for 120 "raw PVC bound" pvc_bound verify-raw
 RAWVOL=$(kc get pvc verify-raw -o jsonpath='{.spec.volumeName}')
-RAWIMG="$POOL_DIR/$RAWVOL/disk.img"
+RAWIMG="$(vol_dir "$RAWVOL")/disk.img"
 # An unprivileged writer with fsGroup also checks fsGroupPolicy: File.
 run_pod verify-raw-w "$NODE_A" verify-raw false '{runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}'
 if wait_for 180 "raw writer" pod_running_on verify-raw-w "$NODE_A" &&
@@ -1047,7 +1072,7 @@ EOF
 pvc verify-v5-trim "$SC_NAME-trim" 1Gi
 wait_for 120 "V5 PVC bound" pvc_bound verify-v5-trim
 V5_VOL=$(kc get pvc verify-v5-trim -o jsonpath='{.spec.volumeName}')
-V5_IMG="$POOL_DIR/$V5_VOL/disk.img"
+V5_IMG="$(vol_dir "$V5_VOL")/disk.img"
 run_pod verify-v5-pod "$NODE_A" verify-v5-trim
 if wait_for 180 "V5 pod on $NODE_A" pod_running_on verify-v5-pod "$NODE_A"; then
 	NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
@@ -1093,7 +1118,8 @@ wait_for 120 "V6 PVC bound" pvc_bound verify-v6-pvc
 V6_VOL=$(kc get pvc verify-v6-pvc -o jsonpath='{.spec.volumeName}')
 run_pod verify-v6-pod "$NODE_A" verify-v6-pvc
 if wait_for 180 "V6 pod on $NODE_A" pod_running_on verify-v6-pod "$NODE_A"; then
-	on_node "$NODE_A" sh -c "printf stale > '$POOL_DIR/$V6_VOL/.disk.img.creating-test' && touch -d '2 hours ago' '$POOL_DIR/$V6_VOL/.disk.img.creating-test'"
+	V6_DIR=$(vol_dir "$V6_VOL")
+	on_node "$NODE_A" sh -c "printf stale > '$V6_DIR/.disk.img.creating-test' && touch -d '2 hours ago' '$V6_DIR/.disk.img.creating-test'"
 	CTRL_POD=$(kc get pod -l app.kubernetes.io/component=controller --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 	[[ -z $CTRL_POD ]] && CTRL_POD=$(kc get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.name}')
 	if INSPECT_JSON=$(kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --json --pool "$POOL_NAME=$POOL_DIR" --pool "local=$LOCAL_DIR") && python3 -c '
@@ -1113,8 +1139,8 @@ assert ".disk.img.creating-test" in (v.get("tempFiles") or []), v
 		fail "V6 loop-csi inspect --json output unexpected"
 	fi
 	if kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --json --clean-temp --min-age 1h --pool "$POOL_NAME=$POOL_DIR" --pool "local=$LOCAL_DIR" >/dev/null &&
-		! on_node "$NODE_A" test -e "$POOL_DIR/$V6_VOL/.disk.img.creating-test" &&
-		on_node "$NODE_A" test -f "$POOL_DIR/$V6_VOL/disk.img"; then
+		! on_node "$NODE_A" test -e "$V6_DIR/.disk.img.creating-test" &&
+		on_node "$NODE_A" test -f "$V6_DIR/disk.img"; then
 		pass "V6 loop-csi inspect --clean-temp removed stale .disk.img.creating-test and kept disk.img"
 	else
 		fail "V6 loop-csi inspect --clean-temp did not clean .disk.img.creating-test properly"
@@ -1305,10 +1331,10 @@ spec:
 EOF
 if wait_for 180 "V10 inline ephemeral pod" pod_running_on verify-v10-inline "$NODE_A"; then
 	kc exec verify-v10-inline -- sh -c 'echo inline-ok > /data/inline.txt && sync'
-	if [[ -n $(on_node "$NODE_A" ls -A "$POOL_DIR/.ephemeral" 2>/dev/null) ]]; then
-		pass "V10 inline ephemeral directory created under $POOL_DIR/.ephemeral"
+	if [[ -n $(ephemeral_dirs "$NODE_A") ]]; then
+		pass "V10 inline ephemeral directory created under $POOL_DIR/ephemeral"
 	else
-		fail "V10 inline ephemeral directory missing under $POOL_DIR/.ephemeral"
+		fail "V10 inline ephemeral directory missing under $POOL_DIR/ephemeral"
 	fi
 	kc delete pod verify-v10-inline --wait=true >/dev/null 2>&1 || true
 	if wait_for 120 "V10 .ephemeral cleanup" ephemeral_dir_empty "$NODE_A"; then
@@ -1377,7 +1403,7 @@ EOF
 pvc verify-v11-luks "$SC_NAME-luks" 1Gi
 wait_for 120 "V11 LUKS PVC bound" pvc_bound verify-v11-luks
 V11_VOL=$(kc get pvc verify-v11-luks -o jsonpath='{.spec.volumeName}')
-V11_IMG="$POOL_DIR/$V11_VOL/disk.img"
+V11_IMG="$(vol_dir "$V11_VOL")/disk.img"
 V11_MARKER="SECRET-CIPHERTEXT-CHECK-V11-998877"
 run_pod verify-v11-pod-a "$NODE_A" verify-v11-luks
 if wait_for 180 "V11 encrypted pod on $NODE_A" pod_running_on verify-v11-pod-a "$NODE_A"; then
@@ -1446,11 +1472,90 @@ fi
 kc delete pod verify-v12-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
 kc delete pvc verify-v12-qos --wait=true --ignore-not-found >/dev/null 2>&1 || true
 
+section "V13 live snapshot restore: unique UUIDs, no MMP stall"
+for fs in ext4 xfs; do
+	sc=$SC_NAME
+	[[ $fs == xfs ]] && sc=$SC_NAME-xfs
+	pvc "verify-v13-$fs" "$sc" 1Gi
+	if ! wait_for 120 "V13 $fs PVC bound" pvc_bound "verify-v13-$fs"; then
+		fail "V13 $fs source PVC not bound"
+		continue
+	fi
+	run_pod "verify-v13-$fs-src" "$NODE_A" "verify-v13-$fs"
+	if ! wait_for 180 "V13 $fs source pod" pod_running_on "verify-v13-$fs-src" "$NODE_A"; then
+		fail "V13 $fs source pod did not start"
+		continue
+	fi
+	kc exec "verify-v13-$fs-src" -- bash -c 'set -e; mkdir -p /data/d; dd if=/dev/urandom of=/data/d/x bs=1M count=8 status=none; sync'
+	V13_SHA=$(pod_sha "verify-v13-$fs-src" /data/d)
+	cat <<EOF | kc apply -f - >/dev/null
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: verify-v13-$fs-snap}
+spec:
+  volumeSnapshotClassName: $SC_NAME-live
+  source: {persistentVolumeClaimName: verify-v13-$fs}
+EOF
+	wait_for 300 "V13 $fs snapshot ready" bash -c "[[ \$(kubectl -n $NS get volumesnapshot verify-v13-$fs-snap -o jsonpath='{.status.readyToUse}') == true ]]" || true
+	t0=$(date +%s)
+	pvc "verify-v13-$fs-r" "$sc" 1Gi "{name: verify-v13-$fs-snap, kind: VolumeSnapshot, apiGroup: snapshot.storage.k8s.io}"
+	wait_for 300 "V13 $fs restore bound" pvc_bound "verify-v13-$fs-r" || true
+	t1=$(date +%s)
+	run_pod "verify-v13-$fs-dst" "$NODE_A" "verify-v13-$fs-r"
+	if wait_for 180 "V13 $fs restore pod next to its source" pod_running_on "verify-v13-$fs-dst" "$NODE_A" &&
+		[[ $(pod_sha "verify-v13-$fs-dst" /data/d) == "$V13_SHA" ]]; then
+		src_uuid=$(fs_uuid "$NODE_A" "$(vol_dir "$(kc get pvc "verify-v13-$fs" -o jsonpath='{.spec.volumeName}')")/disk.img")
+		dst_uuid=$(fs_uuid "$NODE_A" "$(vol_dir "$(kc get pvc "verify-v13-$fs-r" -o jsonpath='{.spec.volumeName}')")/disk.img")
+		note "V13 $fs restore provisioned in $((t1 - t0))s; UUIDs $src_uuid / $dst_uuid"
+		if [[ -n $src_uuid && -n $dst_uuid && $src_uuid != "$dst_uuid" && $((t1 - t0)) -lt 40 ]]; then
+			pass "V13 $fs live-snapshot restore mounted RW next to its source with its own UUID in $((t1 - t0))s"
+		else
+			fail "V13 $fs restore UUID not unique or provisioning too slow ($((t1 - t0))s)"
+		fi
+	else
+		fail "V13 $fs restore did not mount next to its source with matching data"
+	fi
+	kc delete pod "verify-v13-$fs-src" "verify-v13-$fs-dst" --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete volumesnapshot "verify-v13-$fs-snap" --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete pvc "verify-v13-$fs" "verify-v13-$fs-r" --wait=true --ignore-not-found >/dev/null 2>&1 || true
+done
+
+section "V14 template images"
+for i in 1 2 3; do pvc "verify-v14-$i" "$SC_NAME" 3Gi; done
+if wait_for 180 "V14 PVCs bound" bash -c "for i in 1 2 3; do [[ \$(kubectl -n $NS get pvc verify-v14-\$i -o jsonpath='{.status.phase}') == Bound ]] || exit 1; done"; then
+	V14_UUIDS=""
+	V14_METHODS=""
+	for i in 1 2 3; do
+		d=$(vol_dir "$(kc get pvc "verify-v14-$i" -o jsonpath='{.spec.volumeName}')")
+		V14_UUIDS+="$(fs_uuid "$NODE_A" "$d/disk.img") "
+		V14_METHODS+="$(on_node "$NODE_A" cat "$d/volume.json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("copyMethod",""))') "
+	done
+	V14_TPL=$(on_node "$NODE_A" ls "$POOL_DIR/.templates" 2>/dev/null | tr '\n' ' ')
+	note "V14 copy methods: $V14_METHODS; UUIDs: $V14_UUIDS; templates: $V14_TPL"
+	if [[ $(tr ' ' '\n' <<<"$V14_METHODS" | grep -c '^template$') == 3 &&
+		$(tr ' ' '\n' <<<"$V14_UUIDS" | grep -v '^$' | sort -u | wc -l | tr -d ' ') == 3 && -n $V14_TPL ]]; then
+		pass "V14 three volumes cloned from one template, each with its own UUID"
+	else
+		fail "V14 volumes not created from a template or UUIDs repeat"
+	fi
+	run_pod verify-v14-pod "$NODE_A" verify-v14-2
+	if wait_for 180 "V14 template volume pod" pod_running_on verify-v14-pod "$NODE_A" &&
+		kc exec verify-v14-pod -- bash -c 'echo ok > /data/t && sync' >/dev/null; then
+		pass "V14 template-cloned volume mounts and writes"
+	else
+		fail "V14 template-cloned volume did not mount"
+	fi
+	kc delete pod verify-v14-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+else
+	fail "V14 PVCs not bound"
+fi
+kc delete pvc verify-v14-1 verify-v14-2 verify-v14-3 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
 restarts_after=$(kc get pod -l app.kubernetes.io/name=loop-csi -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
 if [[ -n $restarts_after && -z $(tr ' ' '\n' <<<"$restarts_after" | grep -v '^0$' | grep -v '^$') ]]; then
-	pass "post-V12 zero driver container restarts across full verification suite"
+	pass "post-V14 zero driver container restarts across full verification suite"
 else
-	fail "post-V12 driver containers restarted: $restarts_after"
+	fail "post-V14 driver containers restarted: $restarts_after"
 fi
 
 section "summary"
