@@ -122,6 +122,7 @@ type ControllerServer struct {
 	ProbeCephSnapshots func(Pool) bool
 
 	volLock   stripedMutex
+	tplLocks  sync.Map // template path -> *sync.Mutex
 	indexOnce sync.Once
 	volIdx    *nameIndex
 	snapIdx   *nameIndex

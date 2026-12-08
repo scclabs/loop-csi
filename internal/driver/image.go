@@ -559,16 +559,23 @@ var errReflinkUnsupported = errors.New("reflink is not supported by this filesys
 // staging when set) that is atomically renamed into place, respecting ctx
 // cancellation and rateLimitBytesPerSec bandwidth pacing (> 0).
 func copyImageWithContext(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+	return copyImageWithHook(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, nil)
+}
+
+// copyImageWithHook copies src to dst like copyImageWithContext, invoking
+// postCopy on the closed temporary file before renaming it to dst. If postCopy
+// fails, dst is never created.
+func copyImageWithHook(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
 	if staging != "" {
-		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec)
+		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, postCopy)
 		if !errors.Is(err, syscall.EXDEV) {
 			return method, err
 		}
 	}
-	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec)
+	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec, postCopy)
 }
 
-func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -631,6 +638,16 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
+	}
+	if postCopy != nil {
+		if err := postCopy(tmp); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		if err := syncPath(tmp); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // maxTemplates bounds the number of template images kept per pool; past it
@@ -39,11 +40,20 @@ func templateKey(o CreateImageOptions) string {
 	return fmt.Sprintf("%s-%d-m%d-i%d-mmp%d-v1.img", o.FSType, o.Size, o.ReservedBlocksPct, o.BytesPerInode, mmp)
 }
 
+func (c *ControllerServer) templateLock(tpl string) *sync.Mutex {
+	v, ok := c.tplLocks.Load(tpl)
+	if !ok {
+		v, _ = c.tplLocks.LoadOrStore(tpl, &sync.Mutex{})
+	}
+	return v.(*sync.Mutex)
+}
+
 // createFromTemplate creates img as a copy (FICLONE where the pool supports
 // it, a sparse data-extent copy otherwise) of a cached, freshly formatted
-// template with the same options, then gives it its own UUID. The template
-// is formatted on the first request for its options. An error leaves img
-// absent; the caller then formats img directly.
+// template with the same options, then gives it its own UUID before renaming
+// into place. First-time creation of each template is serialized per path;
+// subsequent clones run in parallel. An error leaves img absent; the caller
+// then formats img directly.
 func (c *ControllerServer) createFromTemplate(ctx context.Context, img string, opts CreateImageOptions) error {
 	if _, err := os.Lstat(img); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s already exists", img)
@@ -66,21 +76,31 @@ func (c *ControllerServer) createFromTemplate(ctx context.Context, img string, o
 	}
 	tpl := filepath.Join(dir, templateKey(opts))
 	if _, err := os.Lstat(tpl); errors.Is(err, os.ErrNotExist) {
-		if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) >= maxTemplates {
-			return errors.New("template cache is full")
+		mu := c.templateLock(tpl)
+		mu.Lock()
+		_, err = os.Lstat(tpl)
+		if errors.Is(err, os.ErrNotExist) {
+			if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) >= maxTemplates {
+				mu.Unlock()
+				return errors.New("template cache is full")
+			}
+			if err := createImageWithOptions(ctx, c.runner(), tpl, opts); err != nil {
+				mu.Unlock()
+				return fmt.Errorf("format template: %w", err)
+			}
+			err = nil
 		}
-		if err := createImageWithOptions(ctx, c.runner(), tpl, opts); err != nil {
-			return fmt.Errorf("format template: %w", err)
+		mu.Unlock()
+		if err != nil {
+			return err
 		}
 	} else if err != nil {
 		return err
 	}
-	if _, err := copyImageWithContext(ctx, tpl, img, opts.StagingDir, StrategyAuto, 0); err != nil {
+	if _, err := copyImageWithHook(ctx, tpl, img, opts.StagingDir, StrategyAuto, 0, func(tmp string) error {
+		return regenerateFSUUID(ctx, c.runner(), tmp, fsType)
+	}); err != nil {
 		return fmt.Errorf("clone template: %w", err)
-	}
-	if err := regenerateFSUUID(ctx, c.runner(), img, fsType); err != nil {
-		_ = os.Remove(img)
-		return fmt.Errorf("regenerate uuid of template clone: %w", err)
 	}
 	return nil
 }

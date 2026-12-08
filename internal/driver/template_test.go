@@ -17,9 +17,13 @@ limitations under the License.
 package driver
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCreateVolumeFromTemplate(t *testing.T) {
@@ -74,5 +78,94 @@ func TestCreateVolumeTemplateFallsBack(t *testing.T) {
 	}
 	if meta.CopyMethod == string(CopyTemplate) {
 		t.Error("CopyMethod = template despite an unusable template directory")
+	}
+}
+
+type slowMkfsRunner struct {
+	inner Runner
+	delay time.Duration
+}
+
+func (r *slowMkfsRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == cmdMkfsExt4 && r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	return r.inner.Run(ctx, name, args...)
+}
+
+func TestCreateVolumeFromTemplateConcurrent(t *testing.T) {
+	e := newEnv(t)
+	e.ctrl.ImageTemplates = true
+	e.ctrl.Runner = &slowMkfsRunner{inner: e.runner, delay: 20 * time.Millisecond}
+
+	const workers = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			name := "pvc-tpl-concurrent-" + string(rune('a'+idx))
+			_, errs[idx] = e.create(name, MinVolumeSize, nil)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d create: %v", i, errs[i])
+		}
+		name := "pvc-tpl-concurrent-" + string(rune('a'+i))
+		meta, err := readJSON[volumeMeta](volumeMetaPath(e.pool, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.CopyMethod != string(CopyTemplate) {
+			t.Errorf("%s: CopyMethod = %q, want %q", name, meta.CopyMethod, CopyTemplate)
+		}
+	}
+	if n := e.runner.ran(cmdMkfsExt4); n != 1 {
+		t.Errorf("mkfs.ext4 ran %d times, want 1 under concurrent template creation", n)
+	}
+}
+
+type failTuneRunner struct {
+	inner Runner
+}
+
+func (r *failTuneRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == cmdTune2fs {
+		return nil, errors.New("injected tune2fs failure")
+	}
+	return r.inner.Run(ctx, name, args...)
+}
+
+func TestCreateVolumeFromTemplateUUIDFailureAtomic(t *testing.T) {
+	e := newEnv(t)
+	e.ctrl.ImageTemplates = true
+	e.ctrl.Runner = &failTuneRunner{inner: e.runner}
+
+	dir := volumeDir(e.pool, "pvc-fail-uuid")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	img := filepath.Join(dir, ImageName)
+	err := e.ctrl.createFromTemplate(context.Background(), img, CreateImageOptions{
+		StagingDir: e.ctrl.stagingFor(img),
+		Size:       MinVolumeSize,
+		FSType:     FSTypeExt4,
+		MMP:        true,
+	})
+	if err == nil {
+		t.Fatal("createFromTemplate succeeded despite tune2fs failure")
+	}
+	if _, lerr := os.Lstat(img); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("dst image %s exists after failed UUID regeneration (lstat err=%v)", img, lerr)
+	}
+	if entries, rerr := os.ReadDir(filepath.Join(e.pool.Path, StagingDir)); rerr == nil && len(entries) != 0 {
+		t.Fatalf("staging directory still has leftover files: %v", entries)
 	}
 }
