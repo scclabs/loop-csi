@@ -90,13 +90,6 @@ type ServeOptions struct {
 	Metrics *Metrics
 }
 
-// Serve listens on a unix:// endpoint and serves the given services until
-// ctx is cancelled. The logger is read from ctx via logr.FromContextOrDiscard.
-func Serve(ctx context.Context, endpoint string, identity csi.IdentityServer,
-	controller csi.ControllerServer, node csi.NodeServer) error {
-	return ServeWithOptions(ctx, endpoint, identity, controller, node, ServeOptions{})
-}
-
 // ServeWithOptions listens on a unix:// endpoint and serves the given services
 // until ctx is cancelled, applying opts. The logger is read from ctx via
 // logr.FromContextOrDiscard.

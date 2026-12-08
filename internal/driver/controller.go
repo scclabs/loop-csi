@@ -672,7 +672,7 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 				}
 				return status.Errorf(codes.Internal, "regenerate filesystem uuid: %v", uuidErr)
 			}
-		} else if !errors.Is(err, errNoExt4) {
+		} else if !errors.Is(err, errUnrecognizedFS) {
 			return status.Errorf(codes.Internal, "detect filesystem type: %v", err)
 		}
 	}
@@ -717,7 +717,7 @@ func validateCopySource(srcImg string, size int64) error {
 
 func mapCopyError(err error, live bool) error {
 	switch {
-	case errors.Is(err, ErrFreezeExpired):
+	case errors.Is(err, ErrFreezeExpired), errors.Is(err, ErrFreezeFailed):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())

@@ -45,24 +45,30 @@ storageClasses:
     nodePublishSecretName: loop-csi-luks-key
     nodePublishSecretNamespace: loop-csi-system
 
-  # DevBox root disks (readOnlyMode: raw lets unprivileged devbox-commit parse disk.img)
-  - name: devbox-loop-vast
+  # Read-only raw inspection capable pool (readOnlyMode: raw lets unprivileged
+  # userspace readers such as backup or inspection jobs parse disk.img)
+  - name: loop-vast-raw
     pool: vast
     directIO: required
     readOnlyMode: raw
     trimOnUnmount: true
     mmp: true
 
-snapshotClass:
-  create: true
-  name: loop-csi-snapclass
-  strategy: auto
-  # When true, the controller automatically coordinates host-side FIFREEZE/FITHAW
-  # with the lease-holding node plugin around the copy (no caller freeze needed).
-  # Otherwise copy snapshots of read-write volumes wait until unpublished.
-  allowLiveCopy: false
+  # Raw block volumes (unformatted disk.img exposed as a block device)
+  - name: loop-vast-block
+    pool: vast
+    volumeMode: block
 
 snapshotClasses:
+  - name: loop-csi-snapclass
+    strategy: auto
+    # Copy snapshots of read-write volumes wait until unpublished.
+    allowLiveCopy: false
+    deletionPolicy: Delete
+    isDefaultClass: true
+  # When allowLiveCopy is true, the controller automatically coordinates
+  # host-side FIFREEZE/FITHAW with the lease-holding node plugin around the
+  # copy (no caller freeze needed).
   - name: loop-csi-snapclass-live
     strategy: auto
     allowLiveCopy: true
@@ -90,9 +96,9 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `allowUnsharedPools` | `false` | Allow pools on local filesystems (for tests / single-node clusters only) |
 | `fsGroupPolicy` | `File` | `CSIDriver.spec.fsGroupPolicy`; `File` applies a pod's `fsGroup` to read-write volumes |
 | `podInfoOnMount` | `true` | `CSIDriver.spec.podInfoOnMount`; passes pod metadata to `NodePublishVolume` (needed for cgroup v2 QoS and ephemeral volumes) |
-| `storageCapacity` | `true` | `CSIDriver.spec.storageCapacity`; enables `csi-provisioner --enable-capacity` and `CSIStorageCapacity` RBAC |
+| `storageCapacity` | `true` | `CSIDriver.spec.storageCapacity`; enables `csi-provisioner --enable-capacity` and the RBAC it needs (see [Controller RBAC](#controller-rbac)) |
 | `volumeLifecycleModes` | `[Persistent, Ephemeral]` | `CSIDriver.spec.volumeLifecycleModes`; supports PVCs and CSI inline ephemeral volumes |
-| `enableTopology` | `true` | Passes `--enable-topology`; advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS` and `<driverName>/pool-<pool>` topology |
+| `enableTopology` | `true` | Passes `--enable-topology`; advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS` and `<driverName>/pool-<pool>` topology (grants `nodes` read RBAC) |
 | `volumeAttributesClass.enabled` | `false` | Passes `--feature-gates=VolumeAttributesClass=true` to `csi-resizer` (kept `false` by default for Kubernetes 1.32 compatibility) |
 | `poolReservePercent` | `0` | Controller `--pool-reserve-percent`; percentage of pool capacity reserved from reported available capacity |
 | `overprovisionRatio` | `1.0` | Controller `--overprovision-ratio`; capacity multiplier reported to scheduler/capacity tracking |
@@ -104,6 +110,7 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `volumeBindingMode` | `Immediate` | Kubernetes StorageClass `volumeBindingMode` (`Immediate` or `WaitForFirstConsumer`) |
 | `mountOptions` | `[]` | Kubernetes StorageClass `mountOptions` list (validated against allowlists per `fsType`) |
 | `fsType` | `ext4` | Filesystem created in `disk.img`: `ext4` or `xfs` |
+| `volumeMode` | `filesystem` | `filesystem` or `block`; rendered as the `volumeMode` StorageClass parameter (see [Raw block volumes](#raw-block-volumes)) |
 | `directIO` | `required` | `required \| preferred \| "off"` (`required` is refused on GPFS by the `statfs` panic guard) |
 | `readOnlyMode` | `mount` | `mount` (`ro,noload,noatime` loop mount) or `raw` (read-only bind-mount exposing `disk.img` under `F_RDLCK`) |
 | `trimOnUnmount` | `true` | Run batched `FITRIM` on unmount to reclaim holes |
@@ -111,7 +118,7 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `trimInterval` | `""` | Periodic background `FITRIM` interval (e.g. `6h`); empty disables periodic trim |
 | `mmp` | `true` | Enable `ext4` Multi-Mount Protection (`mmp`) |
 | `bytesPerInode` | `0` | `ext4` `-i` bytes-per-inode ratio (`0` = `mkfs.ext4` default, or `4096`..`67108864`) |
-| `reservedBlocksPercentage` | `5` | `ext4` `-m` reserved blocks percentage (`0`..`50`) |
+| `reservedBlocksPercentage` | `0` | `ext4` `-m` reserved blocks percentage (`0`..`50`); omitted means `0` (no space reserved for root) |
 | `allowLiveClone` | `false` | Allow PVC-to-PVC clone of an actively mounted RW volume using controller-coordinated `FIFREEZE`/`FITHAW` |
 | `cloneStrategy` | `auto` | Clone copy strategy: `auto`, `reflink`, or `copy` |
 | `encrypted` | `false` | Format and mount `disk.img` inside a LUKS2 container via `cryptsetup` |
@@ -122,16 +129,17 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `reclaimPolicy` | `Delete` | Kubernetes StorageClass `reclaimPolicy` (`Delete` or `Retain`) |
 | `isDefaultClass` | `false` | Mark this StorageClass as the cluster default |
 
-### SnapshotClass Parameters (`snapshotClass` & `snapshotClasses[]`)
+### SnapshotClass Parameters (`snapshotClasses[]`)
+
+`snapshotClasses` is a list (default `[]`, so no `VolumeSnapshotClass` is created unless listed), symmetric with `storageClasses`. Each entry:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `snapshotClass.create` | `true` | Create the default `VolumeSnapshotClass` |
-| `snapshotClass.name` | `loop-csi-snapclass` | Name of the default `VolumeSnapshotClass` |
-| `snapshotClass.strategy` | `auto` | `auto` (`FICLONE` reflink with sparse copy fallback), `reflink`, `copy`, or `cephfs-snapdir` |
-| `snapshotClass.allowLiveCopy` | `false` | Allow snapshot of an actively mounted read-write volume (controller coordinates automatic host-side `FIFREEZE`/`FITHAW`) |
-| `snapshotClass.deletionPolicy` | `Delete` | Kubernetes VolumeSnapshotClass `deletionPolicy` (`Delete` or `Retain`) |
-| `snapshotClasses` | `[]` | Optional list of additional `VolumeSnapshotClass` entries (`name`, `strategy`, `allowLiveCopy`, `deletionPolicy`, `isDefaultClass`, `create`) |
+| `name` | required | `VolumeSnapshotClass` name |
+| `strategy` | `auto` | `auto` (`FICLONE` reflink with sparse copy fallback), `reflink`, `copy`, or `cephfs-snapdir` |
+| `allowLiveCopy` | `false` | Allow snapshot of an actively mounted read-write volume (controller coordinates automatic host-side `FIFREEZE`/`FITHAW`) |
+| `deletionPolicy` | `Delete` | Kubernetes VolumeSnapshotClass `deletionPolicy` (`Delete` or `Retain`) |
+| `isDefaultClass` | `false` | Sets the `snapshot.storage.k8s.io/is-default-class` annotation |
 
 ### Controller HA, Node DaemonSet, Runtime Tuning & Observability
 
@@ -143,20 +151,63 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `controller.affinity` | `{}` | Defaults to soft `podAntiAffinity` across `kubernetes.io/hostname` when empty |
 | `node.updateStrategy` | `RollingUpdate (maxUnavailable: 1)` | Node DaemonSet update strategy |
 | `node.affinity` | `{}` | Optional node DaemonSet pod affinity |
-| `sidecars.resources` | `{defaults: {requests: {cpu: 10m, memory: 32Mi}}}` | Resource requests/limits for all CSI sidecars (supports per-sidecar keys and `controller.sidecarResources` / `sidecarResources`) |
+| `sidecars.resources.defaults` | `{requests: {cpu: 10m, memory: 32Mi}}` | Resource requests/limits applied to every CSI sidecar |
+| `sidecars.resources.<container-name>` | `{}` | Per-sidecar override deep-merged over `defaults`; keys are container names: `csi-provisioner`, `csi-resizer`, `csi-snapshotter`, `liveness-probe` (controller and node), `node-driver-registrar` |
 | `leaseInterval` / `leaseTTL` | `10s` / `45s` | Heartbeat lease renewal interval and expiration TTL |
 | `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | Controller freeze hold timeout (`--freeze-timeout`), ack wait (`--freeze-wait`), and node poll cadence (`--freeze-poll-interval`) |
 | `copyBandwidthLimit` | `"0"` | Controller `--copy-bandwidth-limit` rate cap for copy operations (`"0"` = unlimited) |
 | `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | Controller `--orphan-cleanup-interval` and `--orphan-min-age` for sweeping stale temp files |
-| `maxVolumesPerNode` | `128` | Node `--max-volumes-per-node` publish limit |
+| `maxVolumesPerNode` | `0` | Node `--max-volumes-per-node` publish limit; `0` = unlimited (also the binary default) |
 | `maxConcurrentTrims` | `2` | Node `--max-concurrent-trims` concurrency limit for `FITRIM` |
 | `operationTimeout` | `600s` | Timeout passed to `csi-provisioner`, `csi-resizer`, and `csi-snapshotter` |
 | `healthPort` | `9808` | HTTP `/healthz` port served by the `livenessprobe` sidecar |
-| `metrics.enabled` / `metrics.port` | `true` / `9809` | Exposes `--metrics-addr=:9809` and creates `<release>-controller-metrics` and `<release>-node-metrics` `ClusterIP` Services |
+| `metrics.enabled` / `metrics.port` | `true` / `9809` | The binary's `--metrics-addr` defaults to `""` (metrics server disabled); when enabled the chart passes `--metrics-addr=:<port>` (`:9809`) and creates `<release>-controller-metrics` and `<release>-node-metrics` `ClusterIP` Services |
 | `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | Creates a `monitoring.coreos.com/v1` `ServiceMonitor` when both `metrics.enabled` and `metrics.serviceMonitor.enabled` are `true` |
 | `logLevel` | `info` | Driver log level (`debug`, `info`, `warn`, `error`) |
 
+## Raw Block Volumes
+
+A StorageClass with `volumeMode: block` provisions an unformatted `disk.img` (no `mkfs`, `fsType`/`mountOptions`/ext4 tuning do not apply) and only accepts PVCs with `spec.volumeMode: Block`; a `Filesystem` PVC on such a class is rejected with `InvalidArgument`. A PVC with `spec.volumeMode: Block` on a `filesystem` class is also provisioned as a raw block volume, because the requested block access type wins. Pods consume it through `volumeDevices`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data-blk}
+spec:
+  storageClassName: loop-vast-block
+  volumeMode: Block
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 10Gi}}
+---
+# in the Pod spec
+containers:
+  - name: app
+    volumeDevices:
+      - name: data
+        devicePath: /dev/xvda
+volumes:
+  - name: data
+    persistentVolumeClaim: {claimName: data-blk}
+```
+
+The node plugin publishes the loop device itself as the block device; single-writer fencing and online expansion apply as for filesystem volumes.
+
+## Controller RBAC
+
+The controller `ClusterRole` always grants what the sidecars need for PVs, PVCs, events, StorageClasses, CSINodes, VolumeAttributesClasses and VolumeSnapshots/Contents. Everything else is conditional:
+
+| Permission | Scope | Granted when |
+|---|---|---|
+| `nodes` get/list/watch | ClusterRole | `enableTopology: true` or `storageCapacity: true` |
+| `csistoragecapacities` get/list/watch/create/update/patch/delete | Role (release namespace) | `storageCapacity: true` |
+| `pods` get, `apps` `replicasets`/`deployments`/`statefulsets` get (owner lookup for `--capacity-ownerref-level=2`) | Role (release namespace) | `storageCapacity: true` |
+| `coordination.k8s.io` `leases` (sidecar leader election) | Role (release namespace) | always |
+
+`csi-resizer` runs with `--handle-volume-inuse-error=false` (the driver supports ONLINE expansion), so it needs no cluster-wide `pods` access.
+
 ## Security & Behavioral Notes
+
+- **Hardened controller**: Every controller container (driver and sidecars) runs with `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` and `capabilities.drop: [ALL]`. The driver keeps UID 0 because it owns the files it creates in the root-owned pool directories; it never mounts or opens block devices. Only the node DaemonSet's driver container is privileged.
 
 - **Zero controller Secret RBAC**: The controller `ClusterRole` never grants access to Kubernetes `secrets`. When `encrypted: true` is used, kubelet reads `csi.storage.k8s.io/node-publish-secret-name` / `node-publish-secret-namespace` and delivers the passphrase directly to `NodePublishVolume`.
 - Read-only publishes (`mount` and `raw`) do not block snapshots or clones; only a read-write mount (or a fresh lease of another node) does.

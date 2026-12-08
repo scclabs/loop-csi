@@ -60,7 +60,7 @@ func TestCleanPoolTempFiles(t *testing.T) {
 	volDir := filepath.Join(poolDir, testOpsVolName)
 	skipVolDir := filepath.Join(poolDir, "pvc-skip")
 	snapDir := filepath.Join(poolDir, SnapshotsDir, "snap-1")
-	ephemDir := filepath.Join(poolDir, ephemeralDirName, "ephem-1")
+	ephemDir := filepath.Join(poolDir, EphemeralDir, "ephem-1")
 
 	staleCreating := filepath.Join(volDir, ".disk.img.creating-old")
 	staleCopying := filepath.Join(snapDir, ".disk.img.copying-old")

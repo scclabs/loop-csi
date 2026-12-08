@@ -156,7 +156,9 @@ func TestCryptManagerFormatAndOpen(t *testing.T) {
 	if err := mgr.Format(ctx, testCryptLoopDev, pass); err != nil {
 		t.Fatalf("Format: %v", err)
 	}
-	wantFormatArgs := []string{"luksFormat", cryptTypeFlag, cryptLuks2, "--batch-mode", cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev}
+	wantFormatArgs := []string{"luksFormat", cryptTypeFlag, cryptLuks2, "--batch-mode",
+		"--pbkdf", cryptPBKDF, "--pbkdf-memory", cryptPBKDFMemoryKB, "--pbkdf-parallel", cryptPBKDFParallel, "--iter-time", cryptIterTimeMS,
+		cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev}
 	if !slices.Equal(runner.calls[0].args, wantFormatArgs) {
 		t.Fatalf("Format args = %v, want %v", runner.calls[0].args, wantFormatArgs)
 	}
@@ -318,6 +320,14 @@ func TestExecCryptRunnerBuildAndRedaction(t *testing.T) {
 		t.Fatal("expected non-allowlisted command to fail")
 	}
 
+	if _, err := resolveTrustedBinary(cryptsetupBin); err != nil {
+		if _, _, bErr := r.buildCommand(ctx, pass, cryptsetupBin, "isLuks"); !errors.Is(bErr, exec.ErrNotFound) {
+			t.Fatalf("buildCommand without trusted cryptsetup = %v, want ErrNotFound", bErr)
+		}
+		r = execCryptRunner{cmdFactory: func(c context.Context, name string, args ...string) *exec.Cmd {
+			return exec.CommandContext(c, name, args...)
+		}}
+	}
 	cmd, cancel, err := r.buildCommand(ctx, pass, cryptsetupBin, "luksFormat", cryptTypeFlag, cryptLuks2, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev)
 	if err != nil {
 		t.Fatalf("buildCommand: %v", err)
@@ -426,4 +436,40 @@ func TestCryptHelperProcess(t *testing.T) {
 		_, _ = fmt.Fprintf(os.Stderr, "failed key: %s\n", string(stdinBytes))
 	}
 	os.Exit(code)
+}
+
+func TestBuildResizedDMTableBytes(t *testing.T) {
+	key := "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+	table := []byte("0 2048 crypt aes-xts-plain64 " + key + " 0 7:3 32768 1 allow_discards\n")
+	read := func(string) (uint64, error) { return 1 << 20, nil }
+	out, changed, err := buildResizedDMTable(table, read)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	want := "0 1015808 crypt aes-xts-plain64 " + key + " 0 7:3 32768 1 allow_discards\n"
+	if string(out) != want {
+		t.Fatalf("table = %q, want %q", out, want)
+	}
+	if _, changed, err := buildResizedDMTable(table, func(string) (uint64, error) { return 2048 + 32768, nil }); err != nil || changed {
+		t.Fatalf("same size changed=%v err=%v", changed, err)
+	}
+	for _, bad := range []string{"", "0 x crypt a b 0 7:3 1", "0 1 linear a b 0 7:3 1", "0 1 crypt a b 0 bad 1", "0 1 crypt a b 0 7:3 1\n0 1 crypt"} {
+		if _, _, err := buildResizedDMTable([]byte(bad), read); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}
+
+func FuzzBuildResizedDMTable(f *testing.F) {
+	f.Add([]byte("0 2048 crypt aes-xts-plain64 :64:logon:k 0 7:3 32768\n"), uint64(1<<20))
+	f.Add([]byte("0 1 crypt a b 0 7:3 18446744073709551615"), uint64(5))
+	f.Fuzz(func(t *testing.T, table []byte, total uint64) {
+		out, changed, err := buildResizedDMTable(table, func(string) (uint64, error) { return total, nil })
+		if err != nil {
+			return
+		}
+		if changed && (len(out) == 0 || out[len(out)-1] != '\n') {
+			t.Fatalf("changed table must be newline-terminated: %q", out)
+		}
+	})
 }

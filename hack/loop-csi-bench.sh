@@ -121,7 +121,6 @@ imagePullSecrets: [{name: $PULL_SECRET}]
 image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}}
 pools: [{name: $POOL_NAME, path: $POOL_DIR}]
 storageClasses: [{name: $SC, pool: $POOL_NAME, directIO: "$DIRECT_IO"}]
-snapshotClass: {create: false}
 controller: {nodeSelector: {$LABEL_KEY: "true"}}
 node: {nodeSelector: {$LABEL_KEY: "true"}}
 EOF

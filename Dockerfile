@@ -16,7 +16,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 	go build -a -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o loop-csi ./cmd/loop-csi
 
 # The driver uses userland tools from e2fsprogs (mkfs.ext4, e2fsck, resize2fs,
-# tune2fs), xfsprogs (mkfs.xfs, xfs_repair, xfs_growfs, xfs_admin), and
+# tune2fs), xfsprogs (mkfs.xfs, xfs_growfs, xfs_admin; XFS recovers by log
+# replay at mount, so xfs_repair is never run), and
 # cryptsetup-bin (cryptsetup for LUKS2 encryption). Bookworm ships e2fsprogs
 # 1.47, which supports disabling orphan_file for older host kernels.
 FROM debian:bookworm-slim

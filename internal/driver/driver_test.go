@@ -50,6 +50,7 @@ type fakeHost struct {
 	calls      []string
 	noDIO      bool
 	gpfsUnsafe bool
+	freezeErr  error
 }
 
 type fakeLoop struct {
@@ -160,7 +161,7 @@ func (h *fakeHost) SetCapacity(dev string) error {
 	return nil
 }
 
-func (h *fakeHost) MountExt4(dev, target string, options []string) error {
+func (h *fakeHost) MountFS(dev, target, _ string, options []string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp := h.loops[dev]
@@ -180,6 +181,10 @@ func (h *fakeHost) BindMount(source, target string, readOnly bool) error {
 	h.readOnly[target] = readOnly
 	h.record("bind ro=%v", readOnly)
 	return nil
+}
+
+func (h *fakeHost) BindMountFile(source, target string, readOnly bool) error {
+	return h.BindMount(source, target, readOnly)
 }
 
 func (h *fakeHost) Unmount(target string) error {
@@ -208,7 +213,7 @@ func (h *fakeHost) Freeze(path string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.record("freeze")
-	return nil
+	return h.freezeErr
 }
 
 func (h *fakeHost) Thaw(path string) error {
@@ -943,29 +948,6 @@ func TestProbeReady(t *testing.T) {
 	id.Ready = nil
 	if r, err := id.Probe(context.Background(), &csi.ProbeRequest{}); err != nil || !r.GetReady().GetValue() {
 		t.Fatalf("Probe = %+v, %v", r, err)
-	}
-}
-
-func TestValidateCapability(t *testing.T) {
-	block := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-	}
-	rwx := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
-	}
-	xfs := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-	}
-	for _, c := range []*csi.VolumeCapability{nil, block, rwx, xfs} {
-		if validateCapability(c) == nil {
-			t.Errorf("capability %v accepted", c)
-		}
-	}
-	if err := validateCapability(rwCap); err != nil {
-		t.Error(err)
 	}
 }
 

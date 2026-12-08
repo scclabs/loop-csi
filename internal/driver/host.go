@@ -17,11 +17,8 @@ limitations under the License.
 package driver
 
 import (
-	"errors"
-	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
@@ -49,47 +46,17 @@ type Host interface {
 	LoopMatches(dev, image string) (bool, error)
 	Detach(dev string) error
 	SetCapacity(dev string) error
-	MountExt4(dev, target string, options []string) error
+	// MountFS mounts an ext4 or xfs filesystem on dev at target.
+	MountFS(dev, target, fsType string, options []string) error
+	// BindMount bind-mounts a directory source onto a directory target.
 	BindMount(source, target string, readOnly bool) error
+	// BindMountFile bind-mounts a regular file or block device node onto a
+	// regular file target.
+	BindMountFile(source, target string, readOnly bool) error
 	Unmount(target string) error
 	MountState(path string) (MountState, error)
 	Freeze(path string) error
 	Thaw(path string) error
 	Trim(path string, minLen uint64) (uint64, error)
 	Statfs(path string) (Usage, error)
-}
-
-// FSMounter is an optional Host capability for mounting filesystems by type
-// (ext4, xfs).
-type FSMounter interface {
-	MountFS(dev, target, fsType string, options []string) error
-}
-
-// FileBindMounter is an optional Host capability for bind-mounting a regular
-// file or block device node onto a regular file target.
-type FileBindMounter interface {
-	BindMountFile(source, target string, readOnly bool) error
-}
-
-func mountFS(h Host, dev, target, fsType string, options []string) error {
-	if h == nil {
-		return errors.New("nil host")
-	}
-	if m, ok := h.(FSMounter); ok {
-		return m.MountFS(dev, target, fsType, options)
-	}
-	if fsType == "" || strings.EqualFold(fsType, string(FSTypeExt4)) {
-		return h.MountExt4(dev, target, options)
-	}
-	return fmt.Errorf("host %T does not support mounting %s", h, fsType)
-}
-
-func bindMountFile(h Host, source, target string, readOnly bool) error {
-	if h == nil {
-		return errors.New("nil host")
-	}
-	if b, ok := h.(FileBindMounter); ok {
-		return b.BindMountFile(source, target, readOnly)
-	}
-	return h.BindMount(source, target, readOnly)
 }

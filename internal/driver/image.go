@@ -46,7 +46,6 @@ const (
 	cmdResize2fs = "resize2fs"
 	cmdMkfsXFS   = "mkfs.xfs"
 	cmdXFSGrowfs = "xfs_growfs"
-	cmdXFSRepair = "xfs_repair"
 	cmdXFSAdmin  = "xfs_admin"
 	cmdTune2fs   = "tune2fs"
 	cmdCryptset  = "cryptsetup"
@@ -58,7 +57,6 @@ var allowedCommands = map[string]struct{}{
 	cmdResize2fs: {},
 	cmdMkfsXFS:   {},
 	cmdXFSGrowfs: {},
-	cmdXFSRepair: {},
 	cmdXFSAdmin:  {},
 	cmdTune2fs:   {},
 	cmdCryptset:  {},
@@ -69,7 +67,8 @@ type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// ExecRunner runs allowlisted e2fsprogs commands from PATH with bounded
+// ExecRunner runs allowlisted filesystem helpers resolved from a fixed set of
+// root-owned system directories, with a minimal environment and bounded
 // timeouts.
 type ExecRunner struct{}
 
@@ -83,7 +82,12 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 		ctx, cancel = context.WithTimeout(ctx, DefaultExecTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	bin, err := resolveTrustedBinary(name)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = cleanExecEnv
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -134,8 +138,8 @@ type Superblock struct {
 // Size is the filesystem size in bytes.
 func (s Superblock) Size() int64 { return int64(s.BlockSize * s.BlocksCount) }
 
-// errNoExt4 means the file does not start with an ext4 or XFS superblock.
-var errNoExt4 = errors.New("no ext4 superblock")
+// errUnrecognizedFS means the file does not start with an ext4 or XFS superblock.
+var errUnrecognizedFS = errors.New("no ext4 or xfs superblock")
 
 // readSuperblock parses the primary superblock of an ext4 or XFS image without
 // following symlinks.
@@ -184,7 +188,7 @@ func readSuperblockFile(f *os.File, path string) (Superblock, error) {
 		return parseXFSSuperblock(buf[:n])
 	}
 	if n < sbOffset+sbSize {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	return parseSuperblock(buf[sbOffset : sbOffset+sbSize])
 }
@@ -269,7 +273,7 @@ func resolveBlockOrLoopDevice(dev string) (string, error) {
 func parseXFSSuperblock(buf []byte) (Superblock, error) {
 	be := binary.BigEndian
 	if be.Uint32(buf[xfsOffMagic:]) != xfsMagic {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	bs := uint64(be.Uint32(buf[xfsOffBlockSize:]))
 	if bs < 512 || bs > 65536 || bs&(bs-1) != 0 {
@@ -285,7 +289,7 @@ func parseXFSSuperblock(buf []byte) (Superblock, error) {
 func parseSuperblock(buf []byte) (Superblock, error) {
 	le := binary.LittleEndian
 	if le.Uint16(buf[offMagic:]) != sbMagic {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	logBS := le.Uint32(buf[offLogBlockSize:])
 	if logBS > 6 {
@@ -364,7 +368,7 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 			return fmt.Errorf("existing image %s has filesystem %s, want %s", path, sb.FSType, fsType)
 		}
 		return growImage(path, opts.Size)
-	} else if !errors.Is(err, errNoExt4) && !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, errUnrecognizedFS) && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if run == nil {
@@ -510,12 +514,6 @@ const (
 // files.
 var errReflinkUnsupported = errors.New("reflink is not supported by this filesystem")
 
-// copyImage copies src to dst through a temporary file that is renamed into
-// place, so dst either does not exist or is complete.
-func copyImage(src, dst string, strategy SnapshotStrategy) (CopyMethod, error) {
-	return copyImageWithContext(context.Background(), src, dst, strategy, 0)
-}
-
 // copyImageWithContext copies src to dst through a temporary file that is
 // atomically renamed into place, respecting ctx cancellation and optional
 // rateLimitBytesPerSec bandwidth pacing (> 0).
@@ -639,12 +637,6 @@ var copyBufPool = sync.Pool{
 		b := make([]byte, copyChunk)
 		return &b
 	},
-}
-
-// copyRangeSkippingZeros copies [off, end) from in to out with pread/pwrite,
-// leaving all-zero chunks as holes in out.
-func copyRangeSkippingZeros(out, in *os.File, off, end int64) error {
-	return copyRangeSkippingZerosCtx(context.Background(), out, in, off, end, nil)
 }
 
 // copyRangeSkippingZerosCtx copies [off, end) from in to out with pread/pwrite,

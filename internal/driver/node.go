@@ -135,7 +135,7 @@ type nodeVolume struct {
 	TrimOnUnmount bool          `json:"trimOnUnmount,omitempty"`
 	TrimMinLength uint64        `json:"trimMinLength,omitempty"`
 	TrimInterval  time.Duration `json:"trimInterval,omitempty"`
-	QoS           QoSParams     `json:"qos,omitempty"`
+	QoS           QoSLimits     `json:"qos,omitempty"`
 
 	mu           sync.Mutex
 	acquired     time.Time
@@ -393,9 +393,9 @@ func (n *NodeServer) recoverRWState(v *nodeVolume, log logr.Logger) {
 			v.acquired = l.Acquired
 		}
 	}
-	if v.PodUID != "" && !v.QoS.IsZero() && v.Device != "" && n.QoS != nil {
-		if err := n.QoS.Apply(v.PodUID, v.Device, QoSLimits(v.QoS)); err != nil && !errors.Is(err, ErrQoSUnsupported) {
-			log.Error(err, "Failed to reapply QoS on recovery", logKeyPod, v.PodUID, logKeyDevice, v.Device)
+	if dev := n.qosDevice(v); v.PodUID != "" && !v.QoS.IsZero() && dev != "" && n.QoS != nil {
+		if err := n.QoS.Apply(v.PodUID, dev, v.QoS); err != nil && !errors.Is(err, ErrQoSUnsupported) {
+			log.Error(err, "Failed to reapply QoS on recovery", logKeyPod, v.PodUID, logKeyDevice, dev)
 		}
 	}
 }
@@ -533,7 +533,7 @@ type publishSpec struct {
 	trimOn     bool
 	trimMinLen uint64
 	trimInt    time.Duration
-	qos        QoSParams
+	qos        QoSLimits
 	rawAttrs   []byte
 	target     string
 }
@@ -926,6 +926,10 @@ func buildMountOptions(fsType FSType, readOnly bool, userFlags []string) []strin
 	return out
 }
 
+// extractPassphrase copies the LUKS passphrase out of the CSI secrets map into
+// a private byte slice that callers clear (defer clear(pass)) once cryptsetup
+// has consumed it. The Go string in the request cannot be wiped, but keeping
+// only one short-lived mutable copy bounds how long key material lingers.
 func extractPassphrase(secrets map[string]string) ([]byte, error) {
 	for _, key := range []string{secretKeyPassphrase, secretKeyEncryption} {
 		if val := secrets[key]; val != "" {
@@ -1046,7 +1050,7 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, readOn
 		if v.CryptName != "" {
 			src = n.crypt().DevicePath(v.CryptName)
 		}
-		err = bindMountFile(n.Host, src, target, readOnly || v.ReadOnly)
+		err = n.Host.BindMountFile(src, target, readOnly || v.ReadOnly)
 	case ModeReadOnlyMount:
 		err = n.Host.BindMount(v.Mount, target, true)
 	default:
@@ -1197,11 +1201,23 @@ func (n *NodeServer) checkLease(id VolumeID, path string) error {
 	return nil
 }
 
+// qosDevice returns the block device whose I/O the pod actually issues: the
+// dm-crypt mapper for encrypted volumes (I/O throttled on the loop device
+// below dm-crypt is attributed to kcryptd, not the pod cgroup), otherwise the
+// loop device.
+func (n *NodeServer) qosDevice(v *nodeVolume) string {
+	if v.CryptName != "" {
+		return n.crypt().DevicePath(v.CryptName)
+	}
+	return v.Device
+}
+
 func (n *NodeServer) applyPublishQoS(v *nodeVolume) error {
-	if v.PodUID == "" || v.QoS.IsZero() || v.Device == "" {
+	dev := n.qosDevice(v)
+	if v.PodUID == "" || v.QoS.IsZero() || dev == "" {
 		return nil
 	}
-	err := n.qos().Apply(v.PodUID, v.Device, QoSLimits(v.QoS))
+	err := n.qos().Apply(v.PodUID, dev, v.QoS)
 	if err == nil {
 		return nil
 	}
@@ -1218,6 +1234,7 @@ func (n *NodeServer) publishFSMount(ctx context.Context, spec publishSpec, readO
 	if err != nil {
 		return nil, err
 	}
+	defer clear(pass)
 	defer func() { _ = f.Close() }()
 
 	mode := ModeReadWrite
@@ -1297,6 +1314,7 @@ func (n *NodeServer) openFSBackingAndCheck(spec publishSpec, readOnly bool) ([]b
 	}
 	f, err := n.openLocked(spec.id, spec.img, readOnly, &spec.params)
 	if err != nil {
+		clear(pass)
 		return nil, nil, Superblock{}, "", nil, err
 	}
 
@@ -1320,6 +1338,7 @@ func (n *NodeServer) openFSBackingAndCheck(spec publishSpec, readOnly bool) ([]b
 	}
 	if !spec.ephemeral {
 		if err := n.checkLease(spec.id, spec.lp); err != nil {
+			clear(pass)
 			_ = f.Close()
 			return nil, nil, Superblock{}, "", nil, err
 		}
@@ -1353,7 +1372,7 @@ func (n *NodeServer) mountAndFinalizeFS(
 	// Guard 3 for ext4: with MMP enabled this mount waits about
 	// 2*mmp_update_interval+1 seconds and fails if another node updates the
 	// MMP block meanwhile.
-	mountErr := mountFS(n.Host, mountDev, v.Mount, string(effFS), opts)
+	mountErr := n.Host.MountFS(mountDev, v.Mount, string(effFS), opts)
 	// From here the mount (or dm-crypt target) holds the loop device; closing
 	// our handle lets LO_FLAGS_AUTOCLEAR detach it at unmount/crypt-close, or
 	// right now when mount failed.
@@ -1382,7 +1401,7 @@ func (n *NodeServer) mountAndFinalizeFS(
 	}
 	if err := n.finishPublish(spec.id, v, spec.target, readOnly); err != nil {
 		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, v.Device)
+			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
 		}
 		closeCrypt()
 		return err
@@ -1433,7 +1452,7 @@ func (n *NodeServer) openEncryptedFS(ctx context.Context, spec publishSpec, v *n
 
 	effFS := spec.effFS
 	sb, sbErr := n.readDevSuperblock(mapperDev)
-	if errors.Is(sbErr, errNoExt4) && !readOnly {
+	if errors.Is(sbErr, errUnrecognizedFS) && !readOnly {
 		err = formatImage(ctx, n.runner(), mapperDev, effFS, CreateImageOptions{
 			FSType:            effFS,
 			MMP:               spec.params.MMP,
@@ -1497,6 +1516,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		if err != nil {
 			return nil, err
 		}
+		defer clear(pass)
 	}
 	f, err := n.openLocked(spec.id, spec.img, spec.readOnly, &spec.params)
 	if err != nil {
@@ -1568,9 +1588,9 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		cleanupAttach()
 		return nil, err
 	}
-	if err := bindMountFile(n.Host, exposeDev, spec.target, spec.readOnly); err != nil {
+	if err := n.Host.BindMountFile(exposeDev, spec.target, spec.readOnly); err != nil {
 		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, v.Device)
+			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
 		}
 		cleanupAttach()
 		return nil, status.Error(codes.Internal, err.Error())
@@ -1579,7 +1599,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 	if err := n.save(spec.id, v); err != nil {
 		_ = n.Host.Unmount(spec.target)
 		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, v.Device)
+			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
 		}
 		cleanupAttach()
 		return nil, saveStateError(err)
@@ -1923,7 +1943,7 @@ func readVolumeAttrsRaw(path string) (*VolumeAttrs, []byte, error) {
 	return &a, raw, nil
 }
 
-func applyVolumeAttrs(a *VolumeAttrs, trimOn *bool, trimMinLen *uint64, trimInt *time.Duration, qos *QoSParams) {
+func applyVolumeAttrs(a *VolumeAttrs, trimOn *bool, trimMinLen *uint64, trimInt *time.Duration, qos *QoSLimits) {
 	if a == nil {
 		return
 	}
@@ -1976,7 +1996,7 @@ func (n *NodeServer) reloadVolumeAttrs(v *nodeVolume) (time.Duration, bool) {
 	newQoS := v.QoS
 	newTrimInt := v.TrimInterval
 	podUID := v.PodUID
-	dev := v.Device
+	dev := n.qosDevice(v)
 	v.mu.Unlock()
 
 	if id, pErr := recoveredVolumeID(v); pErr == nil {
@@ -1984,12 +2004,12 @@ func (n *NodeServer) reloadVolumeAttrs(v *nodeVolume) (time.Duration, bool) {
 			n.Log.Error(sErr, "Failed to persist node state after attrs.json update", "volumeID", v.VolumeID)
 		}
 	}
-	if podUID != "" && dev != "" && !QoSLimits(prevQoS).Equal(QoSLimits(newQoS)) {
+	if podUID != "" && dev != "" && !prevQoS.Equal(newQoS) {
 		var qosErr error
 		if newQoS.IsZero() {
 			qosErr = n.qos().Clear(podUID, dev)
 		} else {
-			qosErr = n.qos().Apply(podUID, dev, QoSLimits(newQoS))
+			qosErr = n.qos().Apply(podUID, dev, newQoS)
 		}
 		if qosErr != nil {
 			if errors.Is(qosErr, ErrQoSUnsupported) {
@@ -2094,17 +2114,18 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 			return err
 		}
 	}
-	if v.CryptName != "" {
-		if err := n.crypt().Close(context.Background(), v.CryptName); err != nil {
-			log.Error(err, "Failed to close LUKS mapper device", "mapper", v.CryptName)
-		}
-	}
 	v.mu.Lock()
 	qos := v.QoS
 	v.mu.Unlock()
-	if v.PodUID != "" && !qos.IsZero() && v.Device != "" {
-		if err := n.qos().Clear(v.PodUID, v.Device); err != nil && !errors.Is(err, ErrQoSUnsupported) {
-			log.Error(err, "Failed to clear pod QoS", logKeyPod, v.PodUID, logKeyDevice, v.Device)
+	if qdev := n.qosDevice(v); v.PodUID != "" && !qos.IsZero() && qdev != "" {
+		// Clear before closing the mapper: io.max is keyed by the dm device.
+		if err := n.qos().Clear(v.PodUID, qdev); err != nil && !errors.Is(err, ErrQoSUnsupported) {
+			log.Error(err, "Failed to clear pod QoS", logKeyPod, v.PodUID, logKeyDevice, qdev)
+		}
+	}
+	if v.CryptName != "" {
+		if err := n.crypt().Close(context.Background(), v.CryptName); err != nil {
+			log.Error(err, "Failed to close LUKS mapper device", "mapper", v.CryptName)
 		}
 	}
 	// Autoclear detached a mounted device at unmount; raw and block lock
@@ -2475,27 +2496,4 @@ func imageUsage(img string) (*csi.VolumeUsage, error) {
 	}
 	used = min(used, st.Size())
 	return &csi.VolumeUsage{Unit: csi.VolumeUsage_BYTES, Total: st.Size(), Used: used, Available: st.Size() - used}, nil
-}
-
-// validateCapability accepts filesystem volumes with single-node or
-// read-only access modes.
-func validateCapability(c *csi.VolumeCapability) error {
-	if c == nil {
-		return status.Error(codes.InvalidArgument, "volume_capability is required")
-	}
-	if c.GetBlock() != nil {
-		return status.Error(codes.InvalidArgument, "raw block volumes are not supported")
-	}
-	if m := c.GetMount(); m != nil && m.GetFsType() != "" && !strings.EqualFold(m.GetFsType(), "ext4") {
-		return status.Errorf(codes.InvalidArgument, "fsType %q is not supported; images are ext4", m.GetFsType())
-	}
-	switch c.GetAccessMode().GetMode() {
-	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
-		return nil
-	}
-	return status.Errorf(codes.InvalidArgument, "access mode %s is not supported: an ext4 image has a single writer", c.GetAccessMode().GetMode())
 }

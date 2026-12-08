@@ -273,7 +273,7 @@ func TestSecuritySocketPermissionsAndUnsharedPoolChecks(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Serve(ctx, "unix://"+sock, &IdentityServer{}, nil, nil)
+		errCh <- ServeWithOptions(ctx, "unix://"+sock, &IdentityServer{}, nil, nil, ServeOptions{})
 	}()
 
 	var info os.FileInfo
@@ -482,7 +482,7 @@ func TestSecurityCopyRangeSkippingZerosShortEOF(t *testing.T) {
 	if err := out.Truncate(logicalEnd); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyRangeSkippingZeros(out, in, 0, logicalEnd); err != nil {
+	if err := copyRangeSkippingZerosCtx(context.Background(), out, in, 0, logicalEnd, nil); err != nil {
 		t.Fatalf("copyRangeSkippingZeros: %v", err)
 	}
 	got, err := os.ReadFile(dstPath)

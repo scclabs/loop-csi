@@ -434,11 +434,15 @@ storageClasses:
     readOnlyMode: raw
   - name: $SC_NAME-local
     pool: local
-snapshotClass:
-  create: true
-  name: $SC_NAME-snap
-  strategy: auto
-  allowLiveCopy: false
+snapshotClasses:
+  - name: $SC_NAME-snap
+    strategy: auto
+    allowLiveCopy: false
+  # For copies of mounted volumes (the test cannot freeze the filesystem, but
+  # it syncs and stops writing first).
+  - name: $SC_NAME-live
+    strategy: auto
+    allowLiveCopy: true
 controller:
   replicas: $CTRL_REPLICAS
   nodeSelector: {$LABEL_KEY: "true"}
@@ -449,17 +453,8 @@ helm template loop-verify ./charts/loop-csi -n "$NS" -f /tmp/loop-verify-values-
 	>/tmp/loop-verify-rendered-$$.yaml
 kc apply -f /tmp/loop-verify-rendered-$$.yaml >/dev/null
 rm -f /tmp/loop-verify-values-$$.yaml /tmp/loop-verify-rendered-$$.yaml
-# A class for copies of mounted volumes (the test cannot freeze the
-# filesystem, but it syncs and stops writing first), and a StorageClass with a
-# typo the controller must reject.
+# A StorageClass with a typo the controller must reject.
 cat <<EOF | kubectl apply -f - >/dev/null
-apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshotClass
-metadata: {name: $SC_NAME-live}
-driver: $DRIVER
-deletionPolicy: Delete
-parameters: {snapshotStrategy: auto, allowLiveCopy: "true"}
----
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata: {name: $SC_NAME-bad}

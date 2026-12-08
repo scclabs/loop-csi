@@ -167,7 +167,7 @@ func BenchmarkSparseCopy_64MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := copyImage(src, dst, StrategyCopy); err != nil {
+		if _, err := copyImageWithContext(context.Background(), src, dst, StrategyCopy, 0); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -375,7 +375,7 @@ func (h *benchHost) Detach(dev string) error {
 
 func (h *benchHost) SetCapacity(string) error { return nil }
 
-func (h *benchHost) MountExt4(dev, target string, _ []string) error {
+func (h *benchHost) MountFS(dev, target, _ string, _ []string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp := h.loops[dev]
@@ -393,6 +393,10 @@ func (h *benchHost) BindMount(source, target string, readOnly bool) error {
 	h.mounts[target] = source
 	h.readOnly[target] = readOnly
 	return nil
+}
+
+func (h *benchHost) BindMountFile(source, target string, readOnly bool) error {
+	return h.BindMount(source, target, readOnly)
 }
 
 func (h *benchHost) Unmount(target string) error {

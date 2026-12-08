@@ -25,8 +25,6 @@ import (
 	"time"
 )
 
-const ephemeralDirName = ".ephemeral"
-
 // CleanPoolTempFiles scans <pool>/<vol>, <pool>/.snapshots/<snap>, and
 // <pool>/.ephemeral/<vol> for regular non-symlink temporary files matching
 // ".disk.img.creating-*", ".disk.img.copying-*", or ".*.tmp-*" whose ModTime
@@ -50,7 +48,7 @@ func CleanPoolTempFiles(pool Pool, minAge time.Duration, now time.Time, skipDir 
 	containers := []string{
 		poolRoot,
 		filepath.Join(poolRoot, SnapshotsDir),
-		filepath.Join(poolRoot, ephemeralDirName),
+		filepath.Join(poolRoot, EphemeralDir),
 	}
 	removed := 0
 	var errs []error

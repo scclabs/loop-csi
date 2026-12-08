@@ -362,6 +362,9 @@ func runNodeMode(
 	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
 	node.CgroupRoot = cfg.cgroupRoot
 	node.Metrics = metrics
+	if err := loopdev.Available(); err != nil {
+		return fmt.Errorf("node plugin prerequisites: %w", err)
+	}
 	identity.Ready = loopdev.Available
 	node.StateDir = cfg.stateDir
 	node.Host = host

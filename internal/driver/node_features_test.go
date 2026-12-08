@@ -442,7 +442,7 @@ func (r *featureRunner) readDevSB(devPath string) (Superblock, error) {
 	defer r.mu.Unlock()
 	sb, ok := r.devSBs[devPath]
 	if !ok {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	return sb, nil
 }
@@ -1168,9 +1168,9 @@ func TestNodeEncryptedLUKS2Filesystem(t *testing.T) {
 	orderMu.Unlock()
 	idxUnmount := slices.IndexFunc(evCopy, func(s string) bool { return strings.HasPrefix(s, "unmount ") && strings.Contains(s, "mounts") })
 	idxClose := slices.Index(evCopy, "close "+mapperName)
-	idxClear := slices.Index(evCopy, "clear "+nfPodUID+" "+testLoopDev)
-	if idxUnmount < 0 || idxUnmount >= idxClose || idxClose >= idxClear {
-		t.Errorf("unexpected teardown order (want unmount < crypt.Close < qos.Clear), events=%v", evCopy)
+	idxClear := slices.Index(evCopy, "clear "+nfPodUID+" "+devMapperDir+"/"+mapperName)
+	if idxUnmount < 0 || idxClear < 0 || idxUnmount >= idxClear || idxClear >= idxClose {
+		t.Errorf("unexpected teardown order (want unmount < qos.Clear(dm) < crypt.Close), events=%v", evCopy)
 	}
 
 	// RO publish on encrypted volume opens LUKS without reformatting.

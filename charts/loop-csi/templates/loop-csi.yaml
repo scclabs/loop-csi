@@ -40,7 +40,7 @@
 {{- if and (hasKey .Values "copyBandwidthLimit") (ne (toString .Values.copyBandwidthLimit) "") }}
 {{- $copyBandwidthLimit = toString .Values.copyBandwidthLimit }}
 {{- end }}
-{{- $maxVolumesPerNode := 128 }}
+{{- $maxVolumesPerNode := 0 }}
 {{- if hasKey .Values "maxVolumesPerNode" }}
 {{- $maxVolumesPerNode = .Values.maxVolumesPerNode }}
 {{- end }}
@@ -99,8 +99,11 @@ metadata:
   labels:
     {{- include "loop-csi.labels" . | nindent 4 }}
 ---
-# Permissions of csi-provisioner, csi-resizer and csi-snapshotter.
+# Cluster-scoped permissions of csi-provisioner, csi-resizer and csi-snapshotter.
 # Security invariant: least-privilege RBAC only (never grant credential access).
+# Node reads are granted only when topology or capacity tracking needs them;
+# pod/workload reads and CSIStorageCapacity writes live in the namespaced Role
+# below and only when storageCapacity is enabled.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -120,20 +123,15 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list", "watch", "create", "update", "patch"]
+  {{- if or $enableTopology $storageCapacity }}
+  # csi-provisioner topology (accessibility requirements) and capacity segments.
   - apiGroups: [""]
-    resources: ["nodes", "pods"]
+    resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattributesclasses"]
     verbs: ["get", "list", "watch"]
-  {{- if $storageCapacity }}
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["csistoragecapacities"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["apps"]
-    resources: ["replicasets", "deployments"]
-    verbs: ["get"]
-  {{- end }}
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots", "volumesnapshotclasses"]
     verbs: ["get", "list", "watch"]
@@ -143,9 +141,6 @@ rules:
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshotcontents/status"]
     verbs: ["update", "patch"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -156,6 +151,49 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
+  name: {{ $name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-controller
+    namespace: {{ $ns }}
+---
+# Namespaced permissions: sidecar leader election and, with storageCapacity,
+# CSIStorageCapacity objects (published in the release namespace) plus the
+# owner-chain lookups (Pod -> ReplicaSet -> Deployment) behind
+# --capacity-ownerref-level=2.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  {{- if $storageCapacity }}
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csistoragecapacities"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments", "statefulsets"]
+    verbs: ["get"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
   name: {{ $name }}-controller
 subjects:
   - kind: ServiceAccount
@@ -245,13 +283,19 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 5
+          # The controller never mounts or touches block devices: it only
+          # creates, copies and deletes files in the root-owned pool
+          # directories and serves the CSI socket from an emptyDir. As the
+          # owner (UID 0) of those files it needs no capabilities at all.
           securityContext:
             runAsUser: 0
+            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -270,12 +314,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "livenessProbe")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "liveness-probe")) }}
           {{- . | nindent 10 }}
           {{- end }}
         - name: csi-provisioner
@@ -305,12 +351,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "provisioner")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "csi-provisioner")) }}
           {{- . | nindent 10 }}
           {{- end }}
         - name: csi-resizer
@@ -323,16 +371,22 @@ spec:
             {{- if $vacEnabled }}
             - --feature-gates=VolumeAttributesClass=true
             {{- end }}
+            # The driver advertises ONLINE expansion, so the resizer never has
+            # to wait for pods to release a volume; this also removes its need
+            # for cluster-wide pod list/watch RBAC.
+            - --handle-volume-inuse-error=false
             - --v=2
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "resizer")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "csi-resizer")) }}
           {{- . | nindent 10 }}
           {{- end }}
         - name: csi-snapshotter
@@ -346,12 +400,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.controller "name" "snapshotter")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "csi-snapshotter")) }}
           {{- . | nindent 10 }}
           {{- end }}
       volumes:
@@ -525,7 +581,7 @@ spec:
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.node "name" "livenessProbe")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "liveness-probe")) }}
           {{- . | nindent 10 }}
           {{- end }}
         - name: node-driver-registrar
@@ -544,7 +600,7 @@ spec:
               mountPath: /csi
             - name: registration-dir
               mountPath: /registration
-          {{- with (include "loop-csi.sidecarResources" (dict "root" . "scope" .Values.node "name" "nodeDriverRegistrar")) }}
+          {{- with (include "loop-csi.sidecarResources" (dict "root" . "name" "node-driver-registrar")) }}
           {{- . | nindent 10 }}
           {{- end }}
       volumes:
@@ -696,6 +752,9 @@ parameters:
   {{- with .fsType }}
   fsType: {{ toString . | quote }}
   {{- end }}
+  {{- with .volumeMode }}
+  volumeMode: {{ toString . | lower | quote }}
+  {{- end }}
   {{- if hasKey . "bytesPerInode" }}
   {{- if and (ne (kindOf .bytesPerInode) "invalid") (ne (toString .bytesPerInode) "") }}
   bytesPerInode: {{ toString .bytesPerInode | quote }}
@@ -737,34 +796,12 @@ parameters:
   csi.storage.k8s.io/node-publish-secret-namespace: {{ toString . | quote }}
   {{- end }}
 {{- end }}
-{{- $snapClasses := list }}
-{{- $seenSnapNames := dict }}
 {{- range .Values.snapshotClasses }}
-{{- $create := true }}
-{{- if hasKey . "create" }}
-{{- $create = ne (toString .create) "false" }}
-{{- end }}
-{{- if $create }}
-{{- $snapClasses = append $snapClasses . }}
-{{- if .name }}
-{{- $_ := set $seenSnapNames .name true }}
-{{- end }}
-{{- end }}
-{{- end }}
-{{- with .Values.snapshotClass }}
-{{- if .create }}
-{{- $defaultSnapName := .name | default "loop-csi-snapclass" }}
-{{- if not (hasKey $seenSnapNames $defaultSnapName) }}
-{{- $snapClasses = prepend $snapClasses . }}
-{{- end }}
-{{- end }}
-{{- end }}
-{{- range $snapClasses }}
 ---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
 metadata:
-  name: {{ .name }}
+  name: {{ required "snapshotClasses[].name is required" .name }}
   labels:
     {{- include "loop-csi.labels" $ | nindent 4 }}
   {{- if .isDefaultClass }}

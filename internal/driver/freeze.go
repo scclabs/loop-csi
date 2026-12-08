@@ -52,16 +52,22 @@ const (
 // before the caller's operation completes.
 var ErrFreezeExpired = errors.New("live freeze expired before copy completed")
 
+// ErrFreezeFailed is returned when the node acknowledged a freeze request with
+// an error, including EBUSY from a filesystem that an external agent already
+// froze. The driver never copies under a freeze it does not own (it could not
+// guarantee the freeze lasts for the whole copy), so the operation is aborted
+// and retried by the CSI sidecar.
+var ErrFreezeFailed = errors.New("node failed to freeze volume")
+
 type freezeRequest struct {
 	ID         string `json:"id"`
 	DurationMs int64  `json:"durationMs"`
 }
 
 type freezeAck struct {
-	ID            string `json:"id"`
-	Node          string `json:"node"`
-	AlreadyFrozen bool   `json:"alreadyFrozen,omitempty"`
-	Error         string `json:"error,omitempty"`
+	ID    string `json:"id"`
+	Node  string `json:"node"`
+	Error string `json:"error,omitempty"`
 }
 
 func freezeReqPath(volDir string) string { return filepath.Join(volDir, freezeReqName) }
@@ -202,9 +208,9 @@ func waitForFreezeAck(ctx context.Context, ackPath, reqID string, wait time.Dura
 		ack, readErr := readFreezeAck(ackPath)
 		if readErr == nil && ack != nil && ack.ID == reqID {
 			if ack.Error != "" {
-				return false, false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
+				return false, false, fmt.Errorf("%w on %s: %s", ErrFreezeFailed, ack.Node, ack.Error)
 			}
-			return true, !ack.AlreadyFrozen, nil
+			return true, true, nil
 		}
 		if time.Now().After(deadline) {
 			return false, false, nil
@@ -290,15 +296,13 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 
 	ack := freezeAck{ID: req.ID, Node: n.NodeID}
 	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
+		// EBUSY means another agent already holds FIFREEZE; it may thaw at
+		// any moment, so report failure instead of borrowing its freeze.
+		ack.Error = freezeErr.Error()
 		if errors.Is(freezeErr, syscall.EBUSY) {
-			// An external caller already holds FIFREEZE on the mount;
-			// acknowledge frozen without taking ownership of FITHAW.
-			ack.AlreadyFrozen = true
-			n.Log.Info("Volume already frozen externally; skipping node-managed thaw", "volumeID", v.VolumeID, "freezeID", req.ID)
-		} else {
-			ack.Error = freezeErr.Error()
-			n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
+			ack.Error = "filesystem is already frozen by another agent"
 		}
+		n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
 	} else {
 		w.id = req.ID
 		w.frozenAt = time.Now()

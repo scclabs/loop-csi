@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -279,7 +278,7 @@ func TestSuperblock(t *testing.T) {
 	if err := os.WriteFile(p, make([]byte, 4096), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSuperblock(p); err != errNoExt4 {
+	if _, err := readSuperblock(p); err != errUnrecognizedFS {
 		t.Fatalf("zero file = %v", err)
 	}
 	fakeSuperblock(t, p, 20<<40, true, true)
@@ -311,7 +310,7 @@ func TestSparseCopy(t *testing.T) {
 	}
 	_ = f.Close()
 	dst := filepath.Join(dir, "dst")
-	method, err := copyImage(src, dst, StrategyAuto)
+	method, err := copyImageWithContext(context.Background(), src, dst, StrategyAuto, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +325,7 @@ func TestSparseCopy(t *testing.T) {
 	if _, err := os.Stat(dst + ".copying"); !os.IsNotExist(err) {
 		t.Error("temporary copy left behind")
 	}
-	if _, err := copyImage(src, filepath.Join(dir, "r"), StrategyReflink); err != nil && !strings.Contains(err.Error(), "reflink") {
+	if _, err := copyImageWithContext(context.Background(), src, filepath.Join(dir, "r"), StrategyReflink, 0); err != nil && !strings.Contains(err.Error(), "reflink") {
 		t.Errorf("reflink failure not reported as such: %v", err)
 	}
 }
@@ -486,18 +485,18 @@ func TestByteRateAndEphemeralSize(t *testing.T) {
 		}
 	}
 
-	var z QoSParams
+	var z QoSLimits
 	if !z.IsZero() {
-		t.Error("zero QoSParams reported non-zero")
+		t.Error("zero QoSLimits reported non-zero")
 	}
-	for _, nz := range []QoSParams{
+	for _, nz := range []QoSLimits{
 		{ReadIOPS: 1},
 		{WriteIOPS: 1},
 		{ReadBPS: 1},
 		{WriteBPS: 1},
 	} {
 		if nz.IsZero() {
-			t.Errorf("QoSParams %+v reported zero", nz)
+			t.Errorf("QoSLimits %+v reported zero", nz)
 		}
 	}
 }
@@ -539,7 +538,7 @@ func TestVolumeParamsExtendedAndContext(t *testing.T) {
 	if p.FSType != FSTypeXFS || p.BytesPerInode != 16384 || p.ReservedBlocksPct != 5 ||
 		p.TrimInterval != time.Hour || !p.AllowLiveClone || p.CloneStrategy != StrategyCopy ||
 		!p.Encrypted || p.VolumeMode != VolModeBlock ||
-		p.QoS != (QoSParams{ReadIOPS: 500, WriteIOPS: 1000, ReadBPS: 10 << 20, WriteBPS: 5 << 20}) {
+		p.QoS != (QoSLimits{ReadIOPS: 500, WriteIOPS: 1000, ReadBPS: 10 << 20, WriteBPS: 5 << 20}) {
 		t.Fatalf("parsed params = %+v", p)
 	}
 
@@ -688,7 +687,7 @@ func TestParseMutableParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if withQoS.QoS == nil || *withQoS.QoS != (QoSParams{ReadIOPS: 400, WriteIOPS: 800, ReadBPS: 10_000_000, WriteBPS: 20 << 20}) {
+	if withQoS.QoS == nil || *withQoS.QoS != (QoSLimits{ReadIOPS: 400, WriteIOPS: 800, ReadBPS: 10_000_000, WriteBPS: 20 << 20}) {
 		t.Fatalf("withQoS = %+v", withQoS.QoS)
 	}
 
@@ -769,7 +768,7 @@ func (r *unitRunner) Run(_ context.Context, name string, args ...string) ([]byte
 }
 
 func TestSuperblockXFSAndCreateImageWithOptions(t *testing.T) {
-	for _, cmd := range []string{cmdMkfsXFS, cmdXFSGrowfs, cmdXFSRepair, cmdXFSAdmin, cmdTune2fs, cmdCryptset} {
+	for _, cmd := range []string{cmdMkfsXFS, cmdXFSGrowfs, cmdXFSAdmin, cmdTune2fs, cmdCryptset} {
 		if _, ok := allowedCommands[cmd]; !ok {
 			t.Errorf("command %q missing from allowedCommands", cmd)
 		}
@@ -947,7 +946,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	if err := outF.Truncate(8192); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyRangeSkippingZeros(outF, inF, 4096, 8192); err != nil {
+	if err := copyRangeSkippingZerosCtx(context.Background(), outF, inF, 4096, 8192, nil); err != nil {
 		t.Fatalf("copyRangeSkippingZeros offset range: %v", err)
 	}
 	rangeGot, err := os.ReadFile(rangeDst)
@@ -1046,106 +1045,6 @@ func TestWithLiveFreezeCtxEarlyThaw(t *testing.T) {
 	waitAck()
 	if !frozen || !errors.Is(err, ErrFreezeExpired) {
 		t.Fatalf("expired copyCtx = %v, %v; want frozen=true, ErrFreezeExpired", frozen, err)
-	}
-}
-
-type unitBaseHost struct {
-	mountExt4Called bool
-	bindCalled      bool
-}
-
-func (u *unitBaseHost) OpenBacking(string, bool, bool) (*os.File, error) {
-	return nil, nil
-}
-
-func (u *unitBaseHost) Attach(*os.File, loopdev.Options) (*loopdev.Device, io.Closer, error) {
-	return nil, nil, nil
-}
-
-func (u *unitBaseHost) FindLoops(string) ([]loopdev.Device, error) {
-	return nil, nil
-}
-
-func (u *unitBaseHost) LoopMatches(string, string) (bool, error) {
-	return false, nil
-}
-
-func (u *unitBaseHost) Detach(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) SetCapacity(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) MountExt4(string, string, []string) error {
-	u.mountExt4Called = true
-	return nil
-}
-
-func (u *unitBaseHost) BindMount(string, string, bool) error {
-	u.bindCalled = true
-	return nil
-}
-
-func (u *unitBaseHost) Unmount(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) MountState(string) (MountState, error) {
-	return MountState{}, nil
-}
-
-func (u *unitBaseHost) Freeze(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) Thaw(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) Trim(string, uint64) (uint64, error) {
-	return 0, nil
-}
-
-func (u *unitBaseHost) Statfs(string) (Usage, error) {
-	return Usage{}, nil
-}
-
-type unitExtHost struct {
-	unitBaseHost
-	mountFSCalled  string
-	bindFileCalled bool
-}
-
-func (u *unitExtHost) MountFS(_, _, fsType string, _ []string) error {
-	u.mountFSCalled = fsType
-	return nil
-}
-
-func (u *unitExtHost) BindMountFile(string, string, bool) error {
-	u.bindFileCalled = true
-	return nil
-}
-
-func TestHostOptionalInterfaces(t *testing.T) {
-	base := &unitBaseHost{}
-	if err := mountFS(base, testLoopDev, "/mnt/t", string(FSTypeExt4), nil); err != nil || !base.mountExt4Called {
-		t.Fatalf("mountFS ext4 fallback = %v, called=%v", err, base.mountExt4Called)
-	}
-	if err := mountFS(base, "/dev/loop1", "/mnt/t2", string(FSTypeXFS), []string{optNoatime}); err == nil {
-		t.Error("mountFS xfs on Host without FSMounter unexpectedly succeeded")
-	}
-	if err := bindMountFile(base, testLoopDev, "/mnt/f", true); err != nil || !base.bindCalled {
-		t.Fatalf("bindMountFile fallback = %v, called=%v", err, base.bindCalled)
-	}
-
-	ext := &unitExtHost{}
-	if err := mountFS(ext, "/dev/loop2", "/mnt/t3", string(FSTypeXFS), []string{testFlagRO}); err != nil || ext.mountFSCalled != string(FSTypeXFS) {
-		t.Fatalf("mountFS xfs = %v, fs=%q", err, ext.mountFSCalled)
-	}
-	if err := bindMountFile(ext, "/dev/loop3", "/mnt/f2", false); err != nil || !ext.bindFileCalled {
-		t.Fatalf("bindMountFile ext = %v, called=%v", err, ext.bindFileCalled)
 	}
 }
 

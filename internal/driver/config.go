@@ -395,20 +395,6 @@ func ParseVolMode(raw string) (VolMode, error) {
 	return "", fmt.Errorf("volumeMode %q must be %q or %q", raw, VolModeFilesystem, VolModeBlock)
 }
 
-// QoSParams configures per-volume IOPS and byte-rate limits. Zero means
-// unlimited for that dimension.
-type QoSParams struct {
-	ReadIOPS  int64
-	WriteIOPS int64
-	ReadBPS   int64
-	WriteBPS  int64
-}
-
-// IsZero reports whether all QoS limits are unset (0).
-func (q QoSParams) IsZero() bool {
-	return q.ReadIOPS == 0 && q.WriteIOPS == 0 && q.ReadBPS == 0 && q.WriteBPS == 0
-}
-
 var byteRateSuffixes = []struct {
 	suffix string
 	mult   int64
@@ -666,7 +652,7 @@ type VolumeParams struct {
 	CloneStrategy     SnapshotStrategy
 	Encrypted         bool
 	VolumeMode        VolMode
-	QoS               QoSParams
+	QoS               QoSLimits
 }
 
 // injectedParamPrefixes are key prefixes the CSI sidecars add to the volume
@@ -733,7 +719,7 @@ func parseVolumeParams(in map[string]string, strict bool) (VolumeParams, error) 
 		return VolumeParams{}, err
 	}
 	out.FSType = fsType
-	if _, err := applyQoSParams(in, &out.QoS); err != nil {
+	if _, err := applyQoSLimits(in, &out.QoS); err != nil {
 		return VolumeParams{}, err
 	}
 	return out, nil
@@ -830,7 +816,7 @@ func resolveFSTypeParams(in map[string]string) (FSType, error) {
 	return FSTypeExt4, nil
 }
 
-func applyQoSParams(in map[string]string, dst *QoSParams) (bool, error) {
+func applyQoSLimits(in map[string]string, dst *QoSLimits) (bool, error) {
 	var present bool
 	if v, ok := in[ParamIOPSLimit]; ok {
 		present = true
@@ -954,7 +940,7 @@ type MutableVolumeParams struct {
 	TrimOnUnmount *bool
 	TrimMinLength *uint64
 	TrimInterval  *time.Duration
-	QoS           *QoSParams
+	QoS           *QoSLimits
 }
 
 // ParseMutableParams validates VolumeAttributesClass mutable parameters,
@@ -996,8 +982,8 @@ func ParseMutableParams(in map[string]string) (MutableVolumeParams, error) {
 			return MutableVolumeParams{}, fmt.Errorf("parameter %s=%q: %w", k, v, err)
 		}
 	}
-	var qos QoSParams
-	hasQoS, err := applyQoSParams(in, &qos)
+	var qos QoSLimits
+	hasQoS, err := applyQoSLimits(in, &qos)
 	if err != nil {
 		return MutableVolumeParams{}, err
 	}

@@ -194,7 +194,7 @@ func e2eTestMMPGuard(t *testing.T, img string) {
 		dir := t.TempDir()
 		start := time.Now()
 		// MMP is only checked for read-write mounts.
-		err = LinuxHost{}.MountExt4(dev.Path, dir, nil)
+		err = LinuxHost{}.MountFS(dev.Path, dir, string(FSTypeExt4), nil)
 		if err == nil {
 			_ = syscall.Unmount(dir, 0)
 			t.Fatal("a second mount of a live MMP image succeeded")
@@ -654,7 +654,7 @@ func TestE2EBlockVolume(t *testing.T) {
 	vol := c.createVolume("pvc-block", MinVolumeSize, blkRW,
 		map[string]string{ParamVolumeMode: string(VolModeBlock)}, nil)
 	img := imagePath(c.pool, "pvc-block")
-	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+	if _, err := readSuperblock(img); !errors.Is(err, errUnrecognizedFS) {
 		t.Fatalf("block volume should be unformatted sparse image, readSuperblock err = %v", err)
 	}
 
@@ -831,7 +831,7 @@ func TestE2ELUKS2Encrypted(t *testing.T) {
 		}
 	})
 	img := imagePath(c.pool, "pvc-luks")
-	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+	if _, err := readSuperblock(img); !errors.Is(err, errUnrecognizedFS) {
 		t.Fatalf("encrypted volume should skip controller formatting, err = %v", err)
 	}
 

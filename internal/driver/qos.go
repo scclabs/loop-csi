@@ -51,8 +51,9 @@ const (
 // or for the target pod cgroup.
 var ErrQoSUnsupported = errors.New("cgroup v2 io QoS is not supported")
 
-// QoSLimits configures per-device block I/O limits in cgroup v2 io.max.
-// Zero values leave the corresponding limit unrestricted ("max").
+// QoSLimits configures per-volume IOPS and byte-rate limits, applied to the
+// pod's cgroup v2 io.max for the volume's block device. Zero values leave the
+// corresponding limit unrestricted ("max").
 type QoSLimits struct {
 	ReadIOPS  int64
 	WriteIOPS int64
@@ -89,7 +90,7 @@ type QoSManager interface {
 }
 
 func attrsFilePath(p Pool, name string) string {
-	return filepath.Join(volumeDir(p, name), "attrs.json")
+	return filepath.Join(volumeDir(p, name), AttrsFileName)
 }
 
 // readVolumeAttrs reads mutable volume attributes without following symlinks.
@@ -130,8 +131,8 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 	if err := validatePodUID(podUID); err != nil {
 		return err
 	}
-	if !loopdev.IsLoopDevicePath(devPath) {
-		return fmt.Errorf("invalid loop device %q", devPath)
+	if !loopdev.IsLoopDevicePath(devPath) && !isValidMapperDevicePath(devPath) {
+		return fmt.Errorf("invalid QoS block device %q", devPath)
 	}
 	if limits.ReadIOPS < 0 || limits.WriteIOPS < 0 || limits.ReadBPS < 0 || limits.WriteBPS < 0 {
 		return fmt.Errorf("qos limits must not be negative: %+v", limits)

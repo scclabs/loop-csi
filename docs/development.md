@@ -15,9 +15,9 @@ For cluster verification (`hack/loop-csi-cluster-verify.sh`) and benchmarking (`
 
 ## Runtime & Kernel E2E Dependencies
 
-- **Runtime image ([Dockerfile](../Dockerfile))**: Built on `debian:bookworm-slim` with `e2fsprogs` (`mkfs.ext4`, `e2fsck`, `resize2fs`, `tune2fs`), `xfsprogs` (`mkfs.xfs`, `xfs_repair`, `xfs_growfs`, `xfs_admin`), and `cryptsetup-bin` (`cryptsetup` for LUKS2).
+- **Runtime image ([Dockerfile](../Dockerfile))**: Built on `debian:bookworm-slim` with `e2fsprogs` (`mkfs.ext4`, `e2fsck`, `resize2fs`, `tune2fs`), `xfsprogs` (`mkfs.xfs`, `xfs_growfs`, `xfs_admin`), and `cryptsetup-bin` (`cryptsetup` for LUKS2).
 - **Privileged E2E container ([hack/loop-csi-e2e.sh](../hack/loop-csi-e2e.sh))**: Verifies `mkfs.ext4`, `debugfs`, `mkfs.xfs`, and `cryptsetup` (`e2fsprogs`, `xfsprogs`, `cryptsetup-bin`) before running `E2E|Linux` tests.
-- **Chart checks**: Validate changes across default HA (`controller.replicas=2`), single-replica (`controller.replicas=1`), `metrics.serviceMonitor.enabled=true`, `snapshotClasses`, and StorageClass parameters (`volumeBindingMode`, `mountOptions`, `fsType`, `encrypted`, `iopsLimit`) with `helm lint` and `helm template`.
+- **Chart checks**: Validate changes across default HA (`controller.replicas=2`), single-replica (`controller.replicas=1`), `metrics.serviceMonitor.enabled=true`, `storageCapacity`/`enableTopology` on and off (conditional RBAC), `snapshotClasses`, `sidecars.resources` overrides, and StorageClass parameters (`volumeBindingMode`, `mountOptions`, `fsType`, `volumeMode`, `encrypted`, `iopsLimit`) with `helm lint` and `helm template`.
 
 ## CI & Release
 

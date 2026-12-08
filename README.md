@@ -4,14 +4,14 @@
 
 ## Overview
 
-In clusters with a shared parallel filesystem but without distributed block storage (or with per-node block-attach limits), stateful workloads such as DevBox root disks (`overlay` `upperdir`), databases, and build caches suffer from remote MDS small-file overhead or missing POSIX/`RENAME_WHITEOUT`/`trusted.*` xattr semantics. `loop-csi` attaches each `disk.img` on the host node via Linux loop devices inside a privileged node DaemonSet—keeping workload Pods unprivileged while delivering local `ext4`/`xfs` semantics, hard capacity/inode isolation, online resize, snapshots/clones, optional LUKS2 encryption, per-volume cgroup v2 QoS, and O(1) deletion.
+In clusters with a shared parallel filesystem but without distributed block storage (or with per-node block-attach limits), stateful workloads such as container sandboxes (overlayfs `upperdir`), CI/CD build caches, and embedded databases suffer from remote MDS small-file overhead or missing POSIX/`RENAME_WHITEOUT`/`trusted.*` xattr semantics. `loop-csi` attaches each `disk.img` on the host node via Linux loop devices inside a privileged node DaemonSet—keeping workload Pods unprivileged while delivering local `ext4`/`xfs` semantics, hard capacity/inode isolation, online resize, snapshots/clones, optional LUKS2 encryption, per-volume cgroup v2 QoS, and O(1) deletion.
 
 ## Core Capabilities
 
 - **Three-layer single-writer fencing**: Kernel `F_OFD_SETLK` (`F_WRLCK`/`F_RDLCK`) bound to the loop device fd (survives DaemonSet restarts), atomic heartbeat lease (`disk.img.lease`, default 10s/45s), and `ext4` Multi-Mount Protection (`mmp`).
 - **Multi-filesystem & tuning**: Supports `ext4` (default, configurable `bytesPerInode` and `reservedBlocksPercentage`) and `xfs` (`fsType`), plus allowlisted `mountOptions` validation.
 - **Direct I/O & GPFS safety guard**: Enforces 4 KiB logical block size and `LO_FLAGS_DIRECT_IO` readback (`directIO: required | preferred | "off"`), with `statfs(0x47504653)` guard preventing `mmfs26` `dioRdWr` kernel panic on GPFS.
-- **Read-only publish modes (`readOnlyMode`)**: `mount` (read-only loop mount) and `raw` (read-only bind-mount under `F_RDLCK` for unprivileged userspace readers like `devbox-commit`).
+- **Read-only publish modes (`readOnlyMode`)**: `mount` (read-only loop mount) and `raw` (read-only bind-mount under `F_RDLCK` for unprivileged userspace filesystem/image readers, e.g. offline backup, layer extraction, or integrity scanners).
 - **CSI ephemeral inline volumes**: Supports `Persistent` and `Ephemeral` `volumeLifecycleModes` (`podInfoOnMount: true`) stored under `<pool>/.ephemeral`.
 - **LUKS2 encryption**: Optional per-volume LUKS2 encryption (`encrypted: true`) using kubelet `node-publish-secret-*` passphrases passed directly to `NodePublishVolume`—the controller ClusterRole has zero `secrets` permissions.
 - **Per-volume cgroup v2 QoS & live updates**: Enforces `iopsLimit` / `bpsLimit` (and split read/write limits) via host `/sys/fs/cgroup` `io.max`, with optional `VolumeAttributesClass` live tuning for QoS and trim settings (`attrs.json`).

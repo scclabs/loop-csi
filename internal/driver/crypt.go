@@ -47,6 +47,17 @@ const (
 	cryptKeyStdin       = "-"
 )
 
+// LUKS2 key-derivation parameters. argon2id with a bounded memory cost keeps
+// luksOpen fast and predictable on busy nodes (cryptsetup's default
+// benchmark-derived cost can reach 1 GiB and several seconds) while remaining
+// a memory-hard KDF.
+const (
+	cryptPBKDF         = "argon2id"
+	cryptPBKDFMemoryKB = "65536"
+	cryptPBKDFParallel = "1"
+	cryptIterTimeMS    = "200"
+)
+
 var validMapperNameRe = regexp.MustCompile("^" + mapperNamePrefix + "[a-f0-9]{16}$")
 
 // ErrCryptUnsupported indicates LUKS2 encryption via cryptsetup is unavailable
@@ -114,11 +125,18 @@ func (r execCryptRunner) buildCommand(ctx context.Context, stdin []byte, name st
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		ctx, cancel = context.WithTimeout(ctx, DefaultExecTimeout)
 	}
-	factory := exec.CommandContext
+	var cmd *exec.Cmd
 	if r.cmdFactory != nil {
-		factory = r.cmdFactory
+		cmd = r.cmdFactory(ctx, name, args...)
+	} else {
+		bin, err := resolveTrustedBinary(name)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		cmd = exec.CommandContext(ctx, bin, args...)
+		cmd.Env = cleanExecEnv
 	}
-	cmd := factory(ctx, name, args...)
 	cmd.WaitDelay = 5 * time.Second
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -129,6 +147,9 @@ func (r execCryptRunner) buildCommand(ctx context.Context, stdin []byte, name st
 func (r execCryptRunner) runBin(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error) {
 	cmd, cancel, err := r.buildCommand(ctx, stdin, bin, args...)
 	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %w", ErrCryptUnsupported, err)
+		}
 		return nil, err
 	}
 	defer cancel()
@@ -220,7 +241,10 @@ func (m cryptManager) Format(ctx context.Context, devPath string, passphrase []b
 		ctx,
 		cryptsetupBin,
 		passphrase,
-		"luksFormat", cryptTypeFlag, cryptLuks2, "--batch-mode", cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, devPath,
+		"luksFormat", cryptTypeFlag, cryptLuks2, "--batch-mode",
+		"--pbkdf", cryptPBKDF, "--pbkdf-memory", cryptPBKDFMemoryKB, "--pbkdf-parallel", cryptPBKDFParallel,
+		"--iter-time", cryptIterTimeMS,
+		cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, devPath,
 	)
 	return err
 }
@@ -286,26 +310,49 @@ func (m cryptManager) backingSectors(majMin string) (uint64, error) {
 	return readSysfsBlockSectors(majMin)
 }
 
+// buildResizedDMTable rewrites the length field of a single-target dm-crypt
+// table line. The table contains the volume master key (--showkeys), so the
+// parser operates purely on the caller's byte slice: no string conversions,
+// no fmt of key material. Only the length/device/offset fields are copied out.
+// The returned slice must be cleared by the caller.
 func buildResizedDMTable(tableBytes []byte, readSectors func(string) (uint64, error)) ([]byte, bool, error) {
-	line := strings.TrimSpace(string(tableBytes))
-	if line == "" || strings.ContainsRune(line, '\n') {
+	line := bytes.TrimSpace(tableBytes)
+	if len(line) == 0 || bytes.IndexByte(line, '\n') >= 0 {
 		return nil, false, errors.New("unexpected dmsetup table output")
 	}
-	fields := strings.Fields(line)
-	if len(fields) < 8 || fields[2] != "crypt" {
+	// Locate field boundaries without allocating per-field copies.
+	var bounds [9][2]int
+	n := 0
+	for i := 0; i < len(line) && n < len(bounds); {
+		for i < len(line) && isDMSpace(line[i]) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		j := i
+		for j < len(line) && !isDMSpace(line[j]) {
+			j++
+		}
+		bounds[n] = [2]int{i, j}
+		n++
+		i = j
+	}
+	if n < 8 || !bytes.Equal(line[bounds[2][0]:bounds[2][1]], []byte("crypt")) {
 		return nil, false, errors.New("unexpected dm-crypt table format")
 	}
-	oldSectors, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return nil, false, fmt.Errorf("parse dm-crypt sectors: %w", err)
+	field := func(k int) []byte { return line[bounds[k][0]:bounds[k][1]] }
+	oldSectors, ok := parseASCIIUint(field(1))
+	if !ok {
+		return nil, false, errors.New("parse dm-crypt sectors")
 	}
-	majMin := fields[6]
+	majMin := string(field(6)) // major:minor, never key material
 	if !isValidMajorMinor(majMin) {
 		return nil, false, fmt.Errorf("invalid backing major:minor %q", majMin)
 	}
-	dataOffset, err := strconv.ParseUint(fields[7], 10, 64)
-	if err != nil {
-		return nil, false, fmt.Errorf("parse dm-crypt data offset: %w", err)
+	dataOffset, ok := parseASCIIUint(field(7))
+	if !ok {
+		return nil, false, errors.New("parse dm-crypt data offset")
 	}
 	totalSectors, err := readSectors(majMin)
 	if err != nil {
@@ -318,8 +365,34 @@ func buildResizedDMTable(tableBytes []byte, readSectors func(string) (uint64, er
 	if newSectors <= oldSectors {
 		return nil, false, nil
 	}
-	fields[1] = strconv.FormatUint(newSectors, 10)
-	return []byte(strings.Join(fields, " ") + "\n"), true, nil
+	var num [20]byte
+	newLen := strconv.AppendUint(num[:0], newSectors, 10)
+	out := make([]byte, 0, len(line)+len(newLen)+1)
+	out = append(out, line[:bounds[1][0]]...)
+	out = append(out, newLen...)
+	out = append(out, line[bounds[1][1]:]...)
+	out = append(out, '\n')
+	return out, true, nil
+}
+
+func isDMSpace(c byte) bool { return c == ' ' || c == '\t' }
+
+func parseASCIIUint(b []byte) (uint64, bool) {
+	if len(b) == 0 || len(b) > 20 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if v > (^uint64(0)-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
 }
 
 func isValidMajorMinor(s string) bool {
