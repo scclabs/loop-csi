@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -129,27 +128,18 @@ func inspectOnePool(p Pool, leaseTTL time.Duration, allowUnshared bool, now time
 		rep.AvailableBytes = avail
 	}
 
-	entries, err := os.ReadDir(cleanRoot)
+	entries, err := enumerateLayout(cleanRoot, VolumesDir)
 	if err != nil {
 		if rep.Error == "" {
 			rep.Error = err.Error()
 		}
 		return rep
 	}
-	for _, entry := range entries {
-		volName := entry.Name()
-		if strings.HasPrefix(volName, ".") || entry.Type()&os.ModeSymlink != 0 {
+	for _, e := range entries {
+		if e.Name == "lost+found" && !hasVolumeArtifacts(e.Dir) {
 			continue
 		}
-		volPath := volumeDir(p, volName)
-		vst, err := os.Lstat(volPath)
-		if err != nil || vst.Mode()&os.ModeSymlink != 0 || !vst.IsDir() {
-			continue
-		}
-		if volName == "lost+found" && !hasVolumeArtifacts(volPath) {
-			continue
-		}
-		rep.Volumes = append(rep.Volumes, inspectVolume(p, cleanRoot, volName, leaseTTL, now))
+		rep.Volumes = append(rep.Volumes, inspectVolume(p, cleanRoot, e.Name, leaseTTL, now))
 	}
 	return rep
 }
@@ -188,7 +178,7 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 
 	if l, err := readLease(leasePath(p, volName)); err == nil && l != nil {
 		vr.Lease = l
-		vr.LeaseFresh = l.Fresh(now, leaseTTL)
+		vr.LeaseFresh = leaseAlive(p.Path, l, now, leaseTTL, nil)
 	}
 	if st, err := os.Lstat(freezeReqPath(volPath)); err == nil && st.Mode().IsRegular() {
 		vr.HasFreezeReq = true

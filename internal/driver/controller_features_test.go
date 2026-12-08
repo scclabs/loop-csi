@@ -669,6 +669,7 @@ func TestListSnapshotsFiltersAndPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	e.ctrl.ProbeCephSnapshots = func(Pool) bool { return true }
 	all, err := e.ctrl.ListSnapshots(ctx, &csi.ListSnapshotsRequest{})
 	if err != nil {
 		t.Fatalf("ListSnapshots: %v", err)

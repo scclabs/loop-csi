@@ -118,15 +118,15 @@ var xfsReadOnlyMountOptions = []string{"ro", "norecovery", "nouuid", optNoatime}
 // persisted so a restarted plugin can unpublish, expand and heartbeat
 // volumes it mounted earlier.
 type nodeVolume struct {
-	VolumeID      string        `json:"volumeID"`
-	Mode          string        `json:"mode"`
-	FSType        FSType        `json:"fsType,omitempty"`
-	Image         string        `json:"image"`
-	Lease         string        `json:"lease"`
-	Device        string        `json:"device,omitempty"`
-	CryptName     string        `json:"cryptName,omitempty"`
-	Mount         string        `json:"mount,omitempty"`
-	Targets       []string      `json:"targets"`
+	VolumeID  string   `json:"volumeID"`
+	Mode      string   `json:"mode"`
+	FSType    FSType   `json:"fsType,omitempty"`
+	Image     string   `json:"image"`
+	Lease     string   `json:"lease"`
+	Device    string   `json:"device,omitempty"`
+	CryptName string   `json:"cryptName,omitempty"`
+	Mount     string   `json:"mount,omitempty"`
+	Targets   []string `json:"targets"`
 	// TargetOpts records how each target was published so a repeated
 	// NodePublishVolume can be checked for compatibility (CSI ALREADY_EXISTS).
 	// State files written before it existed have no entries; those targets
@@ -136,7 +136,7 @@ type nodeVolume struct {
 	// teardown has started. A volume in this state never gains new targets:
 	// NodePublishVolume first completes the teardown and then publishes
 	// from scratch.
-	TearingDown bool `json:"tearingDown,omitempty"`
+	TearingDown   bool          `json:"tearingDown,omitempty"`
 	DirectIO      bool          `json:"directIO,omitempty"`
 	ReadOnly      bool          `json:"readOnly,omitempty"`
 	Ephemeral     bool          `json:"ephemeral,omitempty"`
@@ -151,6 +151,9 @@ type nodeVolume struct {
 	acquired     time.Time
 	lastAttrsRaw []byte
 	heartbeat    atomic.Pointer[heartbeat]
+	// attrsDirty is set by the node agent when the controller announced an
+	// attrs.json change through the inbox.
+	attrsDirty atomic.Bool
 }
 
 // targetOpts are the per-target publish attributes compared on re-entry.
@@ -184,6 +187,18 @@ type heartbeat struct {
 	done   chan struct{}
 	// renewed is the time of the last successful renewal in Unix nanoseconds.
 	renewed atomic.Int64
+	// kick wakes the goroutine for an inbox request (freeze, attrs change).
+	kick chan struct{}
+}
+
+// stopped reports whether the heartbeat goroutine has exited.
+func (h *heartbeat) stopped() bool {
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // stop ends the heartbeat and waits for an in-flight renewal to finish, so
@@ -227,6 +242,10 @@ type NodeServer struct {
 	LeaseInterval      time.Duration
 	LeaseTTL           time.Duration
 	FreezePollInterval time.Duration
+	// LegacyFreezeWindow is how long after Start the node also polls the
+	// v0.x per-volume freeze.req files (DefaultLegacyFreezeWindow if zero,
+	// never if negative).
+	LegacyFreezeWindow time.Duration
 	Log                logr.Logger
 	Now                func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
@@ -242,6 +261,11 @@ type NodeServer struct {
 	volLock    stripedMutex
 	mu         sync.RWMutex
 	vols       map[VolumeID]*nodeVolume
+
+	legacyFreezeUntil time.Time
+	agentKick         chan struct{}
+	agentDirty        atomic.Bool
+	agentDone         chan struct{}
 }
 
 func (n *NodeServer) now() time.Time {
@@ -295,6 +319,16 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	n.stopCtx, n.stopCancel = context.WithCancel(ctx)
 	n.bootID = readBootID()
 	n.vols = map[VolumeID]*nodeVolume{}
+	switch w := n.LegacyFreezeWindow; {
+	case w == 0:
+		n.legacyFreezeUntil = time.Now().Add(DefaultLegacyFreezeWindow)
+	case w > 0:
+		n.legacyFreezeUntil = time.Now().Add(w)
+	}
+	n.agentKick = make(chan struct{}, 1)
+	if !validNodeName(n.NodeID) {
+		n.Log.Info("Node ID is not a valid Kubernetes node name; node leases and the control inbox are disabled", "nodeID", n.NodeID)
+	}
 	for _, d := range []string{stateSubdir, "mounts"} {
 		if err := os.MkdirAll(filepath.Join(n.StateDir, d), 0o700); err != nil {
 			return err
@@ -309,6 +343,8 @@ func (n *NodeServer) Start(ctx context.Context) error {
 			n.Log.Error(err, "Failed to recover volume state", "stateFile", f)
 		}
 	}
+	n.agentDone = make(chan struct{})
+	go n.runAgent(n.stopCtx, n.agentDone)
 	return nil
 }
 
@@ -328,6 +364,9 @@ func (n *NodeServer) Close() {
 	n.mu.RUnlock()
 	for _, hb := range hbs {
 		hb.stop()
+	}
+	if n.agentDone != nil {
+		<-n.agentDone
 	}
 }
 
@@ -751,7 +790,7 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 	}
 	createdEph := false
 	if in.isEph {
-		spec.ephDir = filepath.Join(in.pool.Path, EphemeralDir, in.id.Name)
+		spec.ephDir = ephemeralVolumeDir(in.pool, in.id.Name)
 		if err := ensurePoolPathSafe(in.pool.Path, spec.ephDir); err != nil {
 			return publishSpec{}, false, status.Error(codes.Internal, err.Error())
 		}
@@ -760,7 +799,10 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 		} else if statErr != nil {
 			return publishSpec{}, false, status.Error(codes.Internal, statErr.Error())
 		}
-		if err := os.MkdirAll(spec.ephDir, 0o750); err != nil {
+		if err := mkdirShardParents(spec.ephDir); err != nil {
+			return publishSpec{}, false, status.Errorf(codes.Internal, "create ephemeral dir: %v", err)
+		}
+		if err := os.Mkdir(spec.ephDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return publishSpec{}, false, status.Errorf(codes.Internal, "create ephemeral dir: %v", err)
 		}
 		spec.img = filepath.Join(spec.ephDir, ImageName)
@@ -788,12 +830,13 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 		return spec, createdEph, nil
 	}
 
-	spec.img = imagePath(in.pool, in.id.Name)
-	spec.lp = leasePath(in.pool, in.id.Name)
+	vp := pathsOf(in.pool, in.id.Name)
+	spec.img = vp.Image
+	spec.lp = vp.Lease
 	if err := ensurePoolPathSafe(in.pool.Path, spec.img); err != nil {
 		return publishSpec{}, false, status.Error(codes.Internal, err.Error())
 	}
-	attrs, raw, err := readVolumeAttrsRaw(attrsFilePath(in.pool, in.id.Name))
+	attrs, raw, err := readVolumeAttrsRaw(vp.Attrs)
 	if err != nil {
 		return publishSpec{}, false, status.Error(codes.Internal, err.Error())
 	}
@@ -1276,7 +1319,7 @@ func (n *NodeServer) checkLease(id VolumeID, path string) error {
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
-	if lease.ForeignAndFresh(n.NodeID, n.now(), n.leaseTTL()) {
+	if lease != nil && lease.Node != n.NodeID && leaseAlive(n.poolRootOf(path), lease, n.now(), n.leaseTTL(), nil) {
 		n.Metrics.IncLockConflict(metricRoleNode)
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s has a live read-write lease from node %s (heartbeat %s) although its lock is free; the shared filesystem lock may be ineffective",
@@ -1843,13 +1886,20 @@ func (n *NodeServer) startHeartbeat(v *nodeVolume) {
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
-	hb := &heartbeat{cancel: cancel, done: make(chan struct{})}
+	hb := &heartbeat{cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
 	startNow := n.now()
 	hb.renewed.Store(startNow.UnixNano())
 	v.heartbeat.Store(hb)
 	go n.runHeartbeat(ctx, v, hb, startNow)
+	n.kickAgent()
 }
 
+// runHeartbeat is the per-volume timer loop of a read-write volume. It does
+// no shared-filesystem I/O while idle: the node agent renews the node lease
+// and wakes it (hb.kick) when the inbox holds a request for the volume. It
+// polls the freeze request itself only while a freeze is active, or during
+// the legacy window in which v0.x controllers may still write freeze.req
+// next to the image.
 func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartbeat, startNow time.Time) {
 	var trimWg sync.WaitGroup
 	var trimActive atomic.Bool
@@ -1876,14 +1926,40 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 	var fw freezeWatcher
 	if isFS {
 		volDir := filepath.Dir(v.Image)
+		fw = freezeWatcher{
+			reqPath:     freezeReqPath(volDir),
+			ackPath:     freezeAckPath(volDir),
+			legacyUntil: n.legacyFreezeUntil,
+		}
+		if !v.Ephemeral {
+			if root := n.poolRootOf(v.Image); root != "" && validNodeName(n.NodeID) {
+				if id, err := recoveredVolumeID(v); err == nil {
+					fw.inboxPath = inboxFreezePath(root, n.NodeID, id.Name)
+				}
+			}
+		}
 		ft = time.NewTicker(freezeInterval)
 		defer ft.Stop()
-		ftC = ft.C
-		fw = freezeWatcher{
-			reqPath: freezeReqPath(volDir),
-			ackPath: freezeAckPath(volDir),
-		}
 		defer n.thawActive(v, &fw)
+	}
+	// syncFreezeTicker runs the freeze poll only while it has work to do.
+	syncFreezeTicker := func() {
+		if ft == nil {
+			return
+		}
+		if fw.id != "" || fw.legacyActive(time.Now()) {
+			if ftC == nil {
+				ft.Reset(freezeInterval)
+				ftC = ft.C
+			}
+		} else if ftC != nil {
+			ft.Stop()
+			ftC = nil
+		}
+	}
+	if ft != nil {
+		ftC = ft.C
+		syncFreezeTicker()
 	}
 
 	v.mu.Lock()
@@ -1892,6 +1968,8 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 
 	lastTrimWall := time.Now()
 	lastTrimVirt := startNow
+	lastAttrsSync := time.Now()
+	attrsResync := attrsResyncFactor * leaseInterval
 	var trimTicker *time.Ticker
 	var trimC <-chan time.Time
 	resetTrimTicker := func(interval time.Duration) {
@@ -1911,73 +1989,54 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 			trimTicker.Stop()
 		}
 	}()
-
-	maybeTrim := func() {
-		if !isFS || fw.id != "" {
+	applyAttrs := func() {
+		lastAttrsSync = time.Now()
+		if v.Ephemeral {
 			return
 		}
-		lastTrimWall = time.Now()
-		lastTrimVirt = n.now()
-		n.launchPeriodicTrim(v, &trimActive, &trimWg)
+		if newInt, changed := n.reloadVolumeAttrs(v); changed && newInt != trimInterval {
+			trimInterval = newInt
+			resetTrimTicker(trimInterval)
+		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-hb.kick:
+			if v.attrsDirty.Swap(false) {
+				applyAttrs()
+			}
+			if isFS {
+				n.pollFreeze(v, &fw)
+				syncFreezeTicker()
+			}
 		case <-ftC:
 			n.pollFreeze(v, &fw)
+			syncFreezeTicker()
 		case <-trimC:
 			v.mu.Lock()
 			cur := v.TrimInterval
 			v.mu.Unlock()
-			if cur > 0 && time.Since(lastTrimWall) >= cur {
-				maybeTrim()
+			if cur > 0 && time.Since(lastTrimWall) >= cur && fw.id == "" {
+				lastTrimWall = time.Now()
+				lastTrimVirt = n.now()
+				n.launchPeriodicTrim(v, &trimActive, &trimWg)
 			}
 		case <-t.C:
-			var newInt time.Duration
-			var changed bool
-			newInt, changed, lastTrimWall, lastTrimVirt = n.handleLeaseTick(v, hb, isFS, &fw, trimInterval, lastTrimWall, lastTrimVirt, &trimActive, &trimWg)
-			if changed && newInt != trimInterval {
-				trimInterval = newInt
-				resetTrimTicker(trimInterval)
+			if v.attrsDirty.Swap(false) || time.Since(lastAttrsSync) >= attrsResync {
+				applyAttrs()
+			}
+			now := n.now()
+			if isFS && trimInterval > 0 && fw.id == "" && (time.Since(lastTrimWall) >= trimInterval || now.Sub(lastTrimVirt) >= trimInterval) {
+				if n.launchPeriodicTrim(v, &trimActive, &trimWg) {
+					lastTrimWall = time.Now()
+					lastTrimVirt = now
+				}
 			}
 		}
 	}
-}
-
-func (n *NodeServer) handleLeaseTick(
-	v *nodeVolume,
-	hb *heartbeat,
-	isFS bool,
-	fw *freezeWatcher,
-	trimInterval time.Duration,
-	lastTrimWall time.Time,
-	lastTrimVirt time.Time,
-	trimActive *atomic.Bool,
-	trimWg *sync.WaitGroup,
-) (time.Duration, bool, time.Time, time.Time) {
-	now := n.now()
-	if v.Lease != "" {
-		if err := writeLease(v.Lease, n.lease(v, now)); err != nil {
-			n.Metrics.IncLeaseRenewalFailure()
-			n.Log.Error(err, "Failed to renew lease", "volumeID", v.VolumeID, "lastRenewed", hb.age(now).Round(time.Second).String()+" ago")
-		} else {
-			hb.renewed.Store(now.UnixNano())
-		}
-	}
-	curInt := trimInterval
-	var changed bool
-	if !v.Ephemeral {
-		curInt, changed = n.reloadVolumeAttrs(v)
-	}
-	if isFS && curInt > 0 && fw.id == "" && (time.Since(lastTrimWall) >= curInt || now.Sub(lastTrimVirt) >= curInt) {
-		if n.launchPeriodicTrim(v, trimActive, trimWg) {
-			lastTrimWall = time.Now()
-			lastTrimVirt = now
-		}
-	}
-	return curInt, changed, lastTrimWall, lastTrimVirt
 }
 
 func (n *NodeServer) launchPeriodicTrim(v *nodeVolume, trimActive *atomic.Bool, trimWg *sync.WaitGroup) bool {
@@ -2291,7 +2350,14 @@ func isSafeEphemeralDir(ephDir, img string) bool {
 			return false
 		}
 	}
-	if filepath.Base(filepath.Dir(clean)) != EphemeralDir {
+	// Legacy: <pool>/.ephemeral/<name>; sharded: <pool>/ephemeral/<h0>/<h1>/<name>.
+	name := filepath.Base(clean)
+	legacyOK := filepath.Base(filepath.Dir(clean)) == LegacyEphemeralDir
+	h0, h1 := shardOf(name)
+	shardOK := filepath.Base(filepath.Dir(clean)) == h1 &&
+		filepath.Base(filepath.Dir(filepath.Dir(clean))) == h0 &&
+		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(clean)))) == ShardEphemeralDir
+	if !legacyOK && !shardOK {
 		return false
 	}
 	if img != "" && filepath.Dir(img) != clean {

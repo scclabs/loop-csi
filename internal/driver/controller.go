@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -68,6 +70,10 @@ type volumeMeta struct {
 	FSType         FSType    `json:"fsType,omitempty"`
 	VolumeMode     VolMode   `json:"volumeMode,omitempty"`
 	Encrypted      bool      `json:"encrypted,omitempty"`
+	// Context is the full volume context returned by CreateVolume. It lets
+	// ListVolumes report the real parameters; volumes created before it
+	// existed fall back to defaults derived from the fields above.
+	Context map[string]string `json:"context,omitempty"`
 }
 
 // snapshotMeta is meta.json of a file snapshot.
@@ -97,14 +103,27 @@ type ControllerServer struct {
 	OverprovisionRatio    float64
 	OrphanCleanupInterval time.Duration
 	OrphanMinAge          time.Duration
-	Metrics               *Metrics
-	Log                   logr.Logger
-	Now                   func() time.Time
+	// OrphanEphemeralGrace is how long an ephemeral volume must look
+	// abandoned before GC deletes it (1h if zero, never if negative).
+	OrphanEphemeralGrace time.Duration
+	Metrics              *Metrics
+	Log                  logr.Logger
+	Now                  func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
 
-	volLock stripedMutex
+	// IndexTTL bounds how stale the in-memory volume/snapshot name index
+	// may be (DefaultIndexTTL when zero).
+	IndexTTL time.Duration
+	// ProbeCephSnapshots overrides CephFS detection for .snap listing
+	// (tests).
+	ProbeCephSnapshots func(Pool) bool
+
+	volLock   stripedMutex
+	indexOnce sync.Once
+	volIdx    *nameIndex
+	snapIdx   *nameIndex
 }
 
 func snapLockKey(sid SnapshotID) string { return "snap:" + sid.String() }
@@ -377,7 +396,7 @@ func (c *ControllerServer) inUse(p Pool, name string) (volumeUse, error) {
 	if err != nil {
 		return volumeUse{}, err
 	}
-	if l != nil && l.Fresh(c.now(), c.leaseTTL()) {
+	if leaseAlive(p.Path, l, c.now(), c.leaseTTL(), nil) {
 		return volumeUse{why: "leased by node " + l.Node, writer: true}, nil
 	}
 	if held {
@@ -575,6 +594,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		FSType:         params.FSType,
 		VolumeMode:     params.VolumeMode,
 		Encrypted:      params.Encrypted,
+		Context:        params.Context(),
 	}
 	if resp, found, err := c.checkExistingVolume(id, pool, params, req, meta); err != nil || found {
 		return resp, err
@@ -583,7 +603,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, err
 	}
 
-	createdDir, err := ensureVolumeDir(dir)
+	createdDir, err := ensureVolumeDir(dir, params.ReadOnlyMode == ReadOnlyRaw)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -592,7 +612,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			_ = os.RemoveAll(dir)
 		}
 	}
-	img := imagePath(pool, id.Name)
+	img := filepath.Join(dir, ImageName)
 	if err := ensurePoolPathSafe(pool.Path, img); err != nil {
 		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
@@ -607,19 +627,44 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	meta.CapacityBytes = st.Size()
-	if err := writeJSON(volumeMetaPath(pool, id.Name), meta); err != nil {
+	if params.ReadOnlyMode == ReadOnlyRaw {
+		// Raw readers are unprivileged and read disk.img directly.
+		if err := os.Chmod(img, 0o644); err != nil {
+			cleanupOnErr()
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	if err := writeJSON(filepath.Join(dir, VolumeMetaName), meta); err != nil {
 		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	c.volumeIndex().add(pool.Name, id.Name)
 	log.Info("Created volume", "bytes", meta.CapacityBytes, "fsType", meta.FSType, "volumeMode", meta.VolumeMode,
 		"encrypted", meta.Encrypted, "sourceSnapshot", meta.SourceSnapshot, "sourceVolume", meta.SourceVolume, "copyMethod", meta.CopyMethod)
 	return c.volumeResponse(id, pool, params, req.GetVolumeContentSource())
 }
 
-func ensureVolumeDir(dir string) (created bool, err error) {
+// ensureVolumeDir creates a volume directory. Volume directories are private
+// (0700) except for readOnlyMode=raw volumes, whose directory is bind-mounted
+// into unprivileged readers and therefore world-traversable (0755).
+func ensureVolumeDir(dir string, raw bool) (created bool, err error) {
 	if _, statErr := os.Lstat(dir); errors.Is(statErr, os.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
+		if err := mkdirShardParents(dir); err != nil {
 			return false, err
+		}
+		mode := os.FileMode(0o700)
+		if raw {
+			mode = 0o755
+		}
+		if err := os.Mkdir(dir, mode); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		// Mkdir is subject to the umask; set the intended mode exactly.
+		if err := os.Chmod(dir, mode); err != nil {
+			return true, err
 		}
 		return true, nil
 	} else if statErr != nil {
@@ -883,6 +928,7 @@ func (c *ControllerServer) DeleteVolume(_ context.Context, req *csi.DeleteVolume
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	c.volumeIndex().remove(pool.Name, id.Name)
 	c.Log.Info("Deleted volume", "volumeID", id.String())
 	return &csi.DeleteVolumeResponse{}, nil
 }
@@ -1026,67 +1072,79 @@ func (c *ControllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 }
 
 // ListVolumes returns deterministic sorted volumes across all usable pools
-// along with published node IDs and volume condition.
+// ListVolumes lists volumes in volume ID order with keyset pagination: the
+// next_token is the last returned volume ID and a page starts after it, so
+// tokens stay valid while volumes are created and deleted. Only the returned
+// page is read from the pools; the name set comes from the in-memory index.
 func (c *ControllerServer) ListVolumes(_ context.Context, req *csi.ListVolumesRequest) (*csi.ListVolumesResponse, error) {
 	if req.GetMaxEntries() < 0 {
 		return nil, status.Error(codes.InvalidArgument, errMsgNegativeMaxEntries)
 	}
-	var all []*csi.ListVolumesResponse_Entry
-	for _, poolName := range c.sortedPoolNames() {
-		p := c.Pools[poolName]
-		if CheckPool(p, c.AllowUnsharedPools) != nil {
-			continue
+	token := req.GetStartingToken()
+	if token != "" {
+		if _, err := ParseVolumeID(token); err != nil {
+			return nil, status.Errorf(codes.Aborted, "invalid starting_token %q", token)
 		}
-		entries, err := c.collectPoolVolumes(p)
+	}
+	limit := int(req.GetMaxEntries())
+	pools := c.usablePools()
+	var entries []*csi.ListVolumesResponse_Entry
+	for {
+		want := 0
+		if limit > 0 {
+			want = limit - len(entries)
+		}
+		refs, more, err := c.volumeIndex().page(pools, func(pool string) string { return pool + "/" }, token, want, c.now(), nil)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		all = append(all, entries...)
+		for _, r := range refs {
+			token = VolumeID{Pool: r.Pool.Name, Name: r.Name}.String()
+			if e := c.buildVolumeEntry(r.Pool, r.Name); e != nil {
+				entries = append(entries, e)
+			} else {
+				// Vanished or still being created: drop it from the index
+				// until the next rescan finds it complete.
+				c.volumeIndex().remove(r.Pool.Name, r.Name)
+			}
+		}
+		if !more {
+			return &csi.ListVolumesResponse{Entries: entries}, nil
+		}
+		if limit > 0 && len(entries) >= limit {
+			return &csi.ListVolumesResponse{Entries: entries, NextToken: token}, nil
+		}
 	}
-	slices.SortFunc(all, func(a, b *csi.ListVolumesResponse_Entry) int {
-		return strings.Compare(a.GetVolume().GetVolumeId(), b.GetVolume().GetVolumeId())
-	})
-	page, nextToken, err := paginateSlice(all, func(e *csi.ListVolumesResponse_Entry) string {
-		return e.GetVolume().GetVolumeId()
-	}, req.GetStartingToken(), req.GetMaxEntries())
-	if err != nil {
-		return nil, err
-	}
-	return &csi.ListVolumesResponse{Entries: page, NextToken: nextToken}, nil
 }
 
-func (c *ControllerServer) collectPoolVolumes(p Pool) ([]*csi.ListVolumesResponse_Entry, error) {
-	cleanRoot := filepath.Clean(p.Path)
-	st, err := os.Lstat(cleanRoot)
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-		return nil, fmt.Errorf("pool %s path %s is not a valid directory", p.Name, p.Path)
-	}
-	dirEntries, err := os.ReadDir(cleanRoot)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*csi.ListVolumesResponse_Entry, 0, len(dirEntries))
-	for _, de := range dirEntries {
-		name := de.Name()
-		if name == SnapshotsDir || name == EphemeralDir || strings.HasPrefix(name, ".") {
+// usablePools returns the pools ordered by ID prefix (name + "/"), skipping
+// pools whose shared filesystem is missing.
+func (c *ControllerServer) usablePools() []Pool {
+	out := make([]Pool, 0, len(c.Pools))
+	for _, name := range c.sortedPoolNames() {
+		p := c.Pools[name]
+		if CheckPool(p, c.AllowUnsharedPools) != nil {
 			continue
 		}
-		if ValidateName(name) != nil || de.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		dir := volumeDir(p, name)
-		vst, lErr := os.Lstat(dir)
-		if lErr != nil || vst.Mode()&os.ModeSymlink != 0 || !vst.IsDir() {
-			continue
-		}
-		if entry := c.buildVolumeEntry(p, name); entry != nil {
-			out = append(out, entry)
-		}
+		out = append(out, p)
 	}
-	return out, nil
+	slices.SortFunc(out, func(a, b Pool) int { return strings.Compare(a.Name+"/", b.Name+"/") })
+	return out
+}
+
+func (c *ControllerServer) volumeIndex() *nameIndex {
+	c.indexOnce.Do(c.initIndexes)
+	return c.volIdx
+}
+
+func (c *ControllerServer) snapshotIndex() *nameIndex {
+	c.indexOnce.Do(c.initIndexes)
+	return c.snapIdx
+}
+
+func (c *ControllerServer) initIndexes() {
+	c.volIdx = newNameIndex(VolumesDir, c.IndexTTL)
+	c.snapIdx = newNameIndex(ShardSnapshotsDir, c.IndexTTL)
 }
 
 func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolumesResponse_Entry {
@@ -1120,7 +1178,7 @@ func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolume
 	}
 
 	var published []string
-	if l, lErr := readLease(leasePath(p, name)); lErr == nil && l != nil && l.Fresh(c.now(), c.leaseTTL()) && l.Node != "" {
+	if l, lErr := readLease(leasePath(p, name)); lErr == nil && l != nil && l.Node != "" && leaseAlive(p.Path, l, c.now(), c.leaseTTL(), nil) {
 		published = []string{l.Node}
 	}
 	vol := &csi.Volume{
@@ -1144,6 +1202,9 @@ func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolume
 }
 
 func volumeContextFromMeta(p Pool, meta volumeMeta) map[string]string {
+	if len(meta.Context) > 0 {
+		return maps.Clone(meta.Context)
+	}
 	vp := VolumeParams{
 		Pool:          p.Name,
 		DirectIO:      loopdev.DirectIORequired,
@@ -1234,6 +1295,7 @@ func (c *ControllerServer) ControllerModifyVolume(_ context.Context, req *csi.Co
 	if err := writeVolumeAttrs(attrsPath, attrs); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	c.notifyAttrsChanged(pool, id.Name)
 	c.Log.Info("Modified volume attributes", "volumeID", id.String())
 	return &csi.ControllerModifyVolumeResponse{}, nil
 }
@@ -1369,7 +1431,7 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 	}
 	log := c.Log.WithValues("sourceVolumeID", vid.String(), "snapshot", name, "strategy", sp.Strategy)
 
-	sdir := filepath.Join(pool.Path, SnapshotsDir, name)
+	sdir := fileSnapshotDir(pool, name)
 	if err := ensurePoolPathSafe(pool.Path, sdir); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -1394,7 +1456,10 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 	if err := c.checkPoolReserve(pool); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(sdir, 0o750); err != nil {
+	if err := mkdirShardParents(sdir); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := os.Mkdir(sdir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	snapImg := filepath.Join(sdir, ImageName)
@@ -1414,6 +1479,7 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	c.Metrics.ObserveSnapshot(string(method), use.writer, snapResultSuccess, time.Since(start))
+	c.snapshotIndex().add(pool.Name, name)
 	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", use.writer, "frozen", frozen)
 	return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
 }
@@ -1500,7 +1566,7 @@ func (c *ControllerServer) DeleteSnapshot(_ context.Context, req *csi.DeleteSnap
 	} else {
 		tok := c.volLock.lock(snapLockKey(sid))
 		defer c.volLock.unlock(tok)
-		sdir := filepath.Join(pool.Path, SnapshotsDir, sid.Name)
+		sdir := fileSnapshotDir(pool, sid.Name)
 		if err := ensurePoolPathSafe(pool.Path, sdir); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -1508,203 +1574,217 @@ func (c *ControllerServer) DeleteSnapshot(_ context.Context, req *csi.DeleteSnap
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
+	if sid.Kind == SnapshotFile {
+		c.snapshotIndex().remove(pool.Name, sid.Name)
+	}
 	c.Log.Info("Deleted snapshot", "snapshotID", sid.String())
 	return &csi.DeleteSnapshotResponse{}, nil
 }
 
-// ListSnapshots lists file and CephFS snapshots deterministically with
-// optional snapshot/source-volume filtering and token pagination.
+// ListSnapshots lists file and CephFS snapshots in snapshot ID order with
+// keyset pagination (next_token = last returned snapshot ID). A snapshot_id
+// filter is a direct lookup; a source_volume_id filter only inspects that
+// volume's CephFS snapshots and uses the cached source of file snapshots.
 func (c *ControllerServer) ListSnapshots(_ context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
 	if req.GetMaxEntries() < 0 {
 		return nil, status.Error(codes.InvalidArgument, errMsgNegativeMaxEntries)
 	}
-	filterSnapID := req.GetSnapshotId()
-	filterSourceVolID := req.GetSourceVolumeId()
-
-	var all []*csi.Snapshot
-	for _, poolName := range c.sortedPoolNames() {
-		p := c.Pools[poolName]
-		if CheckPool(p, c.AllowUnsharedPools) != nil {
-			continue
+	if id := req.GetSnapshotId(); id != "" {
+		s := c.lookupSnapshot(id)
+		if s == nil || (req.GetSourceVolumeId() != "" && s.GetSourceVolumeId() != req.GetSourceVolumeId()) {
+			return &csi.ListSnapshotsResponse{}, nil
 		}
-		fileSnaps, err := collectPoolFileSnapshots(p)
+		return &csi.ListSnapshotsResponse{Entries: []*csi.ListSnapshotsResponse_Entry{{Snapshot: s}}}, nil
+	}
+	token := req.GetStartingToken()
+	if token != "" {
+		if _, err := ParseSnapshotID(token); err != nil {
+			return nil, status.Errorf(codes.Aborted, "invalid starting_token %q", token)
+		}
+	}
+	srcFilter := req.GetSourceVolumeId()
+	var srcVID VolumeID
+	if srcFilter != "" {
+		v, err := ParseVolumeID(srcFilter)
 		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return &csi.ListSnapshotsResponse{}, nil
 		}
-		cephSnaps, err := collectPoolCephSnapshots(p)
-		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		all = append(all, fileSnaps...)
-		all = append(all, cephSnaps...)
+		srcVID = v
 	}
-
-	filtered := make([]*csi.Snapshot, 0, len(all))
-	for _, s := range all {
-		if filterSnapID != "" && s.GetSnapshotId() != filterSnapID {
-			continue
-		}
-		if filterSourceVolID != "" && s.GetSourceVolumeId() != filterSourceVolID {
-			continue
-		}
-		filtered = append(filtered, s)
-	}
-	slices.SortFunc(filtered, func(a, b *csi.Snapshot) int {
-		return strings.Compare(a.GetSnapshotId(), b.GetSnapshotId())
-	})
-
-	page, nextToken, err := paginateSlice(filtered, func(s *csi.Snapshot) string {
-		return s.GetSnapshotId()
-	}, req.GetStartingToken(), req.GetMaxEntries())
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]*csi.ListSnapshotsResponse_Entry, 0, len(page))
-	for _, s := range page {
-		entries = append(entries, &csi.ListSnapshotsResponse_Entry{Snapshot: s})
-	}
-	return &csi.ListSnapshotsResponse{Entries: entries, NextToken: nextToken}, nil
-}
-
-func collectPoolFileSnapshots(p Pool) ([]*csi.Snapshot, error) {
-	snapsRoot := filepath.Join(p.Path, SnapshotsDir)
-	st, err := os.Lstat(snapsRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(snapsRoot)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*csi.Snapshot, 0, len(entries))
-	for _, de := range entries {
-		name := de.Name()
-		if strings.HasPrefix(name, ".") || ValidateName(name) != nil || de.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		sdir := filepath.Join(snapsRoot, name)
-		if ensurePoolPathSafe(p.Path, sdir) != nil {
-			continue
-		}
-		sst, lErr := os.Lstat(sdir)
-		if lErr != nil || sst.Mode()&os.ModeSymlink != 0 || !sst.IsDir() {
-			continue
-		}
-		metaPath := filepath.Join(sdir, SnapshotMetaName)
-		m, mErr := readJSON[snapshotMeta](metaPath)
-		if mErr != nil {
-			continue
-		}
-		snapImg := filepath.Join(sdir, ImageName)
-		ready := false
-		if ensurePoolPathSafe(p.Path, snapImg) == nil {
-			if ist, iErr := os.Lstat(snapImg); iErr == nil && ist.Mode().IsRegular() {
-				ready = true
-			}
-		}
-		sid := SnapshotID{Pool: p.Name, Kind: SnapshotFile, Name: name}
-		out = append(out, &csi.Snapshot{
-			SnapshotId:     sid.String(),
-			SourceVolumeId: m.SourceVolume,
-			SizeBytes:      m.SizeBytes,
-			CreationTime:   timestamppb.New(m.Created),
-			ReadyToUse:     ready,
-		})
-	}
-	return out, nil
-}
-
-func collectPoolCephSnapshots(p Pool) ([]*csi.Snapshot, error) {
-	dirEntries, err := os.ReadDir(p.Path)
-	if err != nil {
-		return nil, err
-	}
+	limit := int(req.GetMaxEntries())
 	var out []*csi.Snapshot
-	for _, de := range dirEntries {
-		volName := de.Name()
-		if volName == SnapshotsDir || volName == EphemeralDir || strings.HasPrefix(volName, ".") ||
-			ValidateName(volName) != nil || de.Type()&os.ModeSymlink != 0 {
+	full := func() bool { return limit > 0 && len(out) >= limit }
+	ix := c.snapshotIndex()
+	for _, p := range c.usablePools() {
+		if srcFilter != "" && p.Name != srcVID.Pool {
 			continue
 		}
-		vdir := volumeDir(p, volName)
-		if ensurePoolPathSafe(p.Path, vdir) != nil {
-			continue
-		}
-		vst, lErr := os.Lstat(vdir)
-		if lErr != nil || vst.Mode()&os.ModeSymlink != 0 || !vst.IsDir() {
-			continue
-		}
-		snapRoot := filepath.Join(vdir, CephSnapDir)
-		rst, rErr := os.Lstat(snapRoot)
-		if rErr != nil || rst.Mode()&os.ModeSymlink != 0 || !rst.IsDir() {
-			continue
-		}
-		for _, snapName := range cephSnapshots(vdir) {
-			if strings.HasPrefix(snapName, ".") || ValidateName(snapName) != nil {
-				continue
+		pools := []Pool{p}
+		prefix := func(pool string) string { return pool + "/" + string(SnapshotFile) + "/" }
+		var keep func(Pool, string) bool
+		if srcFilter != "" {
+			keep = func(p Pool, name string) bool {
+				src, ok := ix.sourceLocked(p.Name, name, func() (string, bool) {
+					m, err := readJSON[snapshotMeta](filepath.Join(fileSnapshotDir(p, name), SnapshotMetaName))
+					return m.SourceVolume, err == nil
+				})
+				return ok && src == srcFilter
 			}
-			snapImg := filepath.Join(snapRoot, snapName, ImageName)
-			if ensurePoolPathSafe(p.Path, snapImg) != nil {
-				continue
-			}
-			ist, iErr := os.Lstat(snapImg)
-			if iErr != nil || !ist.Mode().IsRegular() {
-				continue
-			}
-			sid := SnapshotID{Pool: p.Name, Kind: SnapshotCephDir, Volume: volName, Name: snapName}
-			vid := VolumeID{Pool: p.Name, Name: volName}
-			out = append(out, &csi.Snapshot{
-				SnapshotId:     sid.String(),
-				SourceVolumeId: vid.String(),
-				SizeBytes:      ist.Size(),
-				CreationTime:   timestamppb.New(ist.ModTime()),
-				ReadyToUse:     true,
-			})
 		}
-	}
-	return out, nil
-}
-
-func paginateSlice[T any](items []T, idFn func(T) string, startingToken string, maxEntries int32) ([]T, string, error) {
-	startIdx := 0
-	if startingToken != "" {
-		if idx, err := strconv.Atoi(startingToken); err == nil {
-			if idx < 0 || idx > len(items) {
-				return nil, "", status.Errorf(codes.Aborted, "starting_token %q is out of range", startingToken)
+		// File snapshots ("<pool>/snap/...") sort before CephFS snapshots
+		// ("<pool>/snapdir/...") of the same pool.
+		for !full() {
+			want := 0
+			if limit > 0 {
+				want = limit - len(out)
 			}
-			startIdx = idx
-		} else {
-			found := -1
-			for i, item := range items {
-				if idFn(item) == startingToken {
-					found = i
-					break
+			refs, more, err := ix.page(pools, prefix, token, want, c.now(), keep)
+			if err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+			for _, r := range refs {
+				token = SnapshotID{Pool: p.Name, Kind: SnapshotFile, Name: r.Name}.String()
+				if snap := fileSnapshotEntry(p, r.Name); snap != nil {
+					out = append(out, snap)
+				} else {
+					ix.remove(p.Name, r.Name)
 				}
 			}
-			if found < 0 {
-				return nil, "", status.Errorf(codes.Aborted, "invalid starting_token %q", startingToken)
+			if !more {
+				break
 			}
-			startIdx = found + 1
+		}
+		if full() {
+			return snapshotsPage(out, token, true)
+		}
+		for _, snap := range c.cephSnapshotsOf(p, srcVID, srcFilter != "") {
+			if token != "" && snap.GetSnapshotId() <= token {
+				continue
+			}
+			if full() {
+				return snapshotsPage(out, token, true)
+			}
+			out = append(out, snap)
+			token = snap.GetSnapshotId()
 		}
 	}
-	if startIdx >= len(items) {
-		return nil, "", nil
+	return snapshotsPage(out, "", false)
+}
+
+func snapshotsPage(snaps []*csi.Snapshot, token string, more bool) (*csi.ListSnapshotsResponse, error) {
+	entries := make([]*csi.ListSnapshotsResponse_Entry, 0, len(snaps))
+	for _, s := range snaps {
+		entries = append(entries, &csi.ListSnapshotsResponse_Entry{Snapshot: s})
 	}
-	end := len(items)
-	if maxEntries > 0 {
-		end = min(startIdx+int(maxEntries), len(items))
+	resp := &csi.ListSnapshotsResponse{Entries: entries}
+	if more && len(snaps) > 0 {
+		resp.NextToken = snaps[len(snaps)-1].GetSnapshotId()
 	}
-	var nextToken string
-	if end < len(items) {
-		nextToken = strconv.Itoa(end)
+	return resp, nil
+}
+
+// lookupSnapshot returns one snapshot by ID, or nil.
+func (c *ControllerServer) lookupSnapshot(raw string) *csi.Snapshot {
+	sid, err := ParseSnapshotID(raw)
+	if err != nil {
+		return nil
 	}
-	return items[startIdx:end], nextToken, nil
+	p, ok := c.Pools[sid.Pool]
+	if !ok || CheckPool(p, c.AllowUnsharedPools) != nil {
+		return nil
+	}
+	if sid.Kind == SnapshotFile {
+		return fileSnapshotEntry(p, sid.Name)
+	}
+	return cephSnapshotEntry(p, sid.Volume, sid.Name)
+}
+
+func fileSnapshotEntry(p Pool, name string) *csi.Snapshot {
+	sdir := fileSnapshotDir(p, name)
+	if ensurePoolPathSafe(p.Path, sdir) != nil {
+		return nil
+	}
+	m, err := readJSON[snapshotMeta](filepath.Join(sdir, SnapshotMetaName))
+	if err != nil {
+		return nil
+	}
+	ready := false
+	if ist, iErr := os.Lstat(filepath.Join(sdir, ImageName)); iErr == nil && ist.Mode().IsRegular() {
+		ready = true
+	}
+	return &csi.Snapshot{
+		SnapshotId:     SnapshotID{Pool: p.Name, Kind: SnapshotFile, Name: name}.String(),
+		SourceVolumeId: m.SourceVolume,
+		SizeBytes:      m.SizeBytes,
+		CreationTime:   timestamppb.New(m.Created),
+		ReadyToUse:     ready,
+	}
+}
+
+func cephSnapshotEntry(p Pool, volName, snapName string) *csi.Snapshot {
+	if ValidateName(volName) != nil || ValidateName(snapName) != nil {
+		return nil
+	}
+	snapImg := filepath.Join(volumeDir(p, volName), CephSnapDir, snapName, ImageName)
+	if ensurePoolPathSafe(p.Path, snapImg) != nil {
+		return nil
+	}
+	ist, err := os.Lstat(snapImg)
+	if err != nil || !ist.Mode().IsRegular() {
+		return nil
+	}
+	return &csi.Snapshot{
+		SnapshotId:     SnapshotID{Pool: p.Name, Kind: SnapshotCephDir, Volume: volName, Name: snapName}.String(),
+		SourceVolumeId: VolumeID{Pool: p.Name, Name: volName}.String(),
+		SizeBytes:      ist.Size(),
+		CreationTime:   timestamppb.New(ist.ModTime()),
+		ReadyToUse:     true,
+	}
+}
+
+// isCephFSPool reports whether the pool is on CephFS, the only filesystem
+// with .snap snapshot directories. Other pools skip the per-volume probe.
+func isCephFSPool(p Pool) bool {
+	magic, err := fsMagic(p.Path)
+	return err == nil && magic == cephSuperMagic
+}
+
+// cephSnapshotsOf lists a CephFS pool's volume snapshots in ID order,
+// restricted to one volume when only is set.
+func (c *ControllerServer) cephSnapshotsOf(p Pool, vid VolumeID, only bool) []*csi.Snapshot {
+	if !c.probeCephSnapshots(p) {
+		return nil
+	}
+	var vols []string
+	if only {
+		vols = []string{vid.Name}
+	} else {
+		refs, _, err := c.volumeIndex().page([]Pool{p}, func(pool string) string { return pool + "/" }, "", 0, c.now(), nil)
+		if err != nil {
+			return nil
+		}
+		for _, r := range refs {
+			vols = append(vols, r.Name)
+		}
+	}
+	var out []*csi.Snapshot
+	for _, vol := range vols {
+		names := cephSnapshots(volumeDir(p, vol))
+		slices.Sort(names)
+		for _, n := range names {
+			if s := cephSnapshotEntry(p, vol, n); s != nil {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (c *ControllerServer) probeCephSnapshots(p Pool) bool {
+	if c.ProbeCephSnapshots != nil {
+		return c.ProbeCephSnapshots(p)
+	}
+	return isCephFSPool(p)
 }
 
 // StartGC periodically cleans stale temporary image/metadata files across usable
@@ -1738,14 +1818,44 @@ func (c *ControllerServer) runGCPass() {
 		if CheckPool(p, c.AllowUnsharedPools) != nil {
 			continue
 		}
-		n, err := CleanPoolTempFiles(p, minAge, now, nil)
-		if n > 0 {
-			c.Metrics.AddOrphansCleaned(n)
-			c.Log.Info("Cleaned orphaned temporary files", "pool", p.Name, "count", n)
-		}
-		if err != nil {
-			c.Log.Error(err, "Orphan temporary file cleanup failed", "pool", p.Name)
-		}
+		c.gcPool(p, minAge, now)
+	}
+}
+
+// gcPool runs one GC pass over a pool if this replica wins its .gc.lock.
+func (c *ControllerServer) gcPool(p Pool, minAge time.Duration, now time.Time) {
+	release, ok, err := tryGCLeader(filepath.Clean(p.Path))
+	if err != nil {
+		c.Log.Error(err, "Failed to take the pool GC lock", "pool", p.Name)
+		return
+	}
+	if !ok {
+		c.Log.V(1).Info("Another controller replica holds the pool GC lock; skipping", "pool", p.Name)
+		return
+	}
+	defer release()
+	n, err := CleanPoolTempFiles(p, minAge, now, nil)
+	if n > 0 {
+		c.Metrics.AddOrphansCleaned(n)
+		c.Log.Info("Cleaned orphaned temporary files", "pool", p.Name, "count", n)
+	}
+	if err != nil {
+		c.Log.Error(err, "Orphan temporary file cleanup failed", "pool", p.Name)
+	}
+	grace := c.OrphanEphemeralGrace
+	if grace == 0 {
+		grace = orphanEphemeralGrace
+	}
+	if grace < 0 {
+		return
+	}
+	n, err = CleanOrphanEphemeral(p, grace, now)
+	if n > 0 {
+		c.Metrics.AddOrphanEphemeralDeleted(n)
+		c.Log.Info("Deleted orphaned ephemeral volumes", "pool", p.Name, "count", n)
+	}
+	if err != nil {
+		c.Log.Error(err, "Orphan ephemeral volume cleanup failed", "pool", p.Name)
 	}
 }
 

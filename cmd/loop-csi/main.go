@@ -86,6 +86,7 @@ type runConfig struct {
 	overprovisionRatio    float64
 	orphanCleanupInterval time.Duration
 	orphanMinAge          time.Duration
+	orphanEphemeralGrace  time.Duration
 	maxConcurrentTrims    int
 	cgroupRoot            string
 }
@@ -167,6 +168,12 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 		"Interval for controller background orphan temp file cleanup (0 disables).")
 	flag.DurationVar(&cfg.orphanMinAge, "orphan-min-age", time.Hour,
 		"Minimum age before an orphan temporary file is removed by garbage collection.")
+	flag.DurationVar(&cfg.orphanEphemeralGrace, "orphan-ephemeral-grace", time.Hour,
+		"How long a CSI ephemeral volume must look abandoned (no lock, stale lease and node lease) "+
+			"before controller garbage collection deletes it (negative disables).")
+	flag.DurationVar(&node.LegacyFreezeWindow, "legacy-freeze-window", driver.DefaultLegacyFreezeWindow,
+		"How long after start a node also polls v0.x per-volume freeze.req files, "+
+			"for live snapshots by a not yet upgraded controller (negative disables).")
 	flag.IntVar(&cfg.maxConcurrentTrims, "max-concurrent-trims", 2,
 		"Maximum concurrent periodic FITRIM operations on a node.")
 	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
@@ -213,7 +220,7 @@ func runInspect(args []string) error {
 			if driver.CheckPool(p, allowLocal) != nil {
 				continue
 			}
-			removed, cleanErr := driver.CleanPoolTempFiles(p, minAge, now, nil)
+			removed, cleanErr := driver.CleanPoolTempFilesDeep(p, minAge, now, nil)
 			if cleanErr != nil {
 				return fmt.Errorf("clean temp files in pool %s: %w", p.Name, cleanErr)
 			}
@@ -322,6 +329,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 			OverprovisionRatio:    cfg.overprovisionRatio,
 			OrphanCleanupInterval: cfg.orphanCleanupInterval,
 			OrphanMinAge:          cfg.orphanMinAge,
+			OrphanEphemeralGrace:  cfg.orphanEphemeralGrace,
 			EnableTopology:        cfg.enableTopology,
 			Metrics:               metrics,
 			Log:                   log.WithName("controller"),

@@ -63,6 +63,7 @@ type Metrics struct {
 	freezeOps          *prometheus.CounterVec
 	freezeDuration     prometheus.Histogram
 	orphansCleaned     prometheus.Counter
+	orphanEphemeral    prometheus.Counter
 }
 
 // NewMetrics creates a Metrics instance backed by its own isolated Prometheus
@@ -127,6 +128,10 @@ func NewMetrics() *Metrics {
 			Name: "loop_csi_orphan_files_cleaned_total",
 			Help: "Total number of orphaned temporary files cleaned by garbage collection.",
 		}),
+		orphanEphemeral: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "loop_csi_gc_orphan_ephemeral_deleted_total",
+			Help: "Total number of orphaned CSI ephemeral volume directories deleted by garbage collection.",
+		}),
 	}
 	reg.MustRegister(
 		m.rpcRequests,
@@ -142,6 +147,7 @@ func NewMetrics() *Metrics {
 		m.freezeOps,
 		m.freezeDuration,
 		m.orphansCleaned,
+		m.orphanEphemeral,
 	)
 	return m
 }
@@ -221,6 +227,14 @@ func (m *Metrics) AddOrphansCleaned(n int) {
 		return
 	}
 	m.orphansCleaned.Add(float64(n))
+}
+
+// AddOrphanEphemeralDeleted adds n deleted orphan ephemeral volumes.
+func (m *Metrics) AddOrphanEphemeralDeleted(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.orphanEphemeral.Add(float64(n))
 }
 
 // PoolMetricSample describes the point-in-time capacity and usability of one pool.

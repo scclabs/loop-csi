@@ -57,13 +57,13 @@ const (
 	LeaseName = "disk.img.lease"
 	// VolumeMetaName records how a volume was created.
 	VolumeMetaName = "volume.json"
-	// SnapshotsDir holds file snapshots inside a pool.
+	// SnapshotsDir holds file snapshots of v0.x pools (see layout.go).
 	SnapshotsDir = ".snapshots"
 	// SnapshotMetaName records the source of a file snapshot.
 	SnapshotMetaName = "meta.json"
 	// CephSnapDir is the CephFS virtual snapshot directory.
 	CephSnapDir = ".snap"
-	// EphemeralDir holds CSI ephemeral volumes inside a pool.
+	// EphemeralDir holds CSI ephemeral volumes of v0.x pools (see layout.go).
 	EphemeralDir = ".ephemeral"
 	// AttrsFileName records mutable volume attributes inside a volume directory.
 	AttrsFileName = "attrs.json"
@@ -315,20 +315,6 @@ func ParseSnapshotID(raw string) (SnapshotID, error) {
 		}
 	}
 	return SnapshotID{}, fmt.Errorf("snapshot id %q is not <pool>/snap/<name> or <pool>/snapdir/<volume>/<name>", raw)
-}
-
-// Paths of a volume inside its pool.
-func volumeDir(p Pool, name string) string      { return filepath.Join(p.Path, name) }
-func imagePath(p Pool, name string) string      { return filepath.Join(p.Path, name, ImageName) }
-func leasePath(p Pool, name string) string      { return filepath.Join(p.Path, name, LeaseName) }
-func volumeMetaPath(p Pool, name string) string { return filepath.Join(p.Path, name, VolumeMetaName) }
-
-// snapshotImagePath is where a snapshot's image can be read.
-func snapshotImagePath(p Pool, id SnapshotID) string {
-	if id.Kind == SnapshotCephDir {
-		return filepath.Join(p.Path, id.Volume, CephSnapDir, id.Name, ImageName)
-	}
-	return filepath.Join(p.Path, SnapshotsDir, id.Name, ImageName)
 }
 
 // RoundSize turns a CSI capacity range into an image size: at least

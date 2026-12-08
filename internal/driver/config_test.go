@@ -169,14 +169,29 @@ func TestLease(t *testing.T) {
 	if err != nil || l.Node != "a" {
 		t.Fatalf("readLease = %+v, %v", l, err)
 	}
-	if !l.ForeignAndFresh("b", now.Add(10*time.Second), 45*time.Second) {
-		t.Error("fresh foreign lease not detected")
+	if !leaseAlive(dir, l, now.Add(10*time.Second), 45*time.Second, nil) {
+		t.Error("fresh lease not alive")
 	}
-	if l.ForeignAndFresh("b", now.Add(time.Minute), 45*time.Second) {
-		t.Error("stale lease treated as fresh")
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+		t.Error("stale lease without node lease treated as alive")
 	}
-	if l.ForeignAndFresh("a", now, 45*time.Second) {
-		t.Error("own lease treated as foreign")
+	// A stale claim stays alive while its holder renews the node lease.
+	if err := writeNodeLease(dir, &NodeLease{Node: "a", Heartbeat: now.Add(50 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if !leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+		t.Error("claim with fresh node lease not alive")
+	}
+	if leaseAlive(dir, l, now.Add(2*time.Minute), 45*time.Second, nil) {
+		t.Error("claim with stale node lease treated as alive")
+	}
+	// A reboot of the holder voids its claims.
+	l.BootID = "boot-1"
+	if err := writeNodeLease(dir, &NodeLease{Node: "a", BootID: "boot-2", Heartbeat: now.Add(50 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+		t.Error("claim from a previous boot treated as alive")
 	}
 	if err := removeLease(p, "b"); err != nil {
 		t.Fatal(err)
@@ -189,6 +204,9 @@ func TestLease(t *testing.T) {
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Error("own lease not removed")
+	}
+	if err := os.RemoveAll(nodesDir(dir)); err != nil {
+		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {

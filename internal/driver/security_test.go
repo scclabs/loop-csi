@@ -80,6 +80,9 @@ func TestSecuritySymlinkAttacksBlocked(t *testing.T) {
 
 	// 1. Symlinked volume directory inside pool.
 	symVolDir := volumeDir(e.pool, "sym-dir")
+	if err := mkdirShardParents(symVolDir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outsideDir, symVolDir); err != nil {
 		t.Fatal(err)
 	}

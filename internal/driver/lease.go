@@ -50,17 +50,6 @@ func (l *Lease) Fresh(now time.Time, ttl time.Duration) bool {
 	return now.Sub(l.Heartbeat) < ttl
 }
 
-// ForeignAndFresh reports whether the lease belongs to a live holder on
-// another node. A lease written by this node, whether by an earlier plugin
-// process or before a reboot, is never foreign: the OFD lock already proved
-// nobody else holds the image.
-func (l *Lease) ForeignAndFresh(node string, now time.Time, ttl time.Duration) bool {
-	if l == nil || l.Node == node {
-		return false
-	}
-	return l.Fresh(now, ttl)
-}
-
 // readLease returns nil without error when there is no lease.
 func readLease(path string) (*Lease, error) {
 	b, err := readFileNoFollow(path)

@@ -999,7 +999,7 @@ func TestNodeInlineEphemeralLifecycle(t *testing.T) {
 		t.Fatalf("publish ephemeral fs: %v", err)
 	}
 
-	ephDir := filepath.Join(e.pool.Path, EphemeralDir, nfEphID)
+	ephDir := ephemeralVolumeDir(e.pool, nfEphID)
 	st, err := os.Stat(filepath.Join(ephDir, ImageName))
 	if err != nil || st.Size() != 4<<30 {
 		t.Fatalf("ephemeral image = %v, %v; want 4Gi", st, err)
@@ -1032,7 +1032,7 @@ func TestNodeInlineEphemeralLifecycle(t *testing.T) {
 		t.Fatalf("publish ephemeral block: %v", err)
 	}
 	v := a.get(VolumeID{Name: sanitizeEphemeralName(weirdID)})
-	if v == nil || !v.Ephemeral || !strings.HasPrefix(v.EphemeralDir, filepath.Join(e.pool.Path, EphemeralDir)+string(filepath.Separator)) {
+	if v == nil || !v.Ephemeral || !strings.HasPrefix(v.EphemeralDir, filepath.Join(e.pool.Path, ShardEphemeralDir)+string(filepath.Separator)) {
 		t.Fatalf("unexpected ephemeral volume state: %+v", v)
 	}
 
@@ -1502,10 +1502,11 @@ func TestNodeEncryptedXFSAndLeaseFailureMetric(t *testing.T) {
 		t.Errorf("expected Crypt.Resize + xfs_growfs on encrypted xfs expand, crypt=%v runner=%v", fc.calls, e.runner.calls)
 	}
 
-	// Simulate lease renewal failure by placing a non-empty directory at the lease path.
+	// Simulate lease renewal failure by placing a non-empty directory at the
+	// node lease path.
 	v := a.get(id)
 	v.heartbeat.Load().stop()
-	lp := leasePath(e.pool, nfEncXFSVol)
+	lp := nodeLeasePath(e.pool.Path, a.NodeID)
 	_ = os.Remove(lp)
 	if err := os.MkdirAll(filepath.Join(lp, "keep"), 0o700); err != nil {
 		t.Fatal(err)
