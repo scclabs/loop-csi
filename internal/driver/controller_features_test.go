@@ -733,7 +733,7 @@ func TestControllerModifyVolume(t *testing.T) {
 	}
 
 	// Second call updates only readIopsLimit and must preserve prior fields.
-	e.now = e.now.Add(time.Minute)
+	e.advance(time.Minute)
 	_, err = e.ctrl.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
 		VolumeId: vol.GetVolumeId(),
 		MutableParameters: map[string]string{

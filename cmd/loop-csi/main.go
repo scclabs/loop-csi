@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 // loop-csi is a Kubernetes CSI driver that serves ReadWriteOnce volumes as
-// sparse ext4 images (disk.img) on a shared filesystem (GPFS, VAST NFS,
-// CephFS). One binary serves both roles:
+// sparse ext4 or XFS images (disk.img, optionally LUKS2-encrypted or exposed
+// as a raw block device) on a shared filesystem (GPFS, VAST NFS, CephFS).
+// One binary serves both roles:
 //
 //	--mode=controller  next to csi-provisioner, csi-resizer, csi-snapshotter
 //	--mode=node        in a privileged DaemonSet next to node-driver-registrar
@@ -87,6 +88,7 @@ type runConfig struct {
 	orphanCleanupInterval time.Duration
 	orphanMinAge          time.Duration
 	orphanEphemeralGrace  time.Duration
+	imageTemplates        bool
 	maxConcurrentTrims    int
 	cgroupRoot            string
 }
@@ -171,6 +173,9 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 	flag.DurationVar(&cfg.orphanEphemeralGrace, "orphan-ephemeral-grace", time.Hour,
 		"How long a CSI ephemeral volume must look abandoned (no lock, stale lease and node lease) "+
 			"before controller garbage collection deletes it (negative disables).")
+	flag.BoolVar(&cfg.imageTemplates, "image-templates", true,
+		"Format each distinct filesystem/size/mkfs-option combination once into <pool>/.templates "+
+			"and create new volumes by cloning it (reflink or sparse copy) plus a UUID change.")
 	flag.DurationVar(&node.LegacyFreezeWindow, "legacy-freeze-window", driver.DefaultLegacyFreezeWindow,
 		"How long after start a node also polls v0.x per-volume freeze.req files, "+
 			"for live snapshots by a not yet upgraded controller (negative disables).")
@@ -330,6 +335,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 			OrphanCleanupInterval: cfg.orphanCleanupInterval,
 			OrphanMinAge:          cfg.orphanMinAge,
 			OrphanEphemeralGrace:  cfg.orphanEphemeralGrace,
+			ImageTemplates:        cfg.imageTemplates,
 			EnableTopology:        cfg.enableTopology,
 			Metrics:               metrics,
 			Log:                   log.WithName("controller"),

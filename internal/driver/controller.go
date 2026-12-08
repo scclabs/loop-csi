@@ -18,9 +18,7 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"os"
@@ -106,9 +104,12 @@ type ControllerServer struct {
 	// OrphanEphemeralGrace is how long an ephemeral volume must look
 	// abandoned before GC deletes it (1h if zero, never if negative).
 	OrphanEphemeralGrace time.Duration
-	Metrics              *Metrics
-	Log                  logr.Logger
-	Now                  func() time.Time
+	// ImageTemplates formats each distinct (filesystem, size, mkfs options)
+	// once into <pool>/.templates and clones new empty volumes from it.
+	ImageTemplates bool
+	Metrics        *Metrics
+	Log            logr.Logger
+	Now            func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
@@ -197,53 +198,10 @@ func (c *ControllerServer) sortedPoolNames() []string {
 	return names
 }
 
-// validateControllerCapability checks a CSI VolumeCapability for controller
-// RPCs. Empty fsType allows "", "ext4", or "xfs" from vc.GetMount(); non-empty
-// fsType requires compatibility.
+// validateControllerCapability checks a capability for controller RPCs: an
+// empty fsType accepts any supported filesystem, a set one must match.
 func validateControllerCapability(vc *csi.VolumeCapability, fsType FSType) error {
-	if vc == nil {
-		return status.Error(codes.InvalidArgument, "volume_capability is required")
-	}
-	var expectedFS FSType
-	if fsType != "" {
-		parsed, err := ParseFSType(string(fsType))
-		if err != nil {
-			return status.Error(codes.InvalidArgument, err.Error())
-		}
-		expectedFS = parsed
-	}
-	switch {
-	case vc.GetBlock() != nil:
-	case vc.GetMount() != nil:
-		m := vc.GetMount()
-		effFS := expectedFS
-		if m.GetFsType() != "" {
-			mFS, err := ParseFSType(m.GetFsType())
-			if err != nil {
-				return status.Error(codes.InvalidArgument, err.Error())
-			}
-			if expectedFS != "" && mFS != expectedFS {
-				return status.Errorf(codes.InvalidArgument,
-					"capability fsType %q conflicts with volume fsType %q", mFS, expectedFS)
-			}
-			effFS = mFS
-		}
-		if _, err := ValidateMountFlags(string(effFS), m.GetMountFlags()); err != nil {
-			return status.Error(codes.InvalidArgument, err.Error())
-		}
-	default:
-		return status.Error(codes.InvalidArgument, "volume_capability access_type (mount or block) is required")
-	}
-	switch vc.GetAccessMode().GetMode() {
-	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
-		return nil
-	}
-	return status.Errorf(codes.InvalidArgument,
-		"access mode %s is not supported: volume has a single writer", vc.GetAccessMode().GetMode())
+	return validateVolumeCapability(vc, fsType, false)
 }
 
 type capabilitySummary struct {
@@ -688,7 +646,7 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 		}
 		meta.CopyMethod = string(method)
 	default:
-		err := createImageWithOptions(ctx, c.runner(), img, CreateImageOptions{
+		opts := CreateImageOptions{
 			StagingDir:        c.stagingFor(img),
 			Size:              size,
 			FSType:            params.FSType,
@@ -696,7 +654,19 @@ func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, 
 			BytesPerInode:     params.BytesPerInode,
 			ReservedBlocksPct: params.ReservedBlocksPct,
 			SkipFormat:        params.VolumeMode == VolModeBlock || params.Encrypted,
-		})
+		}
+		if c.ImageTemplates && !opts.SkipFormat {
+			err := c.createFromTemplate(ctx, img, opts)
+			if err == nil {
+				meta.CopyMethod = string(CopyTemplate)
+				return nil
+			}
+			if ctx.Err() != nil {
+				return mapCopyError(ctx.Err(), false)
+			}
+			c.Log.V(1).Info("Template clone failed; formatting directly", "image", img, "err", err.Error())
+		}
+		err := createImageWithOptions(ctx, c.runner(), img, opts)
 		if err != nil {
 			return status.Errorf(codes.Internal, "create image: %v", err)
 		}
@@ -1888,26 +1858,6 @@ func (c *ControllerServer) PoolMetricSamples() []PoolMetricSample {
 		samples = append(samples, sample)
 	}
 	return samples
-}
-
-func readJSON[T any](path string) (T, error) {
-	var v T
-	b, err := readFileNoFollow(path)
-	if err != nil {
-		return v, err
-	}
-	if err := json.Unmarshal(b, &v); err != nil {
-		return v, fmt.Errorf("parse %s: %w", path, err)
-	}
-	return v, nil
-}
-
-func writeJSON(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(b, '\n'))
 }
 
 // stagingFor returns the .staging directory of the pool containing path, or

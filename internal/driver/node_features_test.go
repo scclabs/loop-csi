@@ -496,6 +496,12 @@ func newNodeTestEnv(t *testing.T) *nodeTestEnv {
 
 func (e *nodeTestEnv) node(name string) (*NodeServer, *featureHost, *fakeCrypt, *fakeQoS) {
 	e.t.Helper()
+	return e.nodeWith(name, nil)
+}
+
+// nodeWith is node with a hook to adjust the configuration before Start.
+func (e *nodeTestEnv) nodeWith(name string, configure func(*NodeServer)) (*NodeServer, *featureHost, *fakeCrypt, *fakeQoS) {
+	e.t.Helper()
 	fh := newFeatureHost()
 	fc := newFakeCrypt()
 	fq := newFakeQoS()
@@ -516,6 +522,9 @@ func (e *nodeTestEnv) node(name string) (*NodeServer, *featureHost, *fakeCrypt, 
 		AllowUnsharedPools: true,
 		readDevSB:          e.runner.readDevSB,
 		readDevSz:          e.runner.readDevSz,
+	}
+	if configure != nil {
+		configure(n)
 	}
 	if err := n.Start(e.t.Context()); err != nil {
 		e.t.Fatal(err)
@@ -1276,8 +1285,7 @@ func TestNodeQoSAndAttrsLiveReload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, _, _, fq := e.node(testNodeA)
-	a.LeaseInterval = 15 * time.Millisecond
+	a, _, _, fq := e.nodeWith(testNodeA, func(n *NodeServer) { n.LeaseInterval = 15 * time.Millisecond })
 	ctx := t.Context()
 	target := filepath.Join(t.TempDir(), "qos")
 
@@ -1376,9 +1384,10 @@ func TestNodePeriodicTrimAndMetrics(t *testing.T) {
 	v1 := e.createDisk("pvc-trim-1", CreateImageOptions{FSType: FSTypeExt4, MMP: true})
 	v2 := e.createDisk("pvc-trim-2", CreateImageOptions{FSType: FSTypeExt4, MMP: true})
 
-	a, ha, _, _ := e.node(testNodeA)
-	a.LeaseInterval = 20 * time.Millisecond
-	a.FreezePollInterval = 10 * time.Millisecond
+	a, ha, _, _ := e.nodeWith(testNodeA, func(n *NodeServer) {
+		n.LeaseInterval = 20 * time.Millisecond
+		n.FreezePollInterval = 10 * time.Millisecond
+	})
 	a.trimSem = make(chan struct{}, 1)
 
 	var inFlight atomic.Int32

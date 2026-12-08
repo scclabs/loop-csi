@@ -17,98 +17,40 @@ limitations under the License.
 package driver
 
 import (
-	"bufio"
 	"bytes"
-	"errors"
-	"io"
-	"sync"
 )
 
-var mountInfoReaderPool = sync.Pool{
-	New: func() any {
-		return bufio.NewReaderSize(nil, 64*1024)
-	},
-}
-
-// parseMountInfo returns the state of the last (topmost) mount at path with
-// zero heap allocations for non-matching lines.
-func parseMountInfo(r io.Reader, path string) (MountState, error) {
-	br := mountInfoReaderPool.Get().(*bufio.Reader)
-	br.Reset(r)
-	defer func() {
-		br.Reset(nil)
-		mountInfoReaderPool.Put(br)
-	}()
-
-	var st MountState
-	for {
-		line, err := br.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) {
-			rest, readErr := readLongLine(br, line)
-			if len(rest) > 0 {
-				updateMountStateFromLine(rest, path, &st)
-			}
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
-					return st, nil
-				}
-				return st, readErr
-			}
-			continue
-		}
-		if len(line) > 0 {
-			updateMountStateFromLine(line, path, &st)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return st, nil
-			}
-			return st, err
-		}
-	}
-}
-
-func readLongLine(br *bufio.Reader, prefix []byte) ([]byte, error) {
-	buf := make([]byte, len(prefix), len(prefix)*2)
-	copy(buf, prefix)
-	for {
-		frag, err := br.ReadSlice('\n')
-		buf = append(buf, frag...)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return buf, err
-		}
-	}
-}
-
-func updateMountStateFromLine(line []byte, path string, st *MountState) {
+// mountLineState parses one mountinfo line into its (still escaped) mount
+// point and state.
+func mountLineState(line []byte) (mountPoint []byte, st MountState, ok bool) {
 	// Fields: 0:id 1:parent 2:dev 3:root 4:mountPoint 5:mountOpts ... "-" fstype src superOpts
 	rest := line
 	var f []byte
 	for range 4 {
 		f, rest = nextSpaceField(rest)
 		if len(f) == 0 {
-			return
+			return nil, st, false
 		}
 	}
-	mountPoint, rest := nextSpaceField(rest)
-	if len(mountPoint) == 0 || !matchMountPath(mountPoint, path) {
-		return
+	mountPoint, rest = nextSpaceField(rest)
+	if len(mountPoint) == 0 {
+		return nil, st, false
 	}
 	mountOpts, rest := nextSpaceField(rest)
 	if len(mountOpts) == 0 {
-		return
+		return nil, st, false
 	}
 	st.Mounted = true
 	st.ReadOnly = hasCommaOpt(mountOpts, "ro")
 	if st.ReadOnly {
-		return
+		return mountPoint, st, true
 	}
 	// Super options (after " - <fstype> <source> ") carry the ro an ext4
 	// errors=remount-ro switched to.
 	for {
 		tok, next := nextSpaceField(rest)
 		if len(tok) == 0 {
-			return
+			return mountPoint, st, true
 		}
 		rest = next
 		if len(tok) == 1 && tok[0] == '-' {
@@ -118,9 +60,46 @@ func updateMountStateFromLine(line []byte, path string, st *MountState) {
 			if hasCommaOpt(superOpts, "ro") {
 				st.ReadOnly = true
 			}
-			return
+			return mountPoint, st, true
 		}
 	}
+}
+
+// unescapeMountPath decodes the octal escapes (\040 etc.) of a mount point.
+func unescapeMountPath(raw []byte) string {
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw)
+	}
+	buf := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+3 < len(raw) {
+			if v, ok := parseOctalByte(raw[i+1], raw[i+2], raw[i+3]); ok {
+				buf = append(buf, v)
+				i += 3
+				continue
+			}
+		}
+		buf = append(buf, raw[i])
+	}
+	return string(buf)
+}
+
+// parseMountTable indexes every mount point of a mountinfo stream; the last
+// (topmost) mount at a path wins.
+func parseMountTable(data []byte) map[string]MountState {
+	table := make(map[string]MountState, bytes.Count(data, []byte{'\n'}))
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			data = nil
+		}
+		if mp, st, ok := mountLineState(line); ok {
+			table[unescapeMountPath(mp)] = st
+		}
+	}
+	return table
 }
 
 func nextSpaceField(b []byte) (field, rest []byte) {
@@ -159,28 +138,6 @@ func hasCommaOpt(opts []byte, want string) bool {
 		}
 	}
 	return false
-}
-
-func matchMountPath(raw []byte, want string) bool {
-	if bytes.IndexByte(raw, '\\') < 0 {
-		return string(raw) == want
-	}
-	var stack [512]byte
-	buf := stack[:0]
-	if len(raw) > len(stack) {
-		buf = make([]byte, 0, len(raw))
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\\' && i+3 < len(raw) {
-			if v, ok := parseOctalByte(raw[i+1], raw[i+2], raw[i+3]); ok {
-				buf = append(buf, v)
-				i += 3
-				continue
-			}
-		}
-		buf = append(buf, raw[i])
-	}
-	return string(buf) == want
 }
 
 func parseOctalByte(a, b, c byte) (byte, bool) {

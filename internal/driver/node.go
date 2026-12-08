@@ -46,11 +46,12 @@ import (
 
 // Publish modes recorded in node state.
 const (
-	// ModeReadWrite is the ext4 filesystem inside the image, mounted through
-	// a loop device.
+	// ModeReadWrite is the filesystem (ext4 or XFS) inside the image,
+	// mounted through a loop device.
 	ModeReadWrite = "rw"
-	// ModeReadOnlyMount is the ext4 filesystem inside the image, mounted
-	// read-only (ro,noload) through a read-only loop device. This is the
+	// ModeReadOnlyMount is the filesystem inside the image, mounted
+	// read-only (ro,noload for ext4, ro,norecovery for XFS) through a
+	// read-only loop device. This is the
 	// default for read-only publishes.
 	ModeReadOnlyMount = "ro"
 	// ModeRaw is the volume directory itself, bind-mounted read-only, so a
@@ -335,6 +336,7 @@ func (n *NodeServer) Start(ctx context.Context) error {
 			return err
 		}
 	}
+	registerAnchorRoot(n.StateDir)
 	files, err := filepath.Glob(filepath.Join(n.StateDir, stateSubdir, "*.json"))
 	if err != nil {
 		return err
@@ -345,7 +347,7 @@ func (n *NodeServer) Start(ctx context.Context) error {
 		}
 	}
 	n.agentDone = make(chan struct{})
-	go n.runAgent(n.stopCtx, n.agentDone)
+	go n.runAgent(n.stopCtx, n.agentConfig(), n.agentDone)
 	return nil
 }
 
@@ -930,44 +932,11 @@ func ensurePublishTarget(target string, isBlock bool) (bool, error) {
 	return true, nil
 }
 
+// validateNodeCapability checks a capability on the node, where fsType
+// comes from the volume context and ext4 is the default the capability may
+// name explicitly.
 func validateNodeCapability(c *csi.VolumeCapability, fsType FSType) error {
-	if c == nil {
-		return status.Error(codes.InvalidArgument, "volume_capability is required")
-	}
-	switch c.GetAccessMode().GetMode() {
-	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
-		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
-	default:
-		return status.Errorf(codes.InvalidArgument, "access mode %s is not supported: a volume has a single writer", c.GetAccessMode().GetMode())
-	}
-	if c.GetBlock() != nil {
-		return nil
-	}
-	m := c.GetMount()
-	if m == nil {
-		return status.Error(codes.InvalidArgument, "volume_capability access_type (mount or block) is required")
-	}
-	effFS := fsType
-	if effFS == "" {
-		effFS = FSTypeExt4
-	}
-	if m.GetFsType() != "" {
-		capFS, err := ParseFSType(m.GetFsType())
-		if err != nil {
-			return status.Error(codes.InvalidArgument, err.Error())
-		}
-		if fsType != "" && fsType != FSTypeExt4 && capFS != fsType {
-			return status.Errorf(codes.InvalidArgument, "volume capability fsType %q conflicts with volume fsType %q", capFS, fsType)
-		}
-		effFS = capFS
-	}
-	if _, err := ValidateMountFlags(string(effFS), m.GetMountFlags()); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
-	}
-	return nil
+	return validateVolumeCapability(c, fsType, true)
 }
 
 func resolveNodeMountConfig(volCtx map[string]string, vc *csi.VolumeCapability, params VolumeParams) (FSType, []string, error) {
@@ -2083,21 +2052,6 @@ func (n *NodeServer) launchPeriodicTrim(v *nodeVolume, trimActive *atomic.Bool, 
 		n.Metrics.ObserveTrim(metricTrimPeriodic, res, reclaimed, time.Since(start))
 	})
 	return true
-}
-
-func readVolumeAttrsRaw(path string) (*VolumeAttrs, []byte, error) {
-	raw, err := readFileNoFollow(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	var a VolumeAttrs
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, nil, fmt.Errorf("parse volume attrs %s: %w", path, err)
-	}
-	return &a, raw, nil
 }
 
 func applyVolumeAttrs(a *VolumeAttrs, trimOn *bool, trimMinLen *uint64, trimInt *time.Duration, qos *QoSLimits) {

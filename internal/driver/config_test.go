@@ -353,18 +353,49 @@ func TestParseMountInfo(t *testing.T) {
 30 22 7:3 / /var/lib/kubelet/plugins/x/mounts/p_v rw,noatime shared:5 - ext4 /dev/loop3 rw,errors=remount-ro
 31 22 7:3 / /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc\040x/mount rw,noatime shared:5 - ext4 /dev/loop3 ro,errors=remount-ro
 `
-	st, err := parseMountInfo(strings.NewReader(info), "/var/lib/kubelet/plugins/x/mounts/p_v")
-	if err != nil || !st.Mounted || st.ReadOnly {
-		t.Errorf("private mount = %+v, %v", st, err)
+	table := parseMountTable([]byte(info))
+	st := table["/var/lib/kubelet/plugins/x/mounts/p_v"]
+	if !st.Mounted || st.ReadOnly {
+		t.Errorf("private mount = %+v", st)
 	}
-	st, _ = parseMountInfo(strings.NewReader(info), "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc x/mount")
+	st = table["/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc x/mount"]
 	if !st.Mounted || !st.ReadOnly {
 		t.Errorf("remounted-ro target = %+v", st)
 	}
-	st, _ = parseMountInfo(strings.NewReader(info), "/nope")
-	if st.Mounted {
+	if table["/nope"].Mounted {
 		t.Error("unmounted path reported mounted")
 	}
+}
+
+func FuzzParseMountInfo(f *testing.F) {
+	f.Add([]byte("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"))
+	f.Add([]byte("31 22 7:3 / /a\\040b rw - ext4 /dev/loop3 ro\n\n - \\0"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for p, st := range parseMountTable(data) {
+			if !st.Mounted {
+				t.Fatalf("entry %q not mounted", p)
+			}
+		}
+	})
+}
+
+func FuzzParseVolumeID(f *testing.F) {
+	for _, s := range []string{"pool/vol", "p/../x", "p/snap/s", "/", "a/b/c", "p/\x00"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		id, err := ParseVolumeID(raw)
+		if err != nil {
+			return
+		}
+		if ValidateName(id.Name) != nil || strings.ContainsAny(id.Name, "/\x00") {
+			t.Fatalf("ParseVolumeID(%q) accepted unsafe name %q", raw, id.Name)
+		}
+		back, err := ParseVolumeID(id.String())
+		if err != nil || back != id {
+			t.Fatalf("round trip %q -> %+v -> %+v, %v", raw, id, back, err)
+		}
+	})
 }
 
 func TestWaitWriteLockReleased(t *testing.T) {

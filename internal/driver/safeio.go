@@ -17,12 +17,15 @@ limitations under the License.
 package driver
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -39,18 +42,77 @@ func checkCleanAbsPath(path string) error {
 	return nil
 }
 
+// anchorRoots are the directories (pool roots, the node state directory)
+// below which every path is opened with openat2 RESOLVE_BENEATH |
+// RESOLVE_NO_SYMLINKS. Symlinks above an anchor are the operator's choice
+// and are followed.
+var anchorRoots atomic.Pointer[[]string]
+
+// registerAnchorRoot adds dir to the anchor roots.
+func registerAnchorRoot(dir string) {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) || dir == "/" {
+		return
+	}
+	for {
+		old := anchorRoots.Load()
+		var list []string
+		if old != nil {
+			if slices.Contains(*old, dir) {
+				return
+			}
+			list = slices.Clone(*old)
+		}
+		list = append(list, dir)
+		if anchorRoots.CompareAndSwap(old, &list) {
+			return
+		}
+	}
+}
+
+// anchorFor returns the deepest anchor root strictly containing path and the
+// path relative to it.
+func anchorFor(path string) (root, rel string, ok bool) {
+	list := anchorRoots.Load()
+	if list == nil {
+		return "", "", false
+	}
+	for _, r := range *list {
+		if len(r) > len(root) && strings.HasPrefix(path, r+string(filepath.Separator)) {
+			root = r
+		}
+	}
+	if root == "" {
+		return "", "", false
+	}
+	return root, path[len(root)+1:], true
+}
+
 // openNoFollowRegular opens a regular file without following symlinks and
-// without blocking on FIFOs.
+// without blocking on FIFOs. Below an anchor root (a pool or the state
+// directory) no component may be a symlink: on Linux the whole walk is one
+// openat2 call; elsewhere only the last component is checked.
 func openNoFollowRegular(path string, flags int) (*os.File, error) {
 	if err := checkCleanAbsPath(path); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			return nil, fmt.Errorf("%s: %w", path, ErrSymlink)
+	var f *os.File
+	var err error
+	opened := false
+	if root, rel, ok := anchorFor(filepath.Clean(path)); ok {
+		f, opened, err = openBeneath(root, rel, flags)
+		if opened && err != nil {
+			return nil, err
 		}
-		return nil, err
+	}
+	if !opened {
+		f, err = os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) {
+				return nil, fmt.Errorf("%s: %w", path, ErrSymlink)
+			}
+			return nil, err
+		}
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
@@ -158,4 +220,33 @@ func validateTargetPath(target string) (string, error) {
 		return "", err
 	}
 	return clean, nil
+}
+
+// readJSONRaw decodes a JSON metadata file read without following symlinks
+// and returns its content as well.
+func readJSONRaw[T any](path string) (T, []byte, error) {
+	var v T
+	b, err := readFileNoFollow(path)
+	if err != nil {
+		return v, nil, err
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return v, nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return v, b, nil
+}
+
+// readJSON decodes a JSON metadata file read without following symlinks.
+func readJSON[T any](path string) (T, error) {
+	v, _, err := readJSONRaw[T](path)
+	return v, err
+}
+
+// writeJSON replaces path atomically with the indented JSON of v.
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(b, '\n'))
 }

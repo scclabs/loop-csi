@@ -1241,3 +1241,111 @@ func TestE2EXFSLiveSnapshotUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLinuxMountTableCacheFollowsMounts(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := t.TempDir()
+	h := LinuxHost{}
+	if st, err := h.MountState(dir); err != nil || st.Mounted {
+		t.Fatalf("before mount: %+v, %v", st, err)
+	}
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, "size=1m"); err != nil {
+		t.Skipf("mount tmpfs: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Unmount(dir, 0) })
+	if st, err := h.MountState(dir); err != nil || !st.Mounted || st.ReadOnly {
+		t.Fatalf("after mount: %+v, %v", st, err)
+	}
+	if err := syscall.Mount("", dir, "", syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.MountState(dir); !st.ReadOnly {
+		t.Fatalf("remount ro not seen: %+v", st)
+	}
+	if err := syscall.Unmount(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.MountState(dir); st.Mounted {
+		t.Fatalf("unmount not seen: %+v", st)
+	}
+}
+
+// TestE2ETemplateVolumes creates ext4 and XFS volumes from cached templates:
+// each must carry its own UUID, pass fsck and mount next to its siblings.
+func TestE2ETemplateVolumes(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	c.ctrl.ImageTemplates = true
+	type fsCase struct {
+		fs     FSType
+		uuidOf func(*testing.T, string) string
+		check  []string
+	}
+	cases := []fsCase{{FSTypeExt4, ext4UUIDOf, []string{cmdE2fsck, "-fn"}}}
+	if _, err := exec.LookPath(cmdMkfsXFS); err == nil {
+		cases = append(cases, fsCase{FSTypeXFS, xfsUUIDOf, []string{"xfs_repair", "-n"}})
+	}
+	for _, fc := range cases {
+		mcap := e2eMountCap(string(fc.fs), nil, false)
+		seen := map[string]string{}
+		for i := range 3 {
+			name := fmt.Sprintf("pvc-tpl-%s-%d", fc.fs, i)
+			start := time.Now()
+			vol := c.createVolume(name, 512<<20, mcap, map[string]string{ParamFsType: string(fc.fs)}, nil)
+			t.Logf("%s: created in %v", name, time.Since(start))
+			meta, err := readJSON[volumeMeta](volumeMetaPath(c.pool, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.CopyMethod != string(CopyTemplate) {
+				t.Fatalf("%s: CopyMethod = %q, want template", name, meta.CopyMethod)
+			}
+			img := imagePath(c.pool, name)
+			u := fc.uuidOf(t, img)
+			if prev, dup := seen[u]; dup {
+				t.Fatalf("%s shares UUID %s with %s", name, u, prev)
+			}
+			seen[u] = name
+			args := append(append([]string{}, fc.check[1:]...), img)
+			if out, err := exec.Command(fc.check[0], args...).CombinedOutput(); err != nil {
+				t.Fatalf("%s %s: %v\n%s", fc.check[0], name, err, out)
+			}
+			target := filepath.Join(t.TempDir(), name)
+			if err := c.publish(c.nodeA, vol, target, false, mcap, nil); err != nil {
+				t.Fatalf("publish %s next to its template siblings: %v", name, err)
+			}
+			t.Cleanup(func() { _ = unpublish(c.nodeA, vol, target) })
+		}
+	}
+}
+
+// TestLinuxOpenBeneathRejectsSymlinkComponents checks that a symlink in any
+// component below a pool root is refused, not only in the last one.
+func TestLinuxOpenBeneathRejectsSymlinkComponents(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "ok"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	registerAnchorRoot(root)
+	if b, err := readFileNoFollow(filepath.Join(root, "real", "ok")); err != nil || string(b) != "ok" {
+		t.Fatalf("read inside root = %q, %v", b, err)
+	}
+	_, err := readFileNoFollow(filepath.Join(root, "link", "secret"))
+	if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("read through symlinked directory = %v; want ErrSymlink", err)
+	}
+	if openat2Unsupported.Load() {
+		t.Skip("kernel lacks openat2")
+	}
+}

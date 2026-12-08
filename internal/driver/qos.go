@@ -17,7 +17,6 @@ limitations under the License.
 package driver
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -97,18 +96,21 @@ func attrsFilePath(p Pool, name string) string {
 // readVolumeAttrs reads mutable volume attributes without following symlinks.
 // It returns (nil, nil) when the file does not exist.
 func readVolumeAttrs(path string) (*VolumeAttrs, error) {
-	b, err := readFileNoFollow(path)
+	a, _, err := readVolumeAttrsRaw(path)
+	return a, err
+}
+
+// readVolumeAttrsRaw is readVolumeAttrs that also returns the file content,
+// so callers can tell whether it changed.
+func readVolumeAttrsRaw(path string) (*VolumeAttrs, []byte, error) {
+	a, raw, err := readJSONRaw[VolumeAttrs](path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var a VolumeAttrs
-	if err := json.Unmarshal(b, &a); err != nil {
-		return nil, fmt.Errorf("parse volume attrs %s: %w", path, err)
-	}
-	return &a, nil
+	return &a, raw, nil
 }
 
 // writeVolumeAttrs writes mutable volume attributes atomically.
@@ -116,11 +118,7 @@ func writeVolumeAttrs(path string, a *VolumeAttrs) error {
 	if a == nil {
 		return errors.New("volume attrs must not be nil")
 	}
-	b, err := json.MarshalIndent(a, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(b, '\n'))
+	return writeJSON(path, a)
 }
 
 type qosIOMaxWriter struct {

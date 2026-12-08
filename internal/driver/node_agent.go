@@ -51,43 +51,57 @@ type agentPool struct {
 	lastScan  time.Time
 }
 
+// agentSettings is the configuration the agent reads, captured at Start so
+// the agent never reads NodeServer fields that callers may still adjust.
+type agentSettings struct {
+	leaseInterval time.Duration
+	pollInterval  time.Duration
+	now           func() time.Time
+}
+
+func (n *NodeServer) agentConfig() agentSettings {
+	s := agentSettings{leaseInterval: n.LeaseInterval, pollInterval: n.FreezePollInterval, now: n.Now}
+	if s.leaseInterval <= 0 {
+		s.leaseInterval = DefaultLeaseInterval
+	}
+	if s.pollInterval <= 0 {
+		s.pollInterval = DefaultFreezePollInterval
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	return s
+}
+
 // runAgent is the node's single background loop for shared-filesystem I/O
 // that does not depend on the number of volumes: it renews one node lease
 // per pool and watches one inbox directory per pool, waking the volume a
 // request is for. Per-volume goroutines only run timers (trim) and, while a
 // freeze is active, poll their own request.
-func (n *NodeServer) runAgent(ctx context.Context, done chan<- struct{}) {
+func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<- struct{}) {
 	defer close(done)
-	leaseInterval := n.LeaseInterval
-	if leaseInterval <= 0 {
-		leaseInterval = DefaultLeaseInterval
-	}
-	pollInterval := n.FreezePollInterval
-	if pollInterval <= 0 {
-		pollInterval = DefaultFreezePollInterval
-	}
-	leaseT := time.NewTicker(leaseInterval)
+	leaseT := time.NewTicker(cfg.leaseInterval)
 	defer leaseT.Stop()
-	pollT := time.NewTicker(pollInterval)
+	pollT := time.NewTicker(cfg.pollInterval)
 	defer pollT.Stop()
 
 	pools := map[string]*agentPool{}
-	started := n.now()
+	started := cfg.now()
 	rebuild := func() {
 		n.rebuildAgentPools(pools)
 	}
 	rebuild()
-	n.renewNodeLeases(pools, started)
+	n.renewNodeLeases(pools, started, cfg.now())
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-n.agentKick:
 			rebuild()
-			n.renewNodeLeases(pools, started)
+			n.renewNodeLeases(pools, started, cfg.now())
 		case <-leaseT.C:
 			rebuild()
-			n.renewNodeLeases(pools, started)
+			n.renewNodeLeases(pools, started, cfg.now())
 		case <-pollT.C:
 			if n.agentDirty.Swap(false) {
 				rebuild()
@@ -158,11 +172,10 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 
 // renewNodeLeases writes the node lease of every pool with active volumes
 // and drops the lease of pools that no longer have any.
-func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started time.Time) {
+func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now time.Time) {
 	if !validNodeName(n.NodeID) {
 		return
 	}
-	now := n.now()
 	for root, p := range pools {
 		if p.active == 0 {
 			if p.leased {

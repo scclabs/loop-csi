@@ -35,7 +35,7 @@ func (e *env) agentNode(name string) (*NodeServer, *fakeHost) {
 	n := &NodeServer{
 		NodeID: name, Pools: e.pools, StateDir: filepath.Join(e.t.TempDir(), name), Host: h, Runner: e.runner,
 		LeaseInterval: time.Hour, FreezePollInterval: 5 * time.Millisecond, LegacyFreezeWindow: -1,
-		Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true,
+		Log: logr.Discard(), Now: e.clockNow, AllowUnsharedPools: true,
 	}
 	if err := n.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
@@ -77,10 +77,10 @@ func TestNodeLeaseKeepsClaimAliveAndInboxFreeze(t *testing.T) {
 	if err != nil || claim == nil {
 		t.Fatalf("claim = %v, %v", claim, err)
 	}
-	if err := writeNodeLease(e.pool.Path, &NodeLease{Node: testNodeA, BootID: a.bootID, Heartbeat: e.now.Add(time.Minute)}); err != nil {
+	if err := writeNodeLease(e.pool.Path, &NodeLease{Node: testNodeA, BootID: a.bootID, Heartbeat: e.clockNow().Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	e.now = e.now.Add(time.Minute + time.Second)
+	e.advance(time.Minute + time.Second)
 	b, _ := e.agentNode("node-b")
 	wantCodeErr := publish(b, vol, filepath.Join(t.TempDir(), "b"), false)
 	if wantCodeErr == nil {

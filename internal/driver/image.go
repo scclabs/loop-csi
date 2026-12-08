@@ -547,6 +547,8 @@ const (
 	CopyReflink CopyMethod = "reflink"
 	// CopySparse copied data extents only.
 	CopySparse CopyMethod = "copy"
+	// CopyTemplate cloned a cached, pre-formatted template image.
+	CopyTemplate CopyMethod = "template"
 )
 
 // errReflinkUnsupported means the filesystem has no FICLONE between the two
@@ -680,7 +682,7 @@ func (l *copyRateLimiter) wait(ctx context.Context, n int64) error {
 	}
 }
 
-const copyChunk = 1 << 20
+const copyChunk = 4 << 20
 
 // zeroChunk is a read-only 1 MiB zero block in .bss used with SIMD bytes.Equal.
 var zeroChunk [copyChunk]byte

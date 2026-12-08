@@ -108,9 +108,8 @@ func BenchmarkParseMountInfo_1000Lines(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		st, err := parseMountInfo(bytes.NewReader(data), target)
-		if err != nil || !st.Mounted {
-			b.Fatalf("parseMountInfo = %+v, %v", st, err)
+		if st := parseMountTable(data)[target]; !st.Mounted {
+			b.Fatalf("parseMountTable[%s] = %+v", target, st)
 		}
 	}
 }

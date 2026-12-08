@@ -15,23 +15,30 @@ limitations under the License.
 */
 
 // Package driver implements the loop.csi.scclabs.dev CSI driver: RWO volumes
-// stored as sparse ext4 images (disk.img) on a shared filesystem
-// (IBM Storage Scale, VAST NFS, CephFS) and mounted on the node through a
-// loop device with direct I/O.
+// stored as sparse ext4 or XFS images (disk.img) on a shared filesystem
+// (IBM Storage Scale, VAST NFS, CephFS) and attached on the node through a
+// loop device, as a mounted filesystem or a raw block device, optionally
+// behind LUKS2.
 //
 // On-disk layout of one pool (a directory of the shared filesystem mounted
-// at the same path on every node and on the controller):
+// at the same path on every node and on the controller); <h0>/<h1> are two
+// hash shard levels (see layout.go):
 //
-//	<pool>/<volume>/disk.img            the ext4 image
-//	<pool>/<volume>/disk.img.lease      who has it mounted read-write
-//	<pool>/<volume>/volume.json         creation metadata
-//	<pool>/.snapshots/<snap>/disk.img   file snapshots (reflink or copy)
-//	<pool>/.snapshots/<snap>/meta.json
-//	<pool>/<volume>/.snap/<snap>/       CephFS snapshots (snapdir strategy)
+//	<pool>/volumes/<h0>/<h1>/<volume>/disk.img        the image
+//	<pool>/volumes/<h0>/<h1>/<volume>/disk.img.lease  read-write claim
+//	<pool>/volumes/<h0>/<h1>/<volume>/volume.json     creation metadata
+//	<pool>/snapshots/<h0>/<h1>/<snap>/disk.img        file snapshots
+//	<pool>/ephemeral/<h0>/<h1>/<volume>/              CSI ephemeral volumes
+//	<pool>/.nodes/<node>.lease                        node lease
+//	<pool>/.nodes/<node>/inbox/                       freeze / attrs requests
+//	<pool>/.staging/  <pool>/.templates/  <pool>/.gc.lock
+//
+// Pools written by v0.x (<pool>/<volume>, <pool>/.snapshots/<snap>,
+// <pool>/.ephemeral/<volume>) are read in place.
 //
 // Single writer is enforced three times: an OFD write lock on disk.img held
-// by the loop device's own file reference, a heartbeat lease file, and ext4
-// multi-mount protection inside the image.
+// by the loop device's own file reference, the lease claim kept alive by the
+// holder's node lease, and ext4 multi-mount protection inside the image.
 package driver
 
 import (
@@ -159,6 +166,7 @@ func NewPools(list []Pool) (Pools, error) {
 			return nil, fmt.Errorf("pool %q configured twice", p.Name)
 		}
 		out[p.Name] = p
+		registerAnchorRoot(p.Path)
 	}
 	return out, nil
 }

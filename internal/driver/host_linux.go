@@ -261,7 +261,7 @@ func (LinuxHost) Unmount(target string) error {
 	return fmt.Errorf("unmount %s: %w", target, err)
 }
 
-// MountState looks path up in /proc/self/mountinfo.
+// MountState looks path up in the cached /proc/self/mountinfo table.
 func (LinuxHost) MountState(path string) (MountState, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -270,12 +270,7 @@ func (LinuxHost) MountState(path string) (MountState, error) {
 	if err != nil {
 		return MountState{}, err
 	}
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return MountState{}, err
-	}
-	defer func() { _ = f.Close() }()
-	return parseMountInfo(f, resolved)
+	return procMountTable.lookup(resolved)
 }
 
 // Freeze freezes the filesystem at path so a live snapshot copy is consistent.
