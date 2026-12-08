@@ -165,6 +165,7 @@ func NewPools(list []Pool) (Pools, error) {
 		if _, dup := out[p.Name]; dup {
 			return nil, fmt.Errorf("pool %q configured twice", p.Name)
 		}
+		p.Path = filepath.Clean(p.Path)
 		out[p.Name] = p
 		registerAnchorRoot(p.Path)
 	}

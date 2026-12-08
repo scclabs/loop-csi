@@ -98,7 +98,12 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	done := false
+	defer func() {
+		if !done { // after a successful rename there is nothing to remove
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -110,7 +115,11 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	done = true
+	return nil
 }
 
 // readBootID identifies the current kernel boot. It is recorded in the lease

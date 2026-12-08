@@ -134,12 +134,17 @@ func (n *NodeServer) poolRootOf(path string) string { return poolRootFor(n.Pools
 func poolRootFor(pools Pools, path string) string {
 	best := ""
 	for _, p := range pools {
-		root := filepath.Clean(p.Path)
-		if strings.HasPrefix(path, root+string(filepath.Separator)) && len(root) > len(best) {
+		root := p.Path // cleaned by NewPools
+		if len(root) > len(best) && underDir(path, root) {
 			best = root
 		}
 	}
 	return best
+}
+
+// underDir reports whether path is strictly below dir, without allocating.
+func underDir(path, dir string) bool {
+	return len(path) > len(dir) && path[len(dir)] == filepath.Separator && strings.HasPrefix(path, dir)
 }
 
 func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
@@ -186,13 +191,21 @@ func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now t
 			delete(pools, root)
 			continue
 		}
-		err := writeNodeLease(root, &NodeLease{
-			Node:          n.NodeID,
-			BootID:        n.bootID,
-			Started:       started,
-			Heartbeat:     now,
-			ActiveVolumes: p.active,
-		})
+		var err error
+		if !p.leased {
+			// First lease of this pool: create and check the node's
+			// directories once; renewals then only rewrite the lease.
+			err = ensureNodeDirs(root, n.NodeID)
+		}
+		if err == nil {
+			err = writeNodeLease(root, &NodeLease{
+				Node:          n.NodeID,
+				BootID:        n.bootID,
+				Started:       started,
+				Heartbeat:     now,
+				ActiveVolumes: p.active,
+			})
+		}
 		if err != nil {
 			n.Metrics.IncLeaseRenewalFailure()
 			n.Log.Error(err, "Failed to renew node lease", "pool", root)
@@ -209,7 +222,7 @@ func (n *NodeServer) markRenewed(root string, now time.Time) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	for _, v := range n.vols {
-		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" && strings.HasPrefix(v.Image, root+string(filepath.Separator)) {
+		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" && underDir(v.Image, root) {
 			hb.renewed.Store(now.UnixNano())
 		}
 	}

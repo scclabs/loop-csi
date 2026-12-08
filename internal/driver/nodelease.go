@@ -135,12 +135,23 @@ func ensureNodeDirs(poolRoot, node string) error {
 }
 
 // writeNodeLease renews the node lease atomically.
+//
+// Renewals are the node's only periodic shared-filesystem writes, so the
+// directories are created and checked only when the write finds them
+// missing, not on every renewal.
 func writeNodeLease(poolRoot string, l *NodeLease) error {
-	if err := ensureNodeDirs(poolRoot, l.Node); err != nil {
-		return err
+	if !validNodeName(l.Node) {
+		return fmt.Errorf("invalid node name %q for a node lease", l.Node)
 	}
 	b, err := json.Marshal(l)
 	if err != nil {
+		return err
+	}
+	err = writeFileAtomic(nodeLeasePath(poolRoot, l.Node), b)
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := ensureNodeDirs(poolRoot, l.Node); err != nil {
 		return err
 	}
 	return writeFileAtomic(nodeLeasePath(poolRoot, l.Node), b)
