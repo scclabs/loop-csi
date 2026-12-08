@@ -26,6 +26,7 @@ Results on a Kubernetes 1.32 cluster (Ubuntu 22.04, kernel 5.15) with two nodes:
 
 | Version | Pool | directIO | Result |
 | --- | --- | --- | --- |
+| v1.0 | IBM Storage Scale (GPFS) | `off` | 76/76 passed (ext4 & xfs live-snapshot restores in 3s each, template clones, node lease & inbox; V12 note: cgroup v2 `io` controller not delegated to pod cgroups; graceful fallback verified) |
 | v0.2.0 | IBM Storage Scale (GPFS) | `off` | 71/71 passed (V12 note: cgroup v2 `io` controller not delegated to pod cgroups; graceful fallback verified) |
 | v0.1.0 | IBM Storage Scale (GPFS) | `off` | 36/36 passed |
 | v0.1.0 | VAST NFSv3 (`nconnect=16`) | `required` | 35/35 passed; T7 noted: NFSv3 cannot punch holes, so trim does not return space |
