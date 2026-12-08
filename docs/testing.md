@@ -4,9 +4,10 @@
 
 | Layer | Command | What it covers |
 | --- | --- | --- |
-| Unit | `make test` | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, topology, capacity, QoS, LUKS2, metrics, volume stats). |
-| Kernel E2E | `make test-e2e-linux` | Real loop devices, `ext4`/`xfs`, `metadata_csum_seed` + MMP, `FIFREEZE`/`FITRIM`, OFD locks, raw block (`KeepBound`), LUKS2 (`cryptsetup` + `dmsetup` resize), mount options/`bytesPerInode`, periodic online `FITRIM`, early freeze expiry, live-snapshot UUID regen, and `inspect --clean-temp`, in a privileged container. |
+| Unit | `make test` (`go test -race ./...`) | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, topology, capacity, QoS, LUKS2, metrics, volume stats, sharded layout and legacy fallback, keyset pagination, node lease and inbox, GC leader, orphan ephemeral GC, template images, in-process ext4 UUID/MMP rewrite). Fuzzers: `FuzzParseVolumeID`, `FuzzParseMountInfo`, `FuzzReadFSUUID`, `FuzzBuildResizedDMTable`. |
+| Kernel E2E | `make test-e2e-linux` | Real loop devices, `ext4`/`xfs`, `metadata_csum_seed` + MMP, `FIFREEZE`/`FITRIM`, OFD locks, raw block (`KeepBound`), LUKS2 (`cryptsetup` + `dmsetup` resize), mount options/`bytesPerInode`, periodic online `FITRIM`, early freeze expiry, live-snapshot UUID regen for ext4 (in process, `e2fsck -fn` clean) and XFS (dirty log, `uuid.pending`), template volumes with unique UUIDs, the event-driven mount table cache, `openat2` symlink refusal, and `inspect --clean-temp`, in a privileged container. |
 | Cluster | `hack/loop-csi-cluster-verify.sh` | Two nodes on a real shared filesystem: functional, fencing and security checks (below). |
+| Scale | `go test -run Scale -bench Scale ./internal/driver` | 10^6-volume `ListVolumes` page and index insert, node agent tick with 10^4 volumes, 10^4-line mount table parse, and a check that a renewal writes only the node lease. |
 | Performance | `hack/loop-csi-bench.sh` | fio and a small-file workload on loop-csi against the filesystem's own CSI driver on the same node. |
 
 ## Cluster verification

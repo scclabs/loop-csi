@@ -664,29 +664,8 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		}
 	}
 	if v := n.get(id); v != nil {
-		v.mu.Lock()
-		prev, known := v.TargetOpts[target]
-		listed := slices.Contains(v.Targets, target)
-		v.mu.Unlock()
-		if listed && known && !prev.equal(opts) {
-			return nil, status.Errorf(codes.AlreadyExists,
-				"volume %s is already published at %s with incompatible options", rawID, target)
-		}
-		if v.Mode != mode {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"volume %s is already published %s on this node; a %s publish must wait until it is unpublished", rawID, v.Mode, mode)
-		}
-		if mode == ModeBlock && v.ReadOnly != readOnly {
-			// A read-only bind of a device node does not stop writes through
-			// it, so mixing read-only and read-write targets of one block
-			// volume would silently grant write access.
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"volume %s is already published %s on this node as a block device; a %s publish must wait until it is unpublished",
-				rawID, rwWord(v.ReadOnly), rwWord(readOnly))
-		}
-		if !isBlock && v.FSType != "" && effFS != "" && v.FSType != effFS {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"volume %s is mounted as %s on this node; fsType %s was requested", rawID, v.FSType, effFS)
+		if err := checkRepublish(v, rawID, target, mode, readOnly, isBlock, effFS, opts); err != nil {
+			return nil, err
 		}
 		if _, err := ensurePublishTarget(target, isBlock); err != nil {
 			return nil, status.Errorf(codes.Internal, "create target: %v", err)
@@ -756,6 +735,36 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	log.Info("Published volume", "mode", mode, logKeyDevice, v.Device, "directIO", v.DirectIO)
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// checkRepublish validates a publish of a volume that is already published
+// on this node: the new target must be compatible with how it is attached.
+func checkRepublish(v *nodeVolume, rawID, target, mode string, readOnly, isBlock bool, effFS FSType, opts targetOpts) error {
+	v.mu.Lock()
+	prev, known := v.TargetOpts[target]
+	listed := slices.Contains(v.Targets, target)
+	v.mu.Unlock()
+	if listed && known && !prev.equal(opts) {
+		return status.Errorf(codes.AlreadyExists,
+			"volume %s is already published at %s with incompatible options", rawID, target)
+	}
+	if v.Mode != mode {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s is already published %s on this node; a %s publish must wait until it is unpublished", rawID, v.Mode, mode)
+	}
+	if mode == ModeBlock && v.ReadOnly != readOnly {
+		// A read-only bind of a device node does not stop writes through
+		// it, so mixing read-only and read-write targets of one block
+		// volume would silently grant write access.
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s is already published %s on this node as a block device; a %s publish must wait until it is unpublished",
+			rawID, rwWord(v.ReadOnly), rwWord(readOnly))
+	}
+	if !isBlock && v.FSType != "" && effFS != "" && v.FSType != effFS {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s is mounted as %s on this node; fsType %s was requested", rawID, v.FSType, effFS)
+	}
+	return nil
 }
 
 type publishPrepInput struct {
@@ -1290,7 +1299,7 @@ func (n *NodeServer) checkLease(id VolumeID, path string) error {
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
-	if lease != nil && lease.Node != n.NodeID && leaseAlive(n.poolRootOf(path), lease, n.now(), n.leaseTTL(), nil) {
+	if lease != nil && lease.Node != n.NodeID && leaseAlive(n.poolRootOf(path), lease, n.now(), n.leaseTTL()) {
 		n.Metrics.IncLockConflict(metricRoleNode)
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s has a live read-write lease from node %s (heartbeat %s) although its lock is free; the shared filesystem lock may be ineffective",
@@ -1873,12 +1882,70 @@ func (n *NodeServer) startHeartbeat(v *nodeVolume) {
 	n.kickAgent()
 }
 
-// runHeartbeat is the per-volume timer loop of a read-write volume. It does
-// no shared-filesystem I/O while idle: the node agent renews the node lease
-// and wakes it (hb.kick) when the inbox holds a request for the volume. It
-// polls the freeze request itself only while a freeze is active, or during
-// the legacy window in which v0.x controllers may still write freeze.req
-// next to the image.
+// switchTicker is a ticker that can be switched off; its channel is nil
+// while off, so a select ignores it.
+type switchTicker struct {
+	t        *time.Ticker
+	C        <-chan time.Time
+	interval time.Duration
+}
+
+// set switches the ticker on or off; switching on an already running ticker
+// keeps its phase.
+func (s *switchTicker) set(on bool) {
+	switch {
+	case on && s.C == nil:
+		if s.t == nil {
+			s.t = time.NewTicker(s.interval)
+		} else {
+			s.t.Reset(s.interval)
+		}
+		s.C = s.t.C
+	case !on && s.C != nil:
+		s.t.Stop()
+		s.C = nil
+	}
+}
+
+// reset restarts the ticker with a new interval (0 switches it off).
+func (s *switchTicker) reset(interval time.Duration) {
+	s.set(false)
+	s.interval = interval
+	s.set(interval > 0)
+}
+
+func (s *switchTicker) stop() {
+	if s.t != nil {
+		s.t.Stop()
+	}
+}
+
+// volumeFreezeWatcher returns the freeze watcher of a read-write volume: the
+// node inbox request for pooled volumes, plus the v0.x freeze.req during the
+// legacy window.
+func (n *NodeServer) volumeFreezeWatcher(v *nodeVolume) freezeWatcher {
+	volDir := filepath.Dir(v.Image)
+	fw := freezeWatcher{
+		reqPath:     freezeReqPath(volDir),
+		ackPath:     freezeAckPath(volDir),
+		legacyUntil: n.legacyFreezeUntil,
+	}
+	if v.Ephemeral || !validNodeName(n.NodeID) {
+		return fw
+	}
+	if root := n.poolRootOf(v.Image); root != "" {
+		if id, err := recoveredVolumeID(v); err == nil {
+			fw.inboxPath = inboxFreezePath(root, n.NodeID, id.Name)
+		}
+	}
+	return fw
+}
+
+// runHeartbeat is the per-volume goroutine. It does no shared-filesystem I/O
+// while idle: the node agent renews the node lease and wakes it (hb.kick) for
+// inbox requests. It polls the volume's own freeze request only while a
+// freeze is active (or during the legacy window), runs periodic trim, and
+// re-reads attrs.json on notice or on a slow resync.
 func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartbeat, startNow time.Time) {
 	var trimWg sync.WaitGroup
 	var trimActive atomic.Bool
@@ -1900,74 +1967,29 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 	defer t.Stop()
 
 	isFS := v.Mode == ModeReadWrite
-	var ft *time.Ticker
-	var ftC <-chan time.Time
+	freezeT := switchTicker{interval: freezeInterval}
+	defer freezeT.stop()
 	var fw freezeWatcher
+	syncFreeze := func() {}
 	if isFS {
-		volDir := filepath.Dir(v.Image)
-		fw = freezeWatcher{
-			reqPath:     freezeReqPath(volDir),
-			ackPath:     freezeAckPath(volDir),
-			legacyUntil: n.legacyFreezeUntil,
-		}
-		if !v.Ephemeral {
-			if root := n.poolRootOf(v.Image); root != "" && validNodeName(n.NodeID) {
-				if id, err := recoveredVolumeID(v); err == nil {
-					fw.inboxPath = inboxFreezePath(root, n.NodeID, id.Name)
-				}
-			}
-		}
-		ft = time.NewTicker(freezeInterval)
-		defer ft.Stop()
+		fw = n.volumeFreezeWatcher(v)
 		defer n.thawActive(v, &fw)
-	}
-	// syncFreezeTicker runs the freeze poll only while it has work to do.
-	syncFreezeTicker := func() {
-		if ft == nil {
-			return
-		}
-		if fw.id != "" || fw.legacyActive(time.Now()) {
-			if ftC == nil {
-				ft.Reset(freezeInterval)
-				ftC = ft.C
-			}
-		} else if ftC != nil {
-			ft.Stop()
-			ftC = nil
-		}
-	}
-	if ft != nil {
-		ftC = ft.C
-		syncFreezeTicker()
+		syncFreeze = func() { freezeT.set(fw.id != "" || fw.legacyActive(time.Now())) }
+		syncFreeze()
 	}
 
 	v.mu.Lock()
 	trimInterval := v.TrimInterval
 	v.mu.Unlock()
-
+	trimT := switchTicker{}
+	defer trimT.stop()
+	if isFS {
+		trimT.reset(trimInterval)
+	}
 	lastTrimWall := time.Now()
 	lastTrimVirt := startNow
 	lastAttrsSync := time.Now()
 	attrsResync := attrsResyncFactor * leaseInterval
-	var trimTicker *time.Ticker
-	var trimC <-chan time.Time
-	resetTrimTicker := func(interval time.Duration) {
-		if trimTicker != nil {
-			trimTicker.Stop()
-			trimTicker = nil
-			trimC = nil
-		}
-		if isFS && interval > 0 {
-			trimTicker = time.NewTicker(interval)
-			trimC = trimTicker.C
-		}
-	}
-	resetTrimTicker(trimInterval)
-	defer func() {
-		if trimTicker != nil {
-			trimTicker.Stop()
-		}
-	}()
 	applyAttrs := func() {
 		lastAttrsSync = time.Now()
 		if v.Ephemeral {
@@ -1975,8 +1997,14 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 		}
 		if newInt, changed := n.reloadVolumeAttrs(v); changed && newInt != trimInterval {
 			trimInterval = newInt
-			resetTrimTicker(trimInterval)
+			if isFS {
+				trimT.reset(trimInterval)
+			}
 		}
+	}
+	trimDue := func(now time.Time) bool {
+		return isFS && trimInterval > 0 && fw.id == "" &&
+			(time.Since(lastTrimWall) >= trimInterval || now.Sub(lastTrimVirt) >= trimInterval)
 	}
 
 	for {
@@ -1989,12 +2017,12 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 			}
 			if isFS {
 				n.pollFreeze(v, &fw)
-				syncFreezeTicker()
+				syncFreeze()
 			}
-		case <-ftC:
+		case <-freezeT.C:
 			n.pollFreeze(v, &fw)
-			syncFreezeTicker()
-		case <-trimC:
+			syncFreeze()
+		case <-trimT.C:
 			v.mu.Lock()
 			cur := v.TrimInterval
 			v.mu.Unlock()
@@ -2007,12 +2035,9 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 			if v.attrsDirty.Swap(false) || time.Since(lastAttrsSync) >= attrsResync {
 				applyAttrs()
 			}
-			now := n.now()
-			if isFS && trimInterval > 0 && fw.id == "" && (time.Since(lastTrimWall) >= trimInterval || now.Sub(lastTrimVirt) >= trimInterval) {
-				if n.launchPeriodicTrim(v, &trimActive, &trimWg) {
-					lastTrimWall = time.Now()
-					lastTrimVirt = now
-				}
+			if now := n.now(); trimDue(now) && n.launchPeriodicTrim(v, &trimActive, &trimWg) {
+				lastTrimWall = time.Now()
+				lastTrimVirt = now
 			}
 		}
 	}

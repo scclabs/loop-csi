@@ -199,32 +199,32 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 	return frozen, fnErr
 }
 
-// holderInbox returns the inbox directory of the node holding volName when
-// that node runs the v1 agent (it has a live node lease and an inbox), or ""
-// for v0.x nodes and unpublished volumes.
-func (c *ControllerServer) holderInbox(pool Pool, volName string) (node, dir string) {
+// holderInbox returns the node holding volName when that node runs the v1
+// agent (it has a live node lease and an inbox), or "" for v0.x nodes and
+// unpublished volumes.
+func (c *ControllerServer) holderInbox(pool Pool, volName string) string {
 	l, err := readLease(leasePath(pool, volName))
 	if err != nil || l == nil || !validNodeName(l.Node) {
-		return "", ""
+		return ""
 	}
 	nl, err := readNodeLease(pool.Path, l.Node)
 	if err != nil || nl == nil || c.now().Sub(nl.Heartbeat) >= c.leaseTTL() {
-		return "", ""
+		return ""
 	}
 	if l.BootID != "" && nl.BootID != "" && l.BootID != nl.BootID {
-		return "", ""
+		return ""
 	}
 	d := nodeInboxDir(pool.Path, l.Node)
 	if st, err := os.Lstat(d); err != nil || !st.IsDir() {
-		return "", ""
+		return ""
 	}
-	return l.Node, d
+	return l.Node
 }
 
 // freezeRequestPath is where the freeze request for volName goes: the
 // holder's inbox for v1 nodes, freeze.req next to the image otherwise.
 func (c *ControllerServer) freezeRequestPath(pool Pool, volName string) string {
-	if node, _ := c.holderInbox(pool, volName); node != "" {
+	if node := c.holderInbox(pool, volName); node != "" {
 		return inboxFreezePath(pool.Path, node, volName)
 	}
 	return freezeReqPath(volumeDir(pool, volName))
@@ -233,7 +233,7 @@ func (c *ControllerServer) freezeRequestPath(pool Pool, volName string) string {
 // notifyAttrsChanged tells the holder node that attrs.json changed so it
 // applies the change at once instead of at its next slow resync.
 func (c *ControllerServer) notifyAttrsChanged(pool Pool, volName string) {
-	if node, _ := c.holderInbox(pool, volName); node != "" {
+	if node := c.holderInbox(pool, volName); node != "" {
 		_ = writeFileAtomic(inboxAttrsPath(pool.Path, node, volName), nil)
 	}
 }

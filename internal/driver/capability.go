@@ -71,7 +71,7 @@ func validateVolumeCapability(vc *csi.VolumeCapability, fsType FSType, nodeSide 
 		if err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		strict := fsType != "" && !(nodeSide && fsType == FSTypeExt4)
+		strict := fsType != "" && (!nodeSide || fsType != FSTypeExt4)
 		if strict && capFS != fsType {
 			return status.Errorf(codes.InvalidArgument,
 				"capability fsType %q conflicts with volume fsType %q", capFS, fsType)

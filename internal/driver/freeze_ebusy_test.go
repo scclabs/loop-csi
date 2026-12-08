@@ -35,7 +35,7 @@ func TestPollFreezeEBUSYReportsError(t *testing.T) {
 	h := &fakeHost{freezeErr: syscall.EBUSY}
 	n := &NodeServer{NodeID: "node-a", Host: h, Log: logr.Discard()}
 	v := &nodeVolume{VolumeID: "p/v", Mount: filepath.Join(dir, "mnt"), Lease: filepath.Join(dir, LeaseName)}
-	req, _ := json.Marshal(freezeRequest{ID: "abc", DurationMs: 1000})
+	req, _ := json.Marshal(freezeRequest{ID: testFreezeReqID, DurationMs: 1000})
 	if err := os.WriteFile(freezeReqPath(dir), req, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +45,10 @@ func TestPollFreezeEBUSYReportsError(t *testing.T) {
 		t.Fatalf("watcher took ownership of a foreign freeze: %q", w.id)
 	}
 	ack, err := readFreezeAck(freezeAckPath(dir))
-	if err != nil || ack == nil || ack.ID != "abc" || ack.Error == "" {
+	if err != nil || ack == nil || ack.ID != testFreezeReqID || ack.Error == "" {
 		t.Fatalf("ack = %+v, %v; want error ack", ack, err)
 	}
-	frozen, managed, err := waitForFreezeAck(t.Context(), freezeAckPath(dir), "abc", 100*time.Millisecond)
+	frozen, managed, err := waitForFreezeAck(t.Context(), freezeAckPath(dir), testFreezeReqID, 100*time.Millisecond)
 	if frozen || managed || !errors.Is(err, ErrFreezeFailed) {
 		t.Fatalf("waitForFreezeAck = %v, %v, %v; want ErrFreezeFailed", frozen, managed, err)
 	}
@@ -56,3 +56,5 @@ func TestPollFreezeEBUSYReportsError(t *testing.T) {
 		t.Fatalf("mapCopyError code = %v, want Aborted", code)
 	}
 }
+
+const testFreezeReqID = "req-ebusy"

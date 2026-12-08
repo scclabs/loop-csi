@@ -354,7 +354,7 @@ func (c *ControllerServer) inUse(p Pool, name string) (volumeUse, error) {
 	if err != nil {
 		return volumeUse{}, err
 	}
-	if leaseAlive(p.Path, l, c.now(), c.leaseTTL(), nil) {
+	if leaseAlive(p.Path, l, c.now(), c.leaseTTL()) {
 		return volumeUse{why: "leased by node " + l.Node, writer: true}, nil
 	}
 	if held {
@@ -1159,7 +1159,7 @@ func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolume
 	}
 
 	var published []string
-	if l, lErr := readLease(leasePath(p, name)); lErr == nil && l != nil && l.Node != "" && leaseAlive(p.Path, l, c.now(), c.leaseTTL(), nil) {
+	if l, lErr := readLease(leasePath(p, name)); lErr == nil && l != nil && l.Node != "" && leaseAlive(p.Path, l, c.now(), c.leaseTTL()) {
 		published = []string{l.Node}
 	}
 	vol := &csi.Volume{
@@ -1636,23 +1636,23 @@ func (c *ControllerServer) ListSnapshots(_ context.Context, req *csi.ListSnapsho
 			}
 		}
 		if full() {
-			return snapshotsPage(out, token, true)
+			return snapshotsPage(out, true)
 		}
 		for _, snap := range c.cephSnapshotsOf(p, srcVID, srcFilter != "") {
 			if token != "" && snap.GetSnapshotId() <= token {
 				continue
 			}
 			if full() {
-				return snapshotsPage(out, token, true)
+				return snapshotsPage(out, true)
 			}
 			out = append(out, snap)
 			token = snap.GetSnapshotId()
 		}
 	}
-	return snapshotsPage(out, "", false)
+	return snapshotsPage(out, false)
 }
 
-func snapshotsPage(snaps []*csi.Snapshot, token string, more bool) (*csi.ListSnapshotsResponse, error) {
+func snapshotsPage(snaps []*csi.Snapshot, more bool) (*csi.ListSnapshotsResponse, error) {
 	entries := make([]*csi.ListSnapshotsResponse_Entry, 0, len(snaps))
 	for _, s := range snaps {
 		entries = append(entries, &csi.ListSnapshotsResponse_Entry{Snapshot: s})

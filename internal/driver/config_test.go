@@ -169,20 +169,20 @@ func TestLease(t *testing.T) {
 	if err != nil || l.Node != "a" {
 		t.Fatalf("readLease = %+v, %v", l, err)
 	}
-	if !leaseAlive(dir, l, now.Add(10*time.Second), 45*time.Second, nil) {
+	if !leaseAlive(dir, l, now.Add(10*time.Second), 45*time.Second) {
 		t.Error("fresh lease not alive")
 	}
-	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
 		t.Error("stale lease without node lease treated as alive")
 	}
 	// A stale claim stays alive while its holder renews the node lease.
 	if err := writeNodeLease(dir, &NodeLease{Node: "a", Heartbeat: now.Add(50 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if !leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+	if !leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
 		t.Error("claim with fresh node lease not alive")
 	}
-	if leaseAlive(dir, l, now.Add(2*time.Minute), 45*time.Second, nil) {
+	if leaseAlive(dir, l, now.Add(2*time.Minute), 45*time.Second) {
 		t.Error("claim with stale node lease treated as alive")
 	}
 	// A reboot of the holder voids its claims.
@@ -190,7 +190,7 @@ func TestLease(t *testing.T) {
 	if err := writeNodeLease(dir, &NodeLease{Node: "a", BootID: "boot-2", Heartbeat: now.Add(50 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second, nil) {
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
 		t.Error("claim from a previous boot treated as alive")
 	}
 	if err := removeLease(p, "b"); err != nil {
@@ -656,7 +656,7 @@ func TestValidateMountFlags(t *testing.T) {
 		t.Fatalf("empty flags = %v, %v", got, err)
 	}
 	ext4Flags := []string{
-		"noatime", "relatime", "strictatime", "nodiratime", "discard", "nodiscard",
+		optNoatime, "relatime", "strictatime", "nodiratime", "discard", "nodiscard",
 		"delalloc", "nodelalloc", "data=ordered", "data=writeback", "data=journal",
 		"barrier=0", "barrier=1", "nobarrier", "commit=10", "nodev", "nosuid",
 		"noexec", testFlagRO, "rw", "sync", "dirsync",

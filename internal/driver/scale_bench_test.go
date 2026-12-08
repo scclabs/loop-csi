@@ -27,13 +27,15 @@ import (
 	"github.com/go-logr/logr"
 )
 
+const scalePoolName = "scale"
+
 // Scale benchmarks for the v1 engine (docs/implementation-plan.md §8,
 // Phase 4): a 10^6-volume index, the node agent with 10^4 active volumes and
 // a 10^4-line mount table.
 
 func scaleIndex(b *testing.B, n int) (*nameIndex, Pool) {
 	b.Helper()
-	pool := Pool{Name: "scale", Path: b.TempDir()}
+	pool := Pool{Name: scalePoolName, Path: b.TempDir()}
 	ix := newNameIndex(VolumesDir, time.Hour)
 	names := make([]string, n)
 	for i := range n {
@@ -76,15 +78,15 @@ func BenchmarkScaleIndexInsert_1M(b *testing.B) {
 func agentScaleNode(tb testing.TB, n int) (*NodeServer, map[string]*agentPool, string) {
 	tb.Helper()
 	root := tb.TempDir()
-	pools, _ := NewPools([]Pool{{Name: "scale", Path: root}})
+	pools, _ := NewPools([]Pool{{Name: scalePoolName, Path: root}})
 	ns := &NodeServer{NodeID: "node-scale", bootID: "boot", Pools: pools, Log: logr.Discard(), vols: map[VolumeID]*nodeVolume{}}
 	for i := range n {
 		name := fmt.Sprintf("pvc-%06d", i)
-		img := filepath.Join(volumeDir(Pool{Name: "scale", Path: root}, name), ImageName)
+		img := filepath.Join(volumeDir(Pool{Name: scalePoolName, Path: root}, name), ImageName)
 		hb := &heartbeat{done: make(chan struct{}), kick: make(chan struct{}, 1)}
 		v := &nodeVolume{Image: img, Lease: img + ".lease", Mode: ModeReadWrite}
 		v.heartbeat.Store(hb)
-		ns.vols[VolumeID{Pool: "scale", Name: name}] = v
+		ns.vols[VolumeID{Pool: scalePoolName, Name: name}] = v
 	}
 	if err := ensureNodeDirs(root, ns.NodeID); err != nil {
 		tb.Fatal(err)

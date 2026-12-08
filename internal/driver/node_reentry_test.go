@@ -72,7 +72,7 @@ func TestNodePublishReentryCompatibility(t *testing.T) {
 	}
 	id, _ := ParseVolumeID(vol.GetVolumeId())
 	v := a.get(id)
-	if v == nil || len(v.TargetOpts) != 2 || v.TargetOpts[t1].MountFlags[0] != "noatime" {
+	if v == nil || len(v.TargetOpts) != 2 || v.TargetOpts[t1].MountFlags[0] != optNoatime {
 		t.Fatalf("TargetOpts = %+v", v)
 	}
 	if err := unpublish(a, vol, t1); err != nil {

@@ -178,7 +178,7 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 
 	if l, err := readLease(leasePath(p, volName)); err == nil && l != nil {
 		vr.Lease = l
-		vr.LeaseFresh = leaseAlive(p.Path, l, now, leaseTTL, nil)
+		vr.LeaseFresh = leaseAlive(p.Path, l, now, leaseTTL)
 	}
 	if st, err := os.Lstat(freezeReqPath(volPath)); err == nil && st.Mode().IsRegular() {
 		vr.HasFreezeReq = true

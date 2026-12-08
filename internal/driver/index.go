@@ -17,8 +17,8 @@ limitations under the License.
 package driver
 
 import (
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -73,9 +73,7 @@ func (ix *nameIndex) get(p Pool, now time.Time) (*poolNames, error) {
 	}
 	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
 	if pn != nil {
-		for k, v := range pn.sources {
-			next.sources[k] = v
-		}
+		maps.Copy(next.sources, pn.sources)
 	}
 	ix.pools[p.Name] = next
 	return next, nil
@@ -137,8 +135,8 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 				if err != nil {
 					return nil, false, err
 				}
-				start = sort.SearchStrings(pn.names, rest)
-				if start < len(pn.names) && pn.names[start] == rest {
+				var found bool
+				if start, found = slices.BinarySearch(pn.names, rest); found {
 					start++
 				}
 			case token > pfx:

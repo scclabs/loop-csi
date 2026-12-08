@@ -261,6 +261,8 @@ spec:
             - --overprovision-ratio={{ $overprovisionRatio }}
             - --orphan-cleanup-interval={{ .Values.orphanCleanupInterval | default "1h" }}
             - --orphan-min-age={{ .Values.orphanMinAge | default "1h" }}
+            - --orphan-ephemeral-grace={{ .Values.orphanEphemeralGrace | default "1h" }}
+            - --image-templates={{ ne .Values.imageTemplates false }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
             {{- end }}
@@ -519,6 +521,7 @@ spec:
             - --enable-topology={{ $enableTopology }}
             - --max-volumes-per-node={{ $maxVolumesPerNode }}
             - --freeze-poll-interval={{ .Values.freezePollInterval | default "100ms" }}
+            - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
             - --cgroup-root=/sys/fs/cgroup
             {{- range .Values.pools }}

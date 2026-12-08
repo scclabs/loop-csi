@@ -153,10 +153,13 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `node.affinity` | `{}` | Optional node DaemonSet pod affinity |
 | `sidecars.resources.defaults` | `{requests: {cpu: 10m, memory: 32Mi}}` | Resource requests/limits applied to every CSI sidecar |
 | `sidecars.resources.<container-name>` | `{}` | Per-sidecar override deep-merged over `defaults`; keys are container names: `csi-provisioner`, `csi-resizer`, `csi-snapshotter`, `liveness-probe` (controller and node), `node-driver-registrar` |
-| `leaseInterval` / `leaseTTL` | `10s` / `45s` | Heartbeat lease renewal interval and expiration TTL |
+| `leaseInterval` / `leaseTTL` | `10s` / `45s` | Node lease renewal interval (one write per node and pool) and the TTL after which a claim whose node lease stopped is considered dead |
 | `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | Controller freeze hold timeout (`--freeze-timeout`), ack wait (`--freeze-wait`), and node poll cadence (`--freeze-poll-interval`) |
 | `copyBandwidthLimit` | `"0"` | Controller `--copy-bandwidth-limit` rate cap for copy operations (`"0"` = unlimited) |
-| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | Controller `--orphan-cleanup-interval` and `--orphan-min-age` for sweeping stale temp files |
+| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | Controller `--orphan-cleanup-interval` and `--orphan-min-age` for sweeping stale temp files (`.staging/` and legacy locations; only the `.gc.lock` holder runs it) |
+| `orphanEphemeralGrace` | `1h` | Controller `--orphan-ephemeral-grace`: CSI ephemeral volumes of a vanished node (no lock, stale claim and node lease) are deleted after this long; negative disables |
+| `imageTemplates` | `true` | Controller `--image-templates`: create empty volumes by cloning a per-pool template formatted once per filesystem/size/mkfs options (`<pool>/.templates/`) |
+| `legacyFreezeWindow` | `10m` | Node `--legacy-freeze-window`: after start, also poll v0.x per-volume `freeze.req` files for this long (rolling upgrades from v0.x); negative disables |
 | `maxVolumesPerNode` | `0` | Node `--max-volumes-per-node` publish limit; `0` = unlimited (also the binary default) |
 | `maxConcurrentTrims` | `2` | Node `--max-concurrent-trims` concurrency limit for `FITRIM` |
 | `operationTimeout` | `600s` | Timeout passed to `csi-provisioner`, `csi-resizer`, and `csi-snapshotter` |
@@ -164,6 +167,20 @@ Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-c
 | `metrics.enabled` / `metrics.port` | `true` / `9809` | The binary's `--metrics-addr` defaults to `""` (metrics server disabled); when enabled the chart passes `--metrics-addr=:<port>` (`:9809`) and creates `<release>-controller-metrics` and `<release>-node-metrics` `ClusterIP` Services |
 | `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | Creates a `monitoring.coreos.com/v1` `ServiceMonitor` when both `metrics.enabled` and `metrics.serviceMonitor.enabled` are `true` |
 | `logLevel` | `info` | Driver log level (`debug`, `info`, `warn`, `error`) |
+
+## Upgrading from v0.x
+
+The pool layout is read in place: existing volumes, snapshots and ephemeral volumes stay where they are, and only new objects go to the sharded `volumes/`, `snapshots/` and `ephemeral/` directories. Controller and node plugins of both versions interoperate during a rolling upgrade: a v1 node keeps polling v0.x `freeze.req` files for `legacyFreezeWindow`, and a v1 controller only uses a node's inbox when that node has a live node lease.
+
+Chart values changed shape; migrate before `helm upgrade`:
+
+| v0.x | v1 |
+| --- | --- |
+| `snapshotClass: {create, name, strategy, allowLiveCopy, deletionPolicy}`, created by default as `loop-csi-snapclass` | `snapshotClasses: [{name, strategy, allowLiveCopy, deletionPolicy, isDefaultClass}]`, empty by default: add the old class as an entry or the upgrade deletes it |
+| `create` keys on snapshot classes | removed: every list entry is created |
+| `controller.sidecarResources.*`, `sidecarResources.*` | `sidecars.resources.defaults` and `sidecars.resources.<container-name>` |
+| `maxVolumesPerNode: 128` (default) | default `0` (unlimited): set it explicitly to keep a limit |
+| `reservedBlocksPercentage` documented as `5` | default `0` (what v0.x actually used) |
 
 ## Raw Block Volumes
 

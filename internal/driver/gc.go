@@ -323,7 +323,7 @@ func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, e
 			continue
 		}
 		if l != nil {
-			if leaseAlive(root, l, now, grace, nil) {
+			if leaseAlive(root, l, now, grace) {
 				continue
 			}
 		}

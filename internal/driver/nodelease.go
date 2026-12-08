@@ -169,15 +169,11 @@ func removeNodeLease(poolRoot, node, bootID string) error {
 	return nil
 }
 
-// nodeLeaseCache memoizes node lease reads during one controller call that
-// checks many volumes (ListVolumes).
-type nodeLeaseCache map[string]*NodeLease
-
 // leaseAlive reports whether the holder of a per-volume lease is alive: the
 // lease itself was renewed within ttl (v0.x nodes), or the holder's node
 // lease in the same pool was, and the holder has not rebooted since it
 // claimed the volume.
-func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration, cache nodeLeaseCache) bool {
+func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) bool {
 	if l == nil {
 		return false
 	}
@@ -187,17 +183,10 @@ func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration, cac
 	if l.Node == "" {
 		return false
 	}
-	nl, ok := cache[l.Node]
-	if !ok {
-		var err error
-		nl, err = readNodeLease(poolRoot, l.Node)
-		if err != nil {
-			// Unreadable is not proof of death: stay on the safe side.
-			return true
-		}
-		if cache != nil {
-			cache[l.Node] = nl
-		}
+	nl, err := readNodeLease(poolRoot, l.Node)
+	if err != nil {
+		// Unreadable is not proof of death: stay on the safe side.
+		return true
 	}
 	if nl == nil || now.Sub(nl.Heartbeat) >= ttl {
 		return false
