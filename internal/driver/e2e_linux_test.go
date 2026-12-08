@@ -44,7 +44,7 @@ import (
 
 const (
 	testPoolE2E  = "e2e"
-	e2eBasePin   = `{"imageRef":"example.com/base:v1","imageDigest":"sha256:abcd"}`
+	e2eAppMeta   = `{"app":"example","version":"v1"}`
 	e2eHelloBody = "from node-a\n"
 )
 
@@ -96,8 +96,8 @@ func TestE2ERealKernel(t *testing.T) {
 	// Online expansion.
 	e2eTestExpand(ctx, t, ctrl, a, vol.GetVolumeId(), ta)
 
-	// Online snapshot under a freeze, restore, and read raw via ext4 + commit.WriteLayer.
-	restoredID, snapID := e2eTestSnapshotRestoreAndCommit(ctx, t, ctrl, b, pools[testPoolE2E], vol.GetVolumeId(), ta)
+	// Online snapshot under a freeze, restore, and read the raw image from userspace.
+	restoredID, snapID := e2eTestSnapshotRestoreAndRawRead(ctx, t, ctrl, b, pools[testPoolE2E], vol.GetVolumeId(), ta)
 
 	// Trim on unpublish and takeover on node-b.
 	e2eTestTrimAndTakeover(t, a, b, vol, img, ta, tb, big)
@@ -165,10 +165,10 @@ func e2ePopulateVolume(t *testing.T, ta string) string {
 	if err := syscall.Setxattr(filepath.Join(ta, "upper", "replaced"), "trusted.overlay.opaque", []byte("y"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(ta, ".meta"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(ta, "app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ta, ".meta", "base-image.json"), []byte(e2eBasePin), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ta, "app", "metadata.json"), []byte(e2eAppMeta), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	big := filepath.Join(ta, "big")
@@ -194,7 +194,7 @@ func e2eTestMMPGuard(t *testing.T, img string) {
 		dir := t.TempDir()
 		start := time.Now()
 		// MMP is only checked for read-write mounts.
-		err = LinuxHost{}.MountExt4(dev.Path, dir, nil)
+		err = LinuxHost{}.MountFS(dev.Path, dir, string(FSTypeExt4), nil)
 		if err == nil {
 			_ = syscall.Unmount(dir, 0)
 			t.Fatal("a second mount of a live MMP image succeeded")
@@ -221,7 +221,7 @@ func e2eTestExpand(ctx context.Context, t *testing.T, ctrl *ControllerServer, no
 	}
 }
 
-func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *ControllerServer, node *NodeServer, pool Pool, volID, ta string) (string, string) {
+func e2eTestSnapshotRestoreAndRawRead(ctx context.Context, t *testing.T, ctrl *ControllerServer, node *NodeServer, pool Pool, volID, ta string) (string, string) {
 	t.Helper()
 	// 1. Automatic host-side freeze coordinated between ControllerServer and NodeServer.
 	snap, err := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
@@ -234,21 +234,18 @@ func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *Co
 		t.Fatalf("frozen snapshot superblock = %+v, %v (a frozen ext4 has a clean journal)", ssb, err)
 	}
 
-	// 2. Rolling-upgrade compatibility: external caller already holds FIFREEZE.
+	// 2. Another agent already holds FIFREEZE: it may thaw at any moment, so
+	// the snapshot is refused (Aborted, retried by the snapshotter) rather
+	// than copied under a freeze the driver does not own.
 	if err := loopdev.Freeze(ta); err != nil {
 		t.Fatal(err)
 	}
-	preFrozenSnap, pfErr := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+	_, pfErr := ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
 		Name: "snapshot-e2e-prefrozen", SourceVolumeId: volID, Parameters: map[string]string{"allowLiveCopy": strTrue}})
 	if thawErr := loopdev.Thaw(ta); thawErr != nil {
 		t.Fatal(thawErr)
 	}
-	if pfErr != nil {
-		t.Fatal(pfErr)
-	}
-	if _, delErr := ctrl.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: preFrozenSnap.GetSnapshot().GetSnapshotId()}); delErr != nil {
-		t.Fatal(delErr)
-	}
+	wantCode(t, pfErr, codes.Aborted, "live snapshot of a volume frozen by another agent")
 
 	// Restore and read it raw (readOnlyMode=raw) as well as mounted read-only.
 	rresp, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
@@ -272,9 +269,9 @@ func e2eTestSnapshotRestoreAndCommit(ctx context.Context, t *testing.T, ctrl *Co
 	if err != nil || string(out) != e2eHelloBody {
 		t.Fatalf("debugfs cat /hello from the raw restored image = %q, %v", out, err)
 	}
-	pinOut, err := exec.Command("debugfs", "-R", "cat /.meta/base-image.json", rawDiskPath).Output()
-	if err != nil || string(pinOut) != e2eBasePin {
-		t.Fatalf("debugfs cat /.meta/base-image.json = %q, %v", pinOut, err)
+	metaOut, err := exec.Command("debugfs", "-R", "cat /app/metadata.json", rawDiskPath).Output()
+	if err != nil || string(metaOut) != e2eAppMeta {
+		t.Fatalf("debugfs cat /app/metadata.json = %q, %v", metaOut, err)
 	}
 	if err := os.WriteFile(filepath.Join(traw, "x"), nil, 0o644); err == nil {
 		t.Fatal("raw publish is writable")
@@ -654,7 +651,7 @@ func TestE2EBlockVolume(t *testing.T) {
 	vol := c.createVolume("pvc-block", MinVolumeSize, blkRW,
 		map[string]string{ParamVolumeMode: string(VolModeBlock)}, nil)
 	img := imagePath(c.pool, "pvc-block")
-	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+	if _, err := readSuperblock(img); !errors.Is(err, errUnrecognizedFS) {
 		t.Fatalf("block volume should be unformatted sparse image, readSuperblock err = %v", err)
 	}
 
@@ -831,7 +828,7 @@ func TestE2ELUKS2Encrypted(t *testing.T) {
 		}
 	})
 	img := imagePath(c.pool, "pvc-luks")
-	if _, err := readSuperblock(img); !errors.Is(err, errNoExt4) {
+	if _, err := readSuperblock(img); !errors.Is(err, errUnrecognizedFS) {
 		t.Fatalf("encrypted volume should skip controller formatting, err = %v", err)
 	}
 
@@ -1058,9 +1055,14 @@ func TestE2EInspectAndCleanTemp(t *testing.T) {
 		t.Fatalf("FormatInspectJSON decode = %+v, %v", decoded, err)
 	}
 
-	removed, err := CleanPoolTempFiles(c.pool, time.Hour, now, nil)
+	// Sharded volume directories are only walked by the deep clean
+	// (inspect --clean-temp); the periodic pass reads .staging only.
+	if removed, err := CleanPoolTempFiles(c.pool, time.Hour, now, nil); err != nil || removed != 0 {
+		t.Fatalf("CleanPoolTempFiles = %d, %v; want 0, nil", removed, err)
+	}
+	removed, err := CleanPoolTempFilesDeep(c.pool, time.Hour, now, nil)
 	if err != nil || removed != 1 {
-		t.Fatalf("CleanPoolTempFiles = %d, %v; want 1, nil", removed, err)
+		t.Fatalf("CleanPoolTempFilesDeep = %d, %v; want 1, nil", removed, err)
 	}
 	if _, err := os.Lstat(staleTmp); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("stale temp file still present: %v", err)
@@ -1119,10 +1121,16 @@ func TestE2ELiveSnapshotRestoreUUID(t *testing.T) {
 		t.Fatalf("live snapshot failed: %v", err)
 	}
 
+	restoreStart := time.Now()
 	restored := c.createVolume("pvc-live-uuid-restored", MinVolumeSize, rwCap, nil,
 		&csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
 			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.GetSnapshot().GetSnapshotId()},
 		}})
+	// B-2: the UUID is rewritten in process; tune2fs used to wait ~42s on
+	// the copied, still active MMP block.
+	if d := time.Since(restoreStart); d > 10*time.Second {
+		t.Errorf("restore of a live ext4 snapshot took %s", d)
+	}
 	restoredUUID := ext4UUIDOf(t, imagePath(c.pool, "pvc-live-uuid-restored"))
 	if restoredUUID == "" || restoredUUID == srcUUID {
 		t.Fatalf("expected regenerated UUID != %q, got %q", srcUUID, restoredUUID)
@@ -1146,5 +1154,198 @@ func TestE2ELiveSnapshotRestoreUUID(t *testing.T) {
 	c.deleteVolumes(restored.GetVolumeId(), vol.GetVolumeId())
 	if _, err := c.ctrl.DeleteSnapshot(c.ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap.GetSnapshot().GetSnapshotId()}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestE2EExt4InProcessUUID(t *testing.T) {
+	if os.Getenv("LOOP_CSI_E2E_POOL") == "" {
+		t.Skip("LOOP_CSI_E2E_POOL is not set")
+	}
+	img := filepath.Join(t.TempDir(), "disk.img")
+	if err := createImageWithOptions(context.Background(), ExecRunner{}, img, CreateImageOptions{
+		Size: 256 << 20, FSType: FSTypeExt4, MMP: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := ext4UUIDOf(t, img)
+	handled, err := regenerateExt4UUID(img)
+	if err != nil || !handled {
+		t.Fatalf("regenerateExt4UUID on a mkfs image = %v, %v; want handled", handled, err)
+	}
+	after := ext4UUIDOf(t, img)
+	if after == before {
+		t.Fatalf("UUID unchanged: %s", after)
+	}
+	if out, err := exec.Command(cmdE2fsck, "-fn", img).CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck -fn after in-process UUID change: %v\n%s", err, out)
+	}
+	out, err := exec.Command("dumpe2fs", "-h", img).CombinedOutput()
+	if err != nil {
+		t.Fatalf("dumpe2fs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "MMP") {
+		t.Fatalf("dumpe2fs lacks MMP info:\n%s", out)
+	}
+}
+
+func TestE2EXFSLiveSnapshotUUID(t *testing.T) {
+	if _, err := exec.LookPath(cmdMkfsXFS); err != nil {
+		t.Skip("mkfs.xfs not installed")
+	}
+	c := setupE2ECluster(t, 0)
+	xfsCap := e2eMountCap(string(FSTypeXFS), nil, false)
+	vol := c.createVolume("pvc-xfs-live-src", 512<<20, xfsCap, map[string]string{ParamFsType: string(FSTypeXFS)}, nil)
+	srcUUID := xfsUUIDOf(t, imagePath(c.pool, "pvc-xfs-live-src"))
+	ta := filepath.Join(t.TempDir(), "src")
+	if err := c.publish(c.nodeA, vol, ta, false, xfsCap, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ta, "data"), []byte("xfs-live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.ctrl.CreateSnapshot(c.ctx, &csi.CreateSnapshotRequest{
+		Name: "snap-xfs-live", SourceVolumeId: vol.GetVolumeId(),
+		Parameters: map[string]string{ParamAllowLiveCopy: strTrue},
+	})
+	if err != nil {
+		t.Fatalf("live xfs snapshot: %v", err)
+	}
+	restored := c.createVolume("pvc-xfs-live-restored", 512<<20, xfsCap, map[string]string{ParamFsType: string(FSTypeXFS)},
+		&csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.GetSnapshot().GetSnapshotId()},
+		}})
+	// B-1: the restored volume must mount on the same node as its source,
+	// which the kernel refuses for a duplicate XFS UUID.
+	tb := filepath.Join(t.TempDir(), "restored")
+	if err := c.publish(c.nodeA, restored, tb, false, xfsCap, nil); err != nil {
+		t.Fatalf("publish restored live xfs snapshot next to its source: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(tb, "data"))
+	if err != nil || string(got) != "xfs-live\n" {
+		t.Fatalf("restored payload = %q, %v", got, err)
+	}
+	if err := unpublish(c.nodeA, restored, tb); err != nil {
+		t.Fatal(err)
+	}
+	if u := xfsUUIDOf(t, imagePath(c.pool, "pvc-xfs-live-restored")); u == srcUUID {
+		t.Fatalf("restored xfs UUID %s equals its source", u)
+	}
+	if _, err := os.Lstat(filepath.Join(volumeDir(c.pool, "pvc-xfs-live-restored"), UUIDPendingName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("uuid.pending marker left behind: %v", err)
+	}
+	if err := unpublish(c.nodeA, vol, ta); err != nil {
+		t.Fatal(err)
+	}
+	c.deleteVolumes(restored.GetVolumeId(), vol.GetVolumeId())
+	if _, err := c.ctrl.DeleteSnapshot(c.ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap.GetSnapshot().GetSnapshotId()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLinuxMountTableCacheFollowsMounts(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := t.TempDir()
+	h := LinuxHost{}
+	if st, err := h.MountState(dir); err != nil || st.Mounted {
+		t.Fatalf("before mount: %+v, %v", st, err)
+	}
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, "size=1m"); err != nil {
+		t.Skipf("mount tmpfs: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Unmount(dir, 0) })
+	if st, err := h.MountState(dir); err != nil || !st.Mounted || st.ReadOnly {
+		t.Fatalf("after mount: %+v, %v", st, err)
+	}
+	if err := syscall.Mount("", dir, "", syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.MountState(dir); !st.ReadOnly {
+		t.Fatalf("remount ro not seen: %+v", st)
+	}
+	if err := syscall.Unmount(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.MountState(dir); st.Mounted {
+		t.Fatalf("unmount not seen: %+v", st)
+	}
+}
+
+// TestE2ETemplateVolumes creates ext4 and XFS volumes from cached templates:
+// each must carry its own UUID, pass fsck and mount next to its siblings.
+func TestE2ETemplateVolumes(t *testing.T) {
+	c := setupE2ECluster(t, 0)
+	c.ctrl.ImageTemplates = true
+	type fsCase struct {
+		fs     FSType
+		uuidOf func(*testing.T, string) string
+		check  []string
+	}
+	cases := []fsCase{{FSTypeExt4, ext4UUIDOf, []string{cmdE2fsck, "-fn"}}}
+	if _, err := exec.LookPath(cmdMkfsXFS); err == nil {
+		cases = append(cases, fsCase{FSTypeXFS, xfsUUIDOf, []string{"xfs_repair", "-n"}})
+	}
+	for _, fc := range cases {
+		mcap := e2eMountCap(string(fc.fs), nil, false)
+		seen := map[string]string{}
+		for i := range 3 {
+			name := fmt.Sprintf("pvc-tpl-%s-%d", fc.fs, i)
+			start := time.Now()
+			vol := c.createVolume(name, 512<<20, mcap, map[string]string{ParamFsType: string(fc.fs)}, nil)
+			t.Logf("%s: created in %v", name, time.Since(start))
+			meta, err := readJSON[volumeMeta](volumeMetaPath(c.pool, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.CopyMethod != string(CopyTemplate) {
+				t.Fatalf("%s: CopyMethod = %q, want template", name, meta.CopyMethod)
+			}
+			img := imagePath(c.pool, name)
+			u := fc.uuidOf(t, img)
+			if prev, dup := seen[u]; dup {
+				t.Fatalf("%s shares UUID %s with %s", name, u, prev)
+			}
+			seen[u] = name
+			args := append(append([]string{}, fc.check[1:]...), img)
+			if out, err := exec.Command(fc.check[0], args...).CombinedOutput(); err != nil {
+				t.Fatalf("%s %s: %v\n%s", fc.check[0], name, err, out)
+			}
+			target := filepath.Join(t.TempDir(), name)
+			if err := c.publish(c.nodeA, vol, target, false, mcap, nil); err != nil {
+				t.Fatalf("publish %s next to its template siblings: %v", name, err)
+			}
+			t.Cleanup(func() { _ = unpublish(c.nodeA, vol, target) })
+		}
+	}
+}
+
+// TestLinuxOpenBeneathRejectsSymlinkComponents checks that a symlink in any
+// component below a pool root is refused, not only in the last one.
+func TestLinuxOpenBeneathRejectsSymlinkComponents(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "ok"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	registerAnchorRoot(root)
+	if b, err := readFileNoFollow(filepath.Join(root, "real", "ok")); err != nil || string(b) != "ok" {
+		t.Fatalf("read inside root = %q, %v", b, err)
+	}
+	_, err := readFileNoFollow(filepath.Join(root, "link", "secret"))
+	if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("read through symlinked directory = %v; want ErrSymlink", err)
+	}
+	if openat2Unsupported.Load() {
+		t.Skip("kernel lacks openat2")
 	}
 }

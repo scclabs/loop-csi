@@ -4,9 +4,10 @@
 
 | Layer | Command | What it covers |
 | --- | --- | --- |
-| Unit | `make test` | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, topology, capacity, QoS, LUKS2, metrics, volume stats). |
-| Kernel E2E | `make test-e2e-linux` | Real loop devices, `ext4`/`xfs`, `metadata_csum_seed` + MMP, `FIFREEZE`/`FITRIM`, OFD locks, raw block (`KeepBound`), LUKS2 (`cryptsetup` + `dmsetup` resize), mount options/`bytesPerInode`, periodic online `FITRIM`, early freeze expiry, live-snapshot UUID regen, and `inspect --clean-temp`, in a privileged container. |
+| Unit | `make test` (`go test -race ./...`) | Controller and node logic against a fake host and fake loop devices (fencing, idempotency, recovery after plugin restart, heartbeat shutdown order, readers vs writers, pool guard, topology, capacity, QoS, LUKS2, metrics, volume stats, sharded layout and legacy fallback, keyset pagination, node lease and inbox, GC leader, orphan ephemeral GC, template images, in-process ext4 UUID/MMP rewrite). Fuzzers: `FuzzParseVolumeID`, `FuzzParseMountInfo`, `FuzzReadFSUUID`, `FuzzBuildResizedDMTable`. |
+| Kernel E2E | `make test-e2e-linux` | Real loop devices, `ext4`/`xfs`, `metadata_csum_seed` + MMP, `FIFREEZE`/`FITRIM`, OFD locks, raw block (`KeepBound`), LUKS2 (`cryptsetup` + `dmsetup` resize), mount options/`bytesPerInode`, periodic online `FITRIM`, early freeze expiry, live-snapshot UUID regen for ext4 (in process, `e2fsck -fn` clean) and XFS (dirty log, `uuid.pending`), template volumes with unique UUIDs, the event-driven mount table cache, `openat2` symlink refusal, and `inspect --clean-temp`, in a privileged container. |
 | Cluster | `hack/loop-csi-cluster-verify.sh` | Two nodes on a real shared filesystem: functional, fencing and security checks (below). |
+| Scale | `go test -run Scale -bench Scale ./internal/driver` | 10^6-volume `ListVolumes` page and index insert, node agent tick with 10^4 volumes, 10^4-line mount table parse, and a check that a renewal writes only the node lease. |
 | Performance | `hack/loop-csi-bench.sh` | fio and a small-file workload on loop-csi against the filesystem's own CSI driver on the same node. |
 
 ## Cluster verification
@@ -14,16 +15,18 @@
 `hack/loop-csi-cluster-verify.sh` deploys the chart into a scratch namespace and runs:
 
 - **Functional**: T1 provision, T2 write, T3 online expansion, T5 snapshot and restore with a content digest, T6 cross-node takeover, T7 trim on unmount.
-- **Fencing**: T4 second writer refused, S3 read-only publish refused while a writer runs, R2 writer refused while readers exist, S5/R3 fences survive a node plugin restart (read-write and raw), S2 lease renewal.
+- **Fencing**: T4 second writer refused, S3 read-only publish refused while a writer runs, R2 writer refused while readers exist, S5/R3 fences survive a node plugin restart (read-write and raw), S2 static volume claim kept alive by the renewed node lease, plus the node's control inbox.
 - **Readers**: R1 concurrent read-only mounts on two nodes, R2 snapshot and clone allowed while readers exist, R3 raw publish readable from userspace (`debugfs`) and not writable.
 - **Security**: S1 workload pods see no loop devices and cannot mount, S4 snapshots of mounted volumes refused without `allowLiveCopy`, S6 a pool on the node's local disk and an unknown StorageClass parameter refused, S7 RBAC (controller cannot read secrets or create pods, node plugin has no API access), no container restarts.
 - **fsGroup**: R3 an unprivileged pod with `fsGroup` writes the volume.
-- **v0.2.0 features**: V1 Prometheus `/metrics` services and scrapes, V2 `bytesPerInode` + allowlisted `mountOptions` (and invalid option rejection), V3 `CSINode` capacity + topology + `CSIStorageCapacity` + `WaitForFirstConsumer`, V4 HA controller failover + `PodDisruptionBudget`, V5 periodic online `FITRIM` space reclamation, V6 `loop-csi inspect --json` & `--clean-temp`, V7 online `allowLiveClone`, V8 `xfs` + online `xfs_growfs` + concurrent RW/`nouuid` RO clones, V9 raw `Block` volumes + online resize + cross-node fencing, V10 CSI inline ephemeral + generic ephemeral volumes, V11 LUKS2 encrypted volumes + online resize + cross-node move, V12 cgroup v2 `io.max` QoS / graceful fallback and zero driver container restarts.
+- **v0.2.0 features**: V1 Prometheus `/metrics` services and scrapes, V2 `bytesPerInode` + allowlisted `mountOptions` (and invalid option rejection), V3 `CSINode` capacity + topology + `CSIStorageCapacity` + `WaitForFirstConsumer`, V4 HA controller failover + `PodDisruptionBudget`, V5 periodic online `FITRIM` space reclamation, V6 `loop-csi inspect --json` & `--clean-temp`, V7 online `allowLiveClone`, V8 `xfs` + online `xfs_growfs` + concurrent RW/`nouuid` RO clones, V9 raw `Block` volumes + online resize + cross-node fencing, V10 CSI inline ephemeral + generic ephemeral volumes, V11 LUKS2 encrypted volumes + online resize + cross-node move, V12 cgroup v2 `io.max` QoS / graceful fallback.
+- **v1.0 features**: V13 live-snapshot restore for `ext4` and `xfs` mounted read-write next to its still-mounted source with its own filesystem UUID, provisioned within 40 s (no MMP stall); V14 volumes cloned from a cached template image, each with a unique UUID; zero driver container restarts across the suite. Pool paths follow the sharded v1 layout, and the suite can run next to an installed release (`DRIVER`, `POOL_DIR`).
 
 Results on a Kubernetes 1.32 cluster (Ubuntu 22.04, kernel 5.15) with two nodes:
 
 | Version | Pool | directIO | Result |
 | --- | --- | --- | --- |
+| v1.0 | IBM Storage Scale (GPFS) | `off` | 76/76 passed (ext4 & xfs live-snapshot restores in 3s each, template clones, node lease & inbox; V12 note: cgroup v2 `io` controller not delegated to pod cgroups; graceful fallback verified) |
 | v0.2.0 | IBM Storage Scale (GPFS) | `off` | 71/71 passed (V12 note: cgroup v2 `io` controller not delegated to pod cgroups; graceful fallback verified) |
 | v0.1.0 | IBM Storage Scale (GPFS) | `off` | 36/36 passed |
 | v0.1.0 | VAST NFSv3 (`nconnect=16`) | `required` | 35/35 passed; T7 noted: NFSv3 cannot punch holes, so trim does not return space |

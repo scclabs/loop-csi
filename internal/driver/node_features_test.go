@@ -442,7 +442,7 @@ func (r *featureRunner) readDevSB(devPath string) (Superblock, error) {
 	defer r.mu.Unlock()
 	sb, ok := r.devSBs[devPath]
 	if !ok {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	return sb, nil
 }
@@ -496,6 +496,12 @@ func newNodeTestEnv(t *testing.T) *nodeTestEnv {
 
 func (e *nodeTestEnv) node(name string) (*NodeServer, *featureHost, *fakeCrypt, *fakeQoS) {
 	e.t.Helper()
+	return e.nodeWith(name, nil)
+}
+
+// nodeWith is node with a hook to adjust the configuration before Start.
+func (e *nodeTestEnv) nodeWith(name string, configure func(*NodeServer)) (*NodeServer, *featureHost, *fakeCrypt, *fakeQoS) {
+	e.t.Helper()
 	fh := newFeatureHost()
 	fc := newFakeCrypt()
 	fq := newFakeQoS()
@@ -516,6 +522,9 @@ func (e *nodeTestEnv) node(name string) (*NodeServer, *featureHost, *fakeCrypt, 
 		AllowUnsharedPools: true,
 		readDevSB:          e.runner.readDevSB,
 		readDevSz:          e.runner.readDevSz,
+	}
+	if configure != nil {
+		configure(n)
 	}
 	if err := n.Start(e.t.Context()); err != nil {
 		e.t.Fatal(err)
@@ -999,7 +1008,7 @@ func TestNodeInlineEphemeralLifecycle(t *testing.T) {
 		t.Fatalf("publish ephemeral fs: %v", err)
 	}
 
-	ephDir := filepath.Join(e.pool.Path, EphemeralDir, nfEphID)
+	ephDir := ephemeralVolumeDir(e.pool, nfEphID)
 	st, err := os.Stat(filepath.Join(ephDir, ImageName))
 	if err != nil || st.Size() != 4<<30 {
 		t.Fatalf("ephemeral image = %v, %v; want 4Gi", st, err)
@@ -1032,7 +1041,7 @@ func TestNodeInlineEphemeralLifecycle(t *testing.T) {
 		t.Fatalf("publish ephemeral block: %v", err)
 	}
 	v := a.get(VolumeID{Name: sanitizeEphemeralName(weirdID)})
-	if v == nil || !v.Ephemeral || !strings.HasPrefix(v.EphemeralDir, filepath.Join(e.pool.Path, EphemeralDir)+string(filepath.Separator)) {
+	if v == nil || !v.Ephemeral || !strings.HasPrefix(v.EphemeralDir, filepath.Join(e.pool.Path, ShardEphemeralDir)+string(filepath.Separator)) {
 		t.Fatalf("unexpected ephemeral volume state: %+v", v)
 	}
 
@@ -1168,9 +1177,9 @@ func TestNodeEncryptedLUKS2Filesystem(t *testing.T) {
 	orderMu.Unlock()
 	idxUnmount := slices.IndexFunc(evCopy, func(s string) bool { return strings.HasPrefix(s, "unmount ") && strings.Contains(s, "mounts") })
 	idxClose := slices.Index(evCopy, "close "+mapperName)
-	idxClear := slices.Index(evCopy, "clear "+nfPodUID+" "+testLoopDev)
-	if idxUnmount < 0 || idxUnmount >= idxClose || idxClose >= idxClear {
-		t.Errorf("unexpected teardown order (want unmount < crypt.Close < qos.Clear), events=%v", evCopy)
+	idxClear := slices.Index(evCopy, "clear "+nfPodUID+" "+devMapperDir+"/"+mapperName)
+	if idxUnmount < 0 || idxClear < 0 || idxUnmount >= idxClear || idxClear >= idxClose {
+		t.Errorf("unexpected teardown order (want unmount < qos.Clear(dm) < crypt.Close), events=%v", evCopy)
 	}
 
 	// RO publish on encrypted volume opens LUKS without reformatting.
@@ -1276,8 +1285,7 @@ func TestNodeQoSAndAttrsLiveReload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, _, _, fq := e.node(testNodeA)
-	a.LeaseInterval = 15 * time.Millisecond
+	a, _, _, fq := e.nodeWith(testNodeA, func(n *NodeServer) { n.LeaseInterval = 15 * time.Millisecond })
 	ctx := t.Context()
 	target := filepath.Join(t.TempDir(), "qos")
 
@@ -1376,9 +1384,10 @@ func TestNodePeriodicTrimAndMetrics(t *testing.T) {
 	v1 := e.createDisk("pvc-trim-1", CreateImageOptions{FSType: FSTypeExt4, MMP: true})
 	v2 := e.createDisk("pvc-trim-2", CreateImageOptions{FSType: FSTypeExt4, MMP: true})
 
-	a, ha, _, _ := e.node(testNodeA)
-	a.LeaseInterval = 20 * time.Millisecond
-	a.FreezePollInterval = 10 * time.Millisecond
+	a, ha, _, _ := e.nodeWith(testNodeA, func(n *NodeServer) {
+		n.LeaseInterval = 20 * time.Millisecond
+		n.FreezePollInterval = 10 * time.Millisecond
+	})
 	a.trimSem = make(chan struct{}, 1)
 
 	var inFlight atomic.Int32
@@ -1502,10 +1511,11 @@ func TestNodeEncryptedXFSAndLeaseFailureMetric(t *testing.T) {
 		t.Errorf("expected Crypt.Resize + xfs_growfs on encrypted xfs expand, crypt=%v runner=%v", fc.calls, e.runner.calls)
 	}
 
-	// Simulate lease renewal failure by placing a non-empty directory at the lease path.
+	// Simulate lease renewal failure by placing a non-empty directory at the
+	// node lease path.
 	v := a.get(id)
 	v.heartbeat.Load().stop()
-	lp := leasePath(e.pool, nfEncXFSVol)
+	lp := nodeLeasePath(e.pool.Path, a.NodeID)
 	_ = os.Remove(lp)
 	if err := os.MkdirAll(filepath.Join(lp, "keep"), 0o700); err != nil {
 		t.Fatal(err)

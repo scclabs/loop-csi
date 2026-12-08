@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 // loop-csi is a Kubernetes CSI driver that serves ReadWriteOnce volumes as
-// sparse ext4 images (disk.img) on a shared filesystem (GPFS, VAST NFS,
-// CephFS). One binary serves both roles:
+// sparse ext4 or XFS images (disk.img, optionally LUKS2-encrypted or exposed
+// as a raw block device) on a shared filesystem (GPFS, VAST NFS, CephFS).
+// One binary serves both roles:
 //
 //	--mode=controller  next to csi-provisioner, csi-resizer, csi-snapshotter
 //	--mode=node        in a privileged DaemonSet next to node-driver-registrar
@@ -86,6 +87,8 @@ type runConfig struct {
 	overprovisionRatio    float64
 	orphanCleanupInterval time.Duration
 	orphanMinAge          time.Duration
+	orphanEphemeralGrace  time.Duration
+	imageTemplates        bool
 	maxConcurrentTrims    int
 	cgroupRoot            string
 }
@@ -167,6 +170,15 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 		"Interval for controller background orphan temp file cleanup (0 disables).")
 	flag.DurationVar(&cfg.orphanMinAge, "orphan-min-age", time.Hour,
 		"Minimum age before an orphan temporary file is removed by garbage collection.")
+	flag.DurationVar(&cfg.orphanEphemeralGrace, "orphan-ephemeral-grace", time.Hour,
+		"How long a CSI ephemeral volume must look abandoned (no lock, stale lease and node lease) "+
+			"before controller garbage collection deletes it (negative disables).")
+	flag.BoolVar(&cfg.imageTemplates, "image-templates", true,
+		"Format each distinct filesystem/size/mkfs-option combination once into <pool>/.templates "+
+			"and create new volumes by cloning it (reflink or sparse copy) plus a UUID change.")
+	flag.DurationVar(&node.LegacyFreezeWindow, "legacy-freeze-window", driver.DefaultLegacyFreezeWindow,
+		"How long after start a node also polls v0.x per-volume freeze.req files, "+
+			"for live snapshots by a not yet upgraded controller (negative disables).")
 	flag.IntVar(&cfg.maxConcurrentTrims, "max-concurrent-trims", 2,
 		"Maximum concurrent periodic FITRIM operations on a node.")
 	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
@@ -213,7 +225,7 @@ func runInspect(args []string) error {
 			if driver.CheckPool(p, allowLocal) != nil {
 				continue
 			}
-			removed, cleanErr := driver.CleanPoolTempFiles(p, minAge, now, nil)
+			removed, cleanErr := driver.CleanPoolTempFilesDeep(p, minAge, now, nil)
 			if cleanErr != nil {
 				return fmt.Errorf("clean temp files in pool %s: %w", p.Name, cleanErr)
 			}
@@ -322,6 +334,8 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 			OverprovisionRatio:    cfg.overprovisionRatio,
 			OrphanCleanupInterval: cfg.orphanCleanupInterval,
 			OrphanMinAge:          cfg.orphanMinAge,
+			OrphanEphemeralGrace:  cfg.orphanEphemeralGrace,
+			ImageTemplates:        cfg.imageTemplates,
 			EnableTopology:        cfg.enableTopology,
 			Metrics:               metrics,
 			Log:                   log.WithName("controller"),
@@ -362,6 +376,9 @@ func runNodeMode(
 	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
 	node.CgroupRoot = cfg.cgroupRoot
 	node.Metrics = metrics
+	if err := loopdev.Available(); err != nil {
+		return fmt.Errorf("node plugin prerequisites: %w", err)
+	}
 	identity.Ready = loopdev.Available
 	node.StateDir = cfg.stateDir
 	node.Host = host

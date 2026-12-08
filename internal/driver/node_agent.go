@@ -1,0 +1,281 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// DefaultLegacyFreezeWindow is how long after start a node also polls the
+// v0.x per-volume freeze.req files, so a controller that has not been
+// upgraded yet can still take live snapshots during a rolling upgrade.
+const DefaultLegacyFreezeWindow = 10 * time.Minute
+
+// inboxFullScanInterval bounds how long an inbox change can go unnoticed on a
+// filesystem whose directory mtime is coarse or cached.
+const inboxFullScanInterval = time.Second
+
+// attrsResyncFactor sets the slow attrs.json resync period as a multiple of
+// the lease interval (5 minutes by default). Changes made through
+// ControllerModifyVolume are delivered at once through the inbox; the resync
+// only catches edits made by hand or by an older controller.
+const attrsResyncFactor = 30
+
+// agentPool is the node agent's view of one pool with active read-write
+// volumes.
+type agentPool struct {
+	root      string
+	vols      map[string]*nodeVolume // by volume name (non-ephemeral only)
+	active    int
+	leased    bool
+	lastMtime time.Time
+	lastScan  time.Time
+}
+
+// agentSettings is the configuration the agent reads, captured at Start so
+// the agent never reads NodeServer fields that callers may still adjust.
+type agentSettings struct {
+	leaseInterval time.Duration
+	pollInterval  time.Duration
+	now           func() time.Time
+}
+
+func (n *NodeServer) agentConfig() agentSettings {
+	s := agentSettings{leaseInterval: n.LeaseInterval, pollInterval: n.FreezePollInterval, now: n.Now}
+	if s.leaseInterval <= 0 {
+		s.leaseInterval = DefaultLeaseInterval
+	}
+	if s.pollInterval <= 0 {
+		s.pollInterval = DefaultFreezePollInterval
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	return s
+}
+
+// runAgent is the node's single background loop for shared-filesystem I/O
+// that does not depend on the number of volumes: it renews one node lease
+// per pool and watches one inbox directory per pool, waking the volume a
+// request is for. Per-volume goroutines only run timers (trim) and, while a
+// freeze is active, poll their own request.
+func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<- struct{}) {
+	defer close(done)
+	leaseT := time.NewTicker(cfg.leaseInterval)
+	defer leaseT.Stop()
+	pollT := time.NewTicker(cfg.pollInterval)
+	defer pollT.Stop()
+
+	pools := map[string]*agentPool{}
+	started := cfg.now()
+	rebuild := func() {
+		n.rebuildAgentPools(pools)
+	}
+	rebuild()
+	n.renewNodeLeases(pools, started, cfg.now())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.agentKick:
+			rebuild()
+			n.renewNodeLeases(pools, started, cfg.now())
+		case <-leaseT.C:
+			rebuild()
+			n.renewNodeLeases(pools, started, cfg.now())
+		case <-pollT.C:
+			if n.agentDirty.Swap(false) {
+				rebuild()
+			}
+			for _, p := range pools {
+				if p.active > 0 {
+					n.scanInbox(p)
+				}
+			}
+		}
+	}
+}
+
+// kickAgent asks the agent to refresh its pool view and renew leases now.
+func (n *NodeServer) kickAgent() {
+	n.agentDirty.Store(true)
+	if n.agentKick == nil {
+		return
+	}
+	select {
+	case n.agentKick <- struct{}{}:
+	default:
+	}
+}
+
+// poolRootOf returns the configured pool directory containing path.
+func (n *NodeServer) poolRootOf(path string) string { return poolRootFor(n.Pools, path) }
+
+// poolRootFor returns the directory of the pool containing path, or "".
+func poolRootFor(pools Pools, path string) string {
+	best := ""
+	for _, p := range pools {
+		root := p.Path // cleaned by NewPools
+		if len(root) > len(best) && underDir(path, root) {
+			best = root
+		}
+	}
+	return best
+}
+
+// underDir reports whether path is strictly below dir, without allocating.
+func underDir(path, dir string) bool {
+	return len(path) > len(dir) && path[len(dir)] == filepath.Separator && strings.HasPrefix(path, dir)
+}
+
+func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
+	for _, p := range pools {
+		p.active = 0
+		clear(p.vols)
+	}
+	n.mu.RLock()
+	for id, v := range n.vols {
+		hb := v.heartbeat.Load()
+		if hb == nil || hb.stopped() || v.Lease == "" {
+			continue
+		}
+		root := n.poolRootOf(v.Image)
+		if root == "" {
+			continue
+		}
+		p := pools[root]
+		if p == nil {
+			p = &agentPool{root: root, vols: map[string]*nodeVolume{}}
+			pools[root] = p
+		}
+		p.active++
+		if !v.Ephemeral {
+			p.vols[id.Name] = v
+		}
+	}
+	n.mu.RUnlock()
+}
+
+// renewNodeLeases writes the node lease of every pool with active volumes
+// and drops the lease of pools that no longer have any.
+func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now time.Time) {
+	if !validNodeName(n.NodeID) {
+		return
+	}
+	for root, p := range pools {
+		if p.active == 0 {
+			if p.leased {
+				if err := removeNodeLease(root, n.NodeID, n.bootID); err != nil {
+					n.Log.V(1).Info("Failed to remove idle node lease", "pool", root, "err", err.Error())
+				}
+			}
+			delete(pools, root)
+			continue
+		}
+		var err error
+		if !p.leased {
+			// First lease of this pool: create and check the node's
+			// directories once; renewals then only rewrite the lease.
+			err = ensureNodeDirs(root, n.NodeID)
+		}
+		if err == nil {
+			err = writeNodeLease(root, &NodeLease{
+				Node:          n.NodeID,
+				BootID:        n.bootID,
+				Started:       started,
+				Heartbeat:     now,
+				ActiveVolumes: p.active,
+			})
+		}
+		if err != nil {
+			n.Metrics.IncLeaseRenewalFailure()
+			n.Log.Error(err, "Failed to renew node lease", "pool", root)
+			continue
+		}
+		p.leased = true
+		n.markRenewed(root, now)
+	}
+}
+
+// markRenewed records a successful renewal on every active volume of the
+// pool; it feeds the lease-age volume condition and metric.
+func (n *NodeServer) markRenewed(root string, now time.Time) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	for _, v := range n.vols {
+		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" && underDir(v.Image, root) {
+			hb.renewed.Store(now.UnixNano())
+		}
+	}
+}
+
+// scanInbox reads the pool's inbox when its directory changed (or at least
+// every inboxFullScanInterval) and wakes the volumes requests are for.
+func (n *NodeServer) scanInbox(p *agentPool) {
+	dir := nodeInboxDir(p.root, n.NodeID)
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() {
+		return
+	}
+	wall := time.Now()
+	if st.ModTime().Equal(p.lastMtime) && wall.Sub(p.lastScan) < inboxFullScanInterval {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	p.lastMtime = st.ModTime()
+	p.lastScan = wall
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !e.Type().IsRegular() {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(name, inboxFreezeExt):
+			if v := p.vols[strings.TrimSuffix(name, inboxFreezeExt)]; v != nil {
+				v.wake()
+			}
+		case strings.HasSuffix(name, inboxAttrsExt):
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if v := p.vols[strings.TrimSuffix(name, inboxAttrsExt)]; v != nil {
+				v.attrsDirty.Store(true)
+				v.wake()
+			}
+		}
+	}
+}
+
+// wake nudges the volume's heartbeat goroutine without blocking.
+func (v *nodeVolume) wake() {
+	hb := v.heartbeat.Load()
+	if hb == nil || hb.kick == nil {
+		return
+	}
+	select {
+	case hb.kick <- struct{}{}:
+	default:
+	}
+}

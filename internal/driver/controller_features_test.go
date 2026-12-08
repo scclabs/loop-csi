@@ -330,6 +330,37 @@ func TestCreateVolumeTopologyAndReserveFloor(t *testing.T) {
 	if _, err := e.create(ctrlTestVol1, 0, nil); err != nil {
 		t.Fatalf("idempotent retry under reserve floor failed: %v", err)
 	}
+
+	// Expansion and new snapshots honor the reserve floor too (B-4); a
+	// no-op expansion to the current size still succeeds.
+	vid := VolumeID{Pool: testPoolShared, Name: ctrlTestVol1}
+	st, err := os.Stat(imagePath(e.pool, ctrlTestVol1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.ctrl.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+		VolumeId: vid.String(), CapacityRange: &csi.CapacityRange{RequiredBytes: st.Size() * 2},
+	})
+	wantCode(t, err, codes.ResourceExhausted, "expand below pool reserve floor")
+	if _, err := e.ctrl.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+		VolumeId: vid.String(), CapacityRange: &csi.CapacityRange{RequiredBytes: st.Size()},
+	}); err != nil {
+		t.Fatalf("no-op expand under reserve floor: %v", err)
+	}
+	_, err = e.ctrl.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{SourceVolumeId: vid.String(), Name: "snap-reserve"})
+	wantCode(t, err, codes.ResourceExhausted, "snapshot below pool reserve floor")
+
+	// Expansion persists the new capacity in volume.json.
+	e.ctrl.PoolReservePercent = 0
+	if _, err := e.ctrl.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+		VolumeId: vid.String(), CapacityRange: &csi.CapacityRange{RequiredBytes: st.Size() * 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := readJSON[volumeMeta](volumeMetaPath(e.pool, ctrlTestVol1))
+	if err != nil || m.CapacityBytes != st.Size()*2 {
+		t.Fatalf("volume.json capacity = %d, %v; want %d", m.CapacityBytes, err, st.Size()*2)
+	}
 }
 
 func TestCreateVolumeBlockXFSInodesEncryptedAndMountFlags(t *testing.T) {
@@ -638,6 +669,7 @@ func TestListSnapshotsFiltersAndPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	e.ctrl.ProbeCephSnapshots = func(Pool) bool { return true }
 	all, err := e.ctrl.ListSnapshots(ctx, &csi.ListSnapshotsRequest{})
 	if err != nil {
 		t.Fatalf("ListSnapshots: %v", err)
@@ -701,7 +733,7 @@ func TestControllerModifyVolume(t *testing.T) {
 	}
 
 	// Second call updates only readIopsLimit and must preserve prior fields.
-	e.now = e.now.Add(time.Minute)
+	e.advance(time.Minute)
 	_, err = e.ctrl.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
 		VolumeId: vol.GetVolumeId(),
 		MutableParameters: map[string]string{

@@ -15,23 +15,30 @@ limitations under the License.
 */
 
 // Package driver implements the loop.csi.scclabs.dev CSI driver: RWO volumes
-// stored as sparse ext4 images (disk.img) on a shared filesystem
-// (IBM Storage Scale, VAST NFS, CephFS) and mounted on the node through a
-// loop device with direct I/O.
+// stored as sparse ext4 or XFS images (disk.img) on a shared filesystem
+// (IBM Storage Scale, VAST NFS, CephFS) and attached on the node through a
+// loop device, as a mounted filesystem or a raw block device, optionally
+// behind LUKS2.
 //
 // On-disk layout of one pool (a directory of the shared filesystem mounted
-// at the same path on every node and on the controller):
+// at the same path on every node and on the controller); <h0>/<h1> are two
+// hash shard levels (see layout.go):
 //
-//	<pool>/<volume>/disk.img            the ext4 image
-//	<pool>/<volume>/disk.img.lease      who has it mounted read-write
-//	<pool>/<volume>/volume.json         creation metadata
-//	<pool>/.snapshots/<snap>/disk.img   file snapshots (reflink or copy)
-//	<pool>/.snapshots/<snap>/meta.json
-//	<pool>/<volume>/.snap/<snap>/       CephFS snapshots (snapdir strategy)
+//	<pool>/volumes/<h0>/<h1>/<volume>/disk.img        the image
+//	<pool>/volumes/<h0>/<h1>/<volume>/disk.img.lease  read-write claim
+//	<pool>/volumes/<h0>/<h1>/<volume>/volume.json     creation metadata
+//	<pool>/snapshots/<h0>/<h1>/<snap>/disk.img        file snapshots
+//	<pool>/ephemeral/<h0>/<h1>/<volume>/              CSI ephemeral volumes
+//	<pool>/.nodes/<node>.lease                        node lease
+//	<pool>/.nodes/<node>/inbox/                       freeze / attrs requests
+//	<pool>/.staging/  <pool>/.templates/  <pool>/.gc.lock
+//
+// Pools written by v0.x (<pool>/<volume>, <pool>/.snapshots/<snap>,
+// <pool>/.ephemeral/<volume>) are read in place.
 //
 // Single writer is enforced three times: an OFD write lock on disk.img held
-// by the loop device's own file reference, a heartbeat lease file, and ext4
-// multi-mount protection inside the image.
+// by the loop device's own file reference, the lease claim kept alive by the
+// holder's node lease, and ext4 multi-mount protection inside the image.
 package driver
 
 import (
@@ -57,13 +64,13 @@ const (
 	LeaseName = "disk.img.lease"
 	// VolumeMetaName records how a volume was created.
 	VolumeMetaName = "volume.json"
-	// SnapshotsDir holds file snapshots inside a pool.
+	// SnapshotsDir holds file snapshots of v0.x pools (see layout.go).
 	SnapshotsDir = ".snapshots"
 	// SnapshotMetaName records the source of a file snapshot.
 	SnapshotMetaName = "meta.json"
 	// CephSnapDir is the CephFS virtual snapshot directory.
 	CephSnapDir = ".snap"
-	// EphemeralDir holds CSI ephemeral volumes inside a pool.
+	// EphemeralDir holds CSI ephemeral volumes of v0.x pools (see layout.go).
 	EphemeralDir = ".ephemeral"
 	// AttrsFileName records mutable volume attributes inside a volume directory.
 	AttrsFileName = "attrs.json"
@@ -158,7 +165,9 @@ func NewPools(list []Pool) (Pools, error) {
 		if _, dup := out[p.Name]; dup {
 			return nil, fmt.Errorf("pool %q configured twice", p.Name)
 		}
+		p.Path = filepath.Clean(p.Path)
 		out[p.Name] = p
+		registerAnchorRoot(p.Path)
 	}
 	return out, nil
 }
@@ -317,20 +326,6 @@ func ParseSnapshotID(raw string) (SnapshotID, error) {
 	return SnapshotID{}, fmt.Errorf("snapshot id %q is not <pool>/snap/<name> or <pool>/snapdir/<volume>/<name>", raw)
 }
 
-// Paths of a volume inside its pool.
-func volumeDir(p Pool, name string) string      { return filepath.Join(p.Path, name) }
-func imagePath(p Pool, name string) string      { return filepath.Join(p.Path, name, ImageName) }
-func leasePath(p Pool, name string) string      { return filepath.Join(p.Path, name, LeaseName) }
-func volumeMetaPath(p Pool, name string) string { return filepath.Join(p.Path, name, VolumeMetaName) }
-
-// snapshotImagePath is where a snapshot's image can be read.
-func snapshotImagePath(p Pool, id SnapshotID) string {
-	if id.Kind == SnapshotCephDir {
-		return filepath.Join(p.Path, id.Volume, CephSnapDir, id.Name, ImageName)
-	}
-	return filepath.Join(p.Path, SnapshotsDir, id.Name, ImageName)
-}
-
 // RoundSize turns a CSI capacity range into an image size: at least
 // MinVolumeSize, rounded up to 1 MiB, and within limit when one is set.
 func RoundSize(required, limit int64) (int64, error) {
@@ -393,20 +388,6 @@ func ParseVolMode(raw string) (VolMode, error) {
 		return VolModeBlock, nil
 	}
 	return "", fmt.Errorf("volumeMode %q must be %q or %q", raw, VolModeFilesystem, VolModeBlock)
-}
-
-// QoSParams configures per-volume IOPS and byte-rate limits. Zero means
-// unlimited for that dimension.
-type QoSParams struct {
-	ReadIOPS  int64
-	WriteIOPS int64
-	ReadBPS   int64
-	WriteBPS  int64
-}
-
-// IsZero reports whether all QoS limits are unset (0).
-func (q QoSParams) IsZero() bool {
-	return q.ReadIOPS == 0 && q.WriteIOPS == 0 && q.ReadBPS == 0 && q.WriteBPS == 0
 }
 
 var byteRateSuffixes = []struct {
@@ -632,7 +613,8 @@ const (
 	ReadOnlyMount ReadOnlyMode = "mount"
 	// ReadOnlyRaw bind-mounts the volume directory read-only so the workload
 	// sees disk.img as a regular file and never mounts the filesystem. Used by
-	// unprivileged userspace ext4 readers such as devbox-commit. The node
+	// unprivileged userspace readers that parse the image directly (backup,
+	// export, image-layer tooling). The node
 	// still binds a read-only loop device without autoclear, only so that the
 	// kernel holds the shared lock across plugin restarts.
 	ReadOnlyRaw ReadOnlyMode = "raw"
@@ -666,7 +648,7 @@ type VolumeParams struct {
 	CloneStrategy     SnapshotStrategy
 	Encrypted         bool
 	VolumeMode        VolMode
-	QoS               QoSParams
+	QoS               QoSLimits
 }
 
 // injectedParamPrefixes are key prefixes the CSI sidecars add to the volume
@@ -733,7 +715,7 @@ func parseVolumeParams(in map[string]string, strict bool) (VolumeParams, error) 
 		return VolumeParams{}, err
 	}
 	out.FSType = fsType
-	if _, err := applyQoSParams(in, &out.QoS); err != nil {
+	if _, err := applyQoSLimits(in, &out.QoS); err != nil {
 		return VolumeParams{}, err
 	}
 	return out, nil
@@ -830,7 +812,7 @@ func resolveFSTypeParams(in map[string]string) (FSType, error) {
 	return FSTypeExt4, nil
 }
 
-func applyQoSParams(in map[string]string, dst *QoSParams) (bool, error) {
+func applyQoSLimits(in map[string]string, dst *QoSLimits) (bool, error) {
 	var present bool
 	if v, ok := in[ParamIOPSLimit]; ok {
 		present = true
@@ -954,7 +936,7 @@ type MutableVolumeParams struct {
 	TrimOnUnmount *bool
 	TrimMinLength *uint64
 	TrimInterval  *time.Duration
-	QoS           *QoSParams
+	QoS           *QoSLimits
 }
 
 // ParseMutableParams validates VolumeAttributesClass mutable parameters,
@@ -996,8 +978,8 @@ func ParseMutableParams(in map[string]string) (MutableVolumeParams, error) {
 			return MutableVolumeParams{}, fmt.Errorf("parameter %s=%q: %w", k, v, err)
 		}
 	}
-	var qos QoSParams
-	hasQoS, err := applyQoSParams(in, &qos)
+	var qos QoSLimits
+	hasQoS, err := applyQoSLimits(in, &qos)
 	if err != nil {
 		return MutableVolumeParams{}, err
 	}

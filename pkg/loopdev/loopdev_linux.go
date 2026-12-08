@@ -176,9 +176,12 @@ func hasODirectFlag(f *os.File) (bool, error) {
 	return flags&unix.O_DIRECT != 0, nil
 }
 
-// Available reports whether loop devices can be allocated: /dev/loop-control
-// exists and opens read-write.
+// Available reports whether loop devices can be allocated: the kernel provides
+// LOOP_CONFIGURE and /dev/loop-control exists and opens read-write.
 func Available() error {
+	if !SupportsLoopConfigure() {
+		return errors.New("LOOP_CONFIGURE is unavailable: Linux kernel >= 5.8 is required")
+	}
 	ctl, err := os.OpenFile(loopControl, os.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", loopControl, err)
@@ -251,41 +254,24 @@ func configure(dev, backing *os.File, opts Options, dio bool) error {
 	setFileName(&cfg.Info, backing.Name())
 
 	err := unix.IoctlLoopConfigure(int(dev.Fd()), cfg)
-	if err == nil || (!errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTTY)) {
-		return err
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTTY) {
+		if !SupportsLoopConfigure() {
+			return fmt.Errorf("LOOP_CONFIGURE: %w (kernel >= 5.8 is required)", err)
+		}
+		return fmt.Errorf("LOOP_CONFIGURE: %w", err)
 	}
-	// Kernels before 5.8 have no LOOP_CONFIGURE.
-	return configureLegacy(dev, backing, opts, dio)
+	return err
 }
 
-func configureLegacy(dev, backing *os.File, opts Options, dio bool) error {
-	fd := int(dev.Fd())
-	if err := unix.IoctlSetInt(fd, unix.LOOP_SET_FD, int(backing.Fd())); err != nil {
-		return fmt.Errorf("LOOP_SET_FD: %w", err)
+// SupportsLoopConfigure reports whether the running kernel is new enough
+// (>= 5.8) to provide the atomic LOOP_CONFIGURE ioctl. The node plugin checks
+// this at startup and refuses to run otherwise.
+func SupportsLoopConfigure() bool {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return false
 	}
-	fail := func(step string, err error) error {
-		_ = unix.IoctlSetInt(fd, unix.LOOP_CLR_FD, 0)
-		return fmt.Errorf("%s: %w", step, err)
-	}
-	info := &unix.LoopInfo64{}
-	if !opts.KeepBound {
-		info.Flags = unix.LO_FLAGS_AUTOCLEAR
-	}
-	setFileName(info, backing.Name())
-	if err := unix.IoctlLoopSetStatus64(fd, info); err != nil {
-		return fail("LOOP_SET_STATUS64", err)
-	}
-	if err := unix.IoctlSetInt(fd, unix.LOOP_SET_BLOCK_SIZE, int(opts.BlockSize)); err != nil {
-		return fail("LOOP_SET_BLOCK_SIZE", err)
-	}
-	if dio {
-		// EINVAL here means the kernel refused; the caller reads the flag
-		// back and applies the DirectIO policy.
-		if err := unix.IoctlSetInt(fd, unix.LOOP_SET_DIRECT_IO, 1); err != nil && !errors.Is(err, unix.EINVAL) {
-			return fail("LOOP_SET_DIRECT_IO", err)
-		}
-	}
-	return nil
+	return kernelAtLeast(unix.ByteSliceToString(u.Release[:]), 5, 8)
 }
 
 func setFileName(info *unix.LoopInfo64, name string) {

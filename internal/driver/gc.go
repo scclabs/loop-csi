@@ -25,12 +25,19 @@ import (
 	"time"
 )
 
-const ephemeralDirName = ".ephemeral"
-
-// CleanPoolTempFiles scans <pool>/<vol>, <pool>/.snapshots/<snap>, and
-// <pool>/.ephemeral/<vol> for regular non-symlink temporary files matching
-// ".disk.img.creating-*", ".disk.img.copying-*", or ".*.tmp-*" whose ModTime
-// is at least minAge older than now, verifies path safety, and removes them.
+// CleanPoolTempFiles removes temporary files older than minAge:
+//
+//   - every regular file in <pool>/.staging, where image creation and copies
+//     stage their output (v1 layout);
+//   - temporary files (".disk.img.creating-*", ".disk.img.copying-*",
+//     ".*.tmp-*") in the v0.x locations <pool>/<vol>, <pool>/.snapshots/<snap>
+//     and <pool>/.ephemeral/<vol>.
+//
+// Sharded volume directories are not walked: only small metadata files are
+// written there (via a same-directory temporary file renamed within
+// microseconds), and walking up to 65536 shard directories every pass would
+// cost far more than the rare orphan it could find. CleanPoolTempFilesDeep
+// (loop-csi inspect --clean-temp) walks them on demand.
 func CleanPoolTempFiles(pool Pool, minAge time.Duration, now time.Time, skipDir func(name string) bool) (int, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -49,11 +56,14 @@ func CleanPoolTempFiles(pool Pool, minAge time.Duration, now time.Time, skipDir 
 
 	containers := []string{
 		poolRoot,
-		filepath.Join(poolRoot, SnapshotsDir),
-		filepath.Join(poolRoot, ephemeralDirName),
+		filepath.Join(poolRoot, LegacySnapshotsDir),
+		filepath.Join(poolRoot, LegacyEphemeralDir),
 	}
-	removed := 0
+	removed, stagingErr := cleanStaging(poolRoot, minAge, now)
 	var errs []error
+	if stagingErr != nil {
+		errs = append(errs, stagingErr)
+	}
 	for _, container := range containers {
 		n, cleanErr := cleanContainerSubdirs(poolRoot, container, minAge, now, skipDir)
 		removed += n
@@ -90,6 +100,9 @@ func cleanContainerSubdirs(poolRoot, container string, minAge time.Duration, now
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
 			continue
+		}
+		if container == poolRoot && reservedPoolEntries[name] {
+			continue // sharded layout roots, not legacy volumes
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			continue
@@ -174,4 +187,151 @@ func isOrphanTempName(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(name, ".") && len(name) > 1 && strings.Contains(name[1:], ".tmp-")
+}
+
+// cleanStaging removes regular files in <pool>/.staging older than minAge.
+// Every file there is a temporary that is renamed out on success, so age is
+// the only criterion: a live copy or mkfs keeps its file's mtime current.
+func cleanStaging(poolRoot string, minAge time.Duration, now time.Time) (int, error) {
+	dir := filepath.Join(poolRoot, StagingDir)
+	st, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !st.IsDir() {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		fst, err := os.Lstat(full)
+		if err != nil || !fst.Mode().IsRegular() || now.Sub(fst.ModTime()) < minAge {
+			continue
+		}
+		if err := os.Remove(full); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}
+
+// CleanPoolTempFilesDeep is CleanPoolTempFiles plus a walk of every sharded
+// volume, snapshot and ephemeral directory for orphaned metadata temporaries.
+func CleanPoolTempFilesDeep(pool Pool, minAge time.Duration, now time.Time, skipDir func(name string) bool) (int, error) {
+	removed, err := CleanPoolTempFiles(pool, minAge, now, skipDir)
+	errs := []error{err}
+	root := filepath.Clean(pool.Path)
+	for _, kind := range []string{VolumesDir, ShardSnapshotsDir, ShardEphemeralDir} {
+		entries, lErr := enumerateLayout(root, kind)
+		if lErr != nil {
+			errs = append(errs, lErr)
+			continue
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Dir, filepath.Join(root, kind)+string(filepath.Separator)) {
+				continue // legacy entries were handled above
+			}
+			if skipDir != nil && skipDir(e.Name) {
+				continue
+			}
+			n, cErr := cleanTempDir(root, e.Dir, minAge, now)
+			removed += n
+			if cErr != nil {
+				errs = append(errs, cErr)
+			}
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
+// tryGCLeader takes <pool>/.gc.lock with a non-blocking exclusive OFD lock.
+// Only the holder runs a GC pass over the pool, so HA controller replicas do
+// not scan and delete the same files concurrently. ok is false when another
+// replica holds the lock.
+func tryGCLeader(poolRoot string) (release func(), ok bool, err error) {
+	f, err := openPoolLockFile(filepath.Join(poolRoot, GCLockName))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := lockFile(f, true); err != nil {
+		_ = f.Close()
+		if errors.Is(err, ErrLocked) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return func() { _ = f.Close() }, true, nil
+}
+
+// orphanEphemeralGrace is how long an ephemeral volume must look abandoned
+// (no lock holder, no fresh lease, owner node lease stale) before GC deletes
+// it.
+const orphanEphemeralGrace = time.Hour
+
+// CleanOrphanEphemeral deletes CSI ephemeral volume directories whose node
+// disappeared without unpublishing them (B-7). A directory is deleted only
+// when all of the following hold:
+//
+//   - nobody holds a lock on its disk.img (the cluster lock manager drops the
+//     locks of a dead node);
+//   - its per-volume lease, if any, was last renewed more than grace ago;
+//   - the owner node's lease (<pool>/.nodes/<node>.lease), if any, is older
+//     than grace;
+//   - the directory itself is older than grace (not being created now).
+func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, error) {
+	if grace <= 0 {
+		grace = orphanEphemeralGrace
+	}
+	root := filepath.Clean(pool.Path)
+	entries, err := enumerateLayout(root, ShardEphemeralDir)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, e := range entries {
+		if ensurePoolPathSafe(root, e.Dir) != nil {
+			continue
+		}
+		dst, err := os.Lstat(e.Dir)
+		if err != nil || !dst.IsDir() || now.Sub(dst.ModTime()) < grace {
+			continue
+		}
+		img := filepath.Join(e.Dir, ImageName)
+		if held, _, pErr := probeLock(img); pErr == nil && held {
+			continue
+		} else if pErr != nil && !errors.Is(pErr, os.ErrNotExist) {
+			continue
+		}
+		l, lErr := readLease(filepath.Join(e.Dir, LeaseName))
+		if lErr != nil {
+			continue
+		}
+		if l != nil {
+			if leaseAlive(root, l, now, grace) {
+				continue
+			}
+		}
+		if err := os.RemoveAll(e.Dir); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
 }

@@ -50,6 +50,9 @@ type fakeHost struct {
 	calls      []string
 	noDIO      bool
 	gpfsUnsafe bool
+	freezeErr  error
+	// unmountHook, when set, can fail Unmount for a target.
+	unmountHook func(target string) error
 }
 
 type fakeLoop struct {
@@ -160,7 +163,7 @@ func (h *fakeHost) SetCapacity(dev string) error {
 	return nil
 }
 
-func (h *fakeHost) MountExt4(dev, target string, options []string) error {
+func (h *fakeHost) MountFS(dev, target, _ string, options []string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp := h.loops[dev]
@@ -182,9 +185,18 @@ func (h *fakeHost) BindMount(source, target string, readOnly bool) error {
 	return nil
 }
 
+func (h *fakeHost) BindMountFile(source, target string, readOnly bool) error {
+	return h.BindMount(source, target, readOnly)
+}
+
 func (h *fakeHost) Unmount(target string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.unmountHook != nil {
+		if err := h.unmountHook(target); err != nil {
+			return err
+		}
+	}
 	src, ok := h.mounts[target]
 	if !ok {
 		return nil
@@ -208,7 +220,7 @@ func (h *fakeHost) Freeze(path string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.record("freeze")
-	return nil
+	return h.freezeErr
 }
 
 func (h *fakeHost) Thaw(path string) error {
@@ -277,7 +289,20 @@ type env struct {
 	pools  Pools
 	ctrl   *ControllerServer
 	runner *fakeRunner
+	nowMu  sync.Mutex
 	now    time.Time
+}
+
+func (e *env) clockNow() time.Time {
+	e.nowMu.Lock()
+	defer e.nowMu.Unlock()
+	return e.now
+}
+
+func (e *env) advance(d time.Duration) {
+	e.nowMu.Lock()
+	e.now = e.now.Add(d)
+	e.nowMu.Unlock()
 }
 
 const (
@@ -290,7 +315,7 @@ func newEnv(t *testing.T) *env {
 	pool := Pool{Name: testPoolShared, Path: t.TempDir()}
 	pools, _ := NewPools([]Pool{pool})
 	e := &env{t: t, pool: pool, pools: pools, runner: &fakeRunner{t: t}, now: time.Now()}
-	e.ctrl = &ControllerServer{Pools: pools, Runner: e.runner, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true}
+	e.ctrl = &ControllerServer{Pools: pools, Runner: e.runner, Log: logr.Discard(), Now: e.clockNow, AllowUnsharedPools: true}
 	return e
 }
 
@@ -299,7 +324,7 @@ func (e *env) node(name string) (*NodeServer, *fakeHost) {
 	h := newFakeHost()
 	n := &NodeServer{
 		NodeID: name, Pools: e.pools, StateDir: filepath.Join(e.t.TempDir(), name), Host: h, Runner: e.runner,
-		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true,
+		LeaseInterval: time.Hour, Log: logr.Discard(), Now: e.clockNow, AllowUnsharedPools: true,
 	}
 	if err := n.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
@@ -438,13 +463,13 @@ func TestLeaseBlocksWhenLockIsLost(t *testing.T) {
 	b, _ := e.node("node-b")
 	// node-a heartbeated 10s ago but its lock is gone (e.g. NFS lock state
 	// lost on a server failover).
-	if err := writeLease(leasePath(e.pool, "pvc-a"), &Lease{Node: testNodeA, Heartbeat: e.now.Add(-10 * time.Second)}); err != nil {
+	if err := writeLease(leasePath(e.pool, "pvc-a"), &Lease{Node: testNodeA, Heartbeat: e.clockNow().Add(-10 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "b")
 	wantCode(t, publish(b, vol, target, false), codes.FailedPrecondition, "fresh foreign lease")
 	wantCode(t, publish(b, vol, target, true), codes.FailedPrecondition, "raw under fresh foreign lease")
-	e.now = e.now.Add(time.Minute)
+	e.advance(time.Minute)
 	if err := publish(b, vol, target, false); err != nil {
 		t.Fatalf("publish after lease expiry: %v", err)
 	}
@@ -502,7 +527,7 @@ func TestRawLockSurvivesPluginRestart(t *testing.T) {
 	// The plugin process dies: only the kernel's device keeps the lock.
 	restarted := &NodeServer{
 		NodeID: testNodeA, Pools: e.pools, StateDir: a.StateDir, Host: ha, Runner: e.runner,
-		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now }, AllowUnsharedPools: true,
+		LeaseInterval: time.Hour, Log: logr.Discard(), Now: e.clockNow, AllowUnsharedPools: true,
 	}
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -701,7 +726,7 @@ func TestRecoveryAfterPluginRestart(t *testing.T) {
 	// A new plugin process on the same node and the same kernel state.
 	restarted := &NodeServer{
 		NodeID: testNodeA, Pools: e.pools, StateDir: a.StateDir, Host: ha, Runner: e.runner,
-		LeaseInterval: time.Hour, Log: logr.Discard(), Now: func() time.Time { return e.now },
+		LeaseInterval: time.Hour, Log: logr.Discard(), Now: e.clockNow,
 	}
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -907,7 +932,7 @@ func TestVolumeStatsCondition(t *testing.T) {
 		t.Errorf("healthy stats = %+v", r)
 	}
 	// The lease has not been renewed for longer than the TTL.
-	e.now = e.now.Add(DefaultLeaseTTL + time.Second)
+	e.advance(DefaultLeaseTTL + time.Second)
 	if r := get(); !r.GetVolumeCondition().GetAbnormal() || !strings.Contains(r.GetVolumeCondition().GetMessage(), "lease") {
 		t.Errorf("stale lease not reported abnormal: %+v", r.GetVolumeCondition())
 	}
@@ -943,29 +968,6 @@ func TestProbeReady(t *testing.T) {
 	id.Ready = nil
 	if r, err := id.Probe(context.Background(), &csi.ProbeRequest{}); err != nil || !r.GetReady().GetValue() {
 		t.Fatalf("Probe = %+v, %v", r, err)
-	}
-}
-
-func TestValidateCapability(t *testing.T) {
-	block := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-	}
-	rwx := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
-	}
-	xfs := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"}},
-		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-	}
-	for _, c := range []*csi.VolumeCapability{nil, block, rwx, xfs} {
-		if validateCapability(c) == nil {
-			t.Errorf("capability %v accepted", c)
-		}
-	}
-	if err := validateCapability(rwCap); err != nil {
-		t.Error(err)
 	}
 }
 

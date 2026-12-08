@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,8 +34,8 @@ import (
 )
 
 func TestParsePool(t *testing.T) {
-	p, err := ParsePool("gpfs=/mnt/gpfs/devbox/")
-	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/devbox" {
+	p, err := ParsePool("gpfs=/mnt/gpfs/loop-csi/")
+	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/loop-csi" {
 		t.Fatalf("ParsePool = %+v, %v", p, err)
 	}
 	for _, bad := range []string{"gpfs", "GPFS=/x", "gpfs=relative", "=/x", "a_b=/x"} {
@@ -170,14 +169,29 @@ func TestLease(t *testing.T) {
 	if err != nil || l.Node != "a" {
 		t.Fatalf("readLease = %+v, %v", l, err)
 	}
-	if !l.ForeignAndFresh("b", now.Add(10*time.Second), 45*time.Second) {
-		t.Error("fresh foreign lease not detected")
+	if !leaseAlive(dir, l, now.Add(10*time.Second), 45*time.Second) {
+		t.Error("fresh lease not alive")
 	}
-	if l.ForeignAndFresh("b", now.Add(time.Minute), 45*time.Second) {
-		t.Error("stale lease treated as fresh")
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
+		t.Error("stale lease without node lease treated as alive")
 	}
-	if l.ForeignAndFresh("a", now, 45*time.Second) {
-		t.Error("own lease treated as foreign")
+	// A stale claim stays alive while its holder renews the node lease.
+	if err := writeNodeLease(dir, &NodeLease{Node: "a", Heartbeat: now.Add(50 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if !leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
+		t.Error("claim with fresh node lease not alive")
+	}
+	if leaseAlive(dir, l, now.Add(2*time.Minute), 45*time.Second) {
+		t.Error("claim with stale node lease treated as alive")
+	}
+	// A reboot of the holder voids its claims.
+	l.BootID = "boot-1"
+	if err := writeNodeLease(dir, &NodeLease{Node: "a", BootID: "boot-2", Heartbeat: now.Add(50 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if leaseAlive(dir, l, now.Add(time.Minute), 45*time.Second) {
+		t.Error("claim from a previous boot treated as alive")
 	}
 	if err := removeLease(p, "b"); err != nil {
 		t.Fatal(err)
@@ -190,6 +204,9 @@ func TestLease(t *testing.T) {
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Error("own lease not removed")
+	}
+	if err := os.RemoveAll(nodesDir(dir)); err != nil {
+		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
@@ -279,7 +296,7 @@ func TestSuperblock(t *testing.T) {
 	if err := os.WriteFile(p, make([]byte, 4096), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSuperblock(p); err != errNoExt4 {
+	if _, err := readSuperblock(p); err != errUnrecognizedFS {
 		t.Fatalf("zero file = %v", err)
 	}
 	fakeSuperblock(t, p, 20<<40, true, true)
@@ -311,7 +328,7 @@ func TestSparseCopy(t *testing.T) {
 	}
 	_ = f.Close()
 	dst := filepath.Join(dir, "dst")
-	method, err := copyImage(src, dst, StrategyAuto)
+	method, err := copyImageWithContext(context.Background(), src, dst, "", StrategyAuto, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +343,7 @@ func TestSparseCopy(t *testing.T) {
 	if _, err := os.Stat(dst + ".copying"); !os.IsNotExist(err) {
 		t.Error("temporary copy left behind")
 	}
-	if _, err := copyImage(src, filepath.Join(dir, "r"), StrategyReflink); err != nil && !strings.Contains(err.Error(), "reflink") {
+	if _, err := copyImageWithContext(context.Background(), src, filepath.Join(dir, "r"), "", StrategyReflink, 0); err != nil && !strings.Contains(err.Error(), "reflink") {
 		t.Errorf("reflink failure not reported as such: %v", err)
 	}
 }
@@ -336,18 +353,49 @@ func TestParseMountInfo(t *testing.T) {
 30 22 7:3 / /var/lib/kubelet/plugins/x/mounts/p_v rw,noatime shared:5 - ext4 /dev/loop3 rw,errors=remount-ro
 31 22 7:3 / /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc\040x/mount rw,noatime shared:5 - ext4 /dev/loop3 ro,errors=remount-ro
 `
-	st, err := parseMountInfo(strings.NewReader(info), "/var/lib/kubelet/plugins/x/mounts/p_v")
-	if err != nil || !st.Mounted || st.ReadOnly {
-		t.Errorf("private mount = %+v, %v", st, err)
+	table := parseMountTable([]byte(info))
+	st := table["/var/lib/kubelet/plugins/x/mounts/p_v"]
+	if !st.Mounted || st.ReadOnly {
+		t.Errorf("private mount = %+v", st)
 	}
-	st, _ = parseMountInfo(strings.NewReader(info), "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc x/mount")
+	st = table["/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc x/mount"]
 	if !st.Mounted || !st.ReadOnly {
 		t.Errorf("remounted-ro target = %+v", st)
 	}
-	st, _ = parseMountInfo(strings.NewReader(info), "/nope")
-	if st.Mounted {
+	if table["/nope"].Mounted {
 		t.Error("unmounted path reported mounted")
 	}
+}
+
+func FuzzParseMountInfo(f *testing.F) {
+	f.Add([]byte("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"))
+	f.Add([]byte("31 22 7:3 / /a\\040b rw - ext4 /dev/loop3 ro\n\n - \\0"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for p, st := range parseMountTable(data) {
+			if !st.Mounted {
+				t.Fatalf("entry %q not mounted", p)
+			}
+		}
+	})
+}
+
+func FuzzParseVolumeID(f *testing.F) {
+	for _, s := range []string{"pool/vol", "p/../x", "p/snap/s", "/", "a/b/c", "p/\x00"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		id, err := ParseVolumeID(raw)
+		if err != nil {
+			return
+		}
+		if ValidateName(id.Name) != nil || strings.ContainsAny(id.Name, "/\x00") {
+			t.Fatalf("ParseVolumeID(%q) accepted unsafe name %q", raw, id.Name)
+		}
+		back, err := ParseVolumeID(id.String())
+		if err != nil || back != id {
+			t.Fatalf("round trip %q -> %+v -> %+v, %v", raw, id, back, err)
+		}
+	})
 }
 
 func TestWaitWriteLockReleased(t *testing.T) {
@@ -486,18 +534,18 @@ func TestByteRateAndEphemeralSize(t *testing.T) {
 		}
 	}
 
-	var z QoSParams
+	var z QoSLimits
 	if !z.IsZero() {
-		t.Error("zero QoSParams reported non-zero")
+		t.Error("zero QoSLimits reported non-zero")
 	}
-	for _, nz := range []QoSParams{
+	for _, nz := range []QoSLimits{
 		{ReadIOPS: 1},
 		{WriteIOPS: 1},
 		{ReadBPS: 1},
 		{WriteBPS: 1},
 	} {
 		if nz.IsZero() {
-			t.Errorf("QoSParams %+v reported zero", nz)
+			t.Errorf("QoSLimits %+v reported zero", nz)
 		}
 	}
 }
@@ -539,7 +587,7 @@ func TestVolumeParamsExtendedAndContext(t *testing.T) {
 	if p.FSType != FSTypeXFS || p.BytesPerInode != 16384 || p.ReservedBlocksPct != 5 ||
 		p.TrimInterval != time.Hour || !p.AllowLiveClone || p.CloneStrategy != StrategyCopy ||
 		!p.Encrypted || p.VolumeMode != VolModeBlock ||
-		p.QoS != (QoSParams{ReadIOPS: 500, WriteIOPS: 1000, ReadBPS: 10 << 20, WriteBPS: 5 << 20}) {
+		p.QoS != (QoSLimits{ReadIOPS: 500, WriteIOPS: 1000, ReadBPS: 10 << 20, WriteBPS: 5 << 20}) {
 		t.Fatalf("parsed params = %+v", p)
 	}
 
@@ -608,7 +656,7 @@ func TestValidateMountFlags(t *testing.T) {
 		t.Fatalf("empty flags = %v, %v", got, err)
 	}
 	ext4Flags := []string{
-		"noatime", "relatime", "strictatime", "nodiratime", "discard", "nodiscard",
+		optNoatime, "relatime", "strictatime", "nodiratime", "discard", "nodiscard",
 		"delalloc", "nodelalloc", "data=ordered", "data=writeback", "data=journal",
 		"barrier=0", "barrier=1", "nobarrier", "commit=10", "nodev", "nosuid",
 		"noexec", testFlagRO, "rw", "sync", "dirsync",
@@ -688,7 +736,7 @@ func TestParseMutableParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if withQoS.QoS == nil || *withQoS.QoS != (QoSParams{ReadIOPS: 400, WriteIOPS: 800, ReadBPS: 10_000_000, WriteBPS: 20 << 20}) {
+	if withQoS.QoS == nil || *withQoS.QoS != (QoSLimits{ReadIOPS: 400, WriteIOPS: 800, ReadBPS: 10_000_000, WriteBPS: 20 << 20}) {
 		t.Fatalf("withQoS = %+v", withQoS.QoS)
 	}
 
@@ -769,7 +817,7 @@ func (r *unitRunner) Run(_ context.Context, name string, args ...string) ([]byte
 }
 
 func TestSuperblockXFSAndCreateImageWithOptions(t *testing.T) {
-	for _, cmd := range []string{cmdMkfsXFS, cmdXFSGrowfs, cmdXFSRepair, cmdXFSAdmin, cmdTune2fs, cmdCryptset} {
+	for _, cmd := range []string{cmdMkfsXFS, cmdXFSGrowfs, cmdXFSAdmin, cmdTune2fs, cmdCryptset} {
 		if _, ok := allowedCommands[cmd]; !ok {
 			t.Errorf("command %q missing from allowedCommands", cmd)
 		}
@@ -876,8 +924,10 @@ func TestCreateImageSkipFormatAndRegenerateUUID(t *testing.T) {
 	if err := regenerateFSUUID(context.Background(), runner, ext4Path, FSTypeExt4); err != nil {
 		t.Fatal(err)
 	}
-	if err := regenerateFSUUID(context.Background(), runner, xfsPath, FSTypeXFS); err != nil {
-		t.Fatal(err)
+	// The fake xfs_admin leaves the UUID alone, as the real one does on an
+	// image with a dirty log; that must be detected, not trusted.
+	if err := regenerateFSUUID(context.Background(), runner, xfsPath, FSTypeXFS); !errors.Is(err, errUUIDUnchanged) {
+		t.Fatalf("regenerateFSUUID(xfs, unchanged) = %v, want errUUIDUnchanged", err)
 	}
 	if !slices.Contains(runner.calls, "tune2fs -U random -- "+ext4Path) {
 		t.Errorf("missing tune2fs call in %v", runner.calls)
@@ -901,7 +951,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	// Rate-limited copy with a non-zero bandwidth limit.
 	dst := filepath.Join(dir, "dst-paced")
 	start := time.Now()
-	method, err := copyImageWithContext(context.Background(), src, dst, StrategyCopy, 512<<10)
+	method, err := copyImageWithContext(context.Background(), src, dst, "", StrategyCopy, 512<<10)
 	elapsed := time.Since(start)
 	if err != nil || method != CopySparse {
 		t.Fatalf("paced copy = %q, %v", method, err)
@@ -918,7 +968,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	dstCancel := filepath.Join(dir, "dst-cancel")
-	_, err = copyImageWithContext(ctx, src, dstCancel, StrategyCopy, 128<<10)
+	_, err = copyImageWithContext(ctx, src, dstCancel, "", StrategyCopy, 128<<10)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed-out copy error = %v, want DeadlineExceeded", err)
 	}
@@ -947,7 +997,7 @@ func TestCopyImageWithContextAndRateLimit(t *testing.T) {
 	if err := outF.Truncate(8192); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyRangeSkippingZeros(outF, inF, 4096, 8192); err != nil {
+	if err := copyRangeSkippingZerosCtx(context.Background(), outF, inF, 4096, 8192, nil); err != nil {
 		t.Fatalf("copyRangeSkippingZeros offset range: %v", err)
 	}
 	rangeGot, err := os.ReadFile(rangeDst)
@@ -1046,106 +1096,6 @@ func TestWithLiveFreezeCtxEarlyThaw(t *testing.T) {
 	waitAck()
 	if !frozen || !errors.Is(err, ErrFreezeExpired) {
 		t.Fatalf("expired copyCtx = %v, %v; want frozen=true, ErrFreezeExpired", frozen, err)
-	}
-}
-
-type unitBaseHost struct {
-	mountExt4Called bool
-	bindCalled      bool
-}
-
-func (u *unitBaseHost) OpenBacking(string, bool, bool) (*os.File, error) {
-	return nil, nil
-}
-
-func (u *unitBaseHost) Attach(*os.File, loopdev.Options) (*loopdev.Device, io.Closer, error) {
-	return nil, nil, nil
-}
-
-func (u *unitBaseHost) FindLoops(string) ([]loopdev.Device, error) {
-	return nil, nil
-}
-
-func (u *unitBaseHost) LoopMatches(string, string) (bool, error) {
-	return false, nil
-}
-
-func (u *unitBaseHost) Detach(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) SetCapacity(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) MountExt4(string, string, []string) error {
-	u.mountExt4Called = true
-	return nil
-}
-
-func (u *unitBaseHost) BindMount(string, string, bool) error {
-	u.bindCalled = true
-	return nil
-}
-
-func (u *unitBaseHost) Unmount(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) MountState(string) (MountState, error) {
-	return MountState{}, nil
-}
-
-func (u *unitBaseHost) Freeze(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) Thaw(string) error {
-	return nil
-}
-
-func (u *unitBaseHost) Trim(string, uint64) (uint64, error) {
-	return 0, nil
-}
-
-func (u *unitBaseHost) Statfs(string) (Usage, error) {
-	return Usage{}, nil
-}
-
-type unitExtHost struct {
-	unitBaseHost
-	mountFSCalled  string
-	bindFileCalled bool
-}
-
-func (u *unitExtHost) MountFS(_, _, fsType string, _ []string) error {
-	u.mountFSCalled = fsType
-	return nil
-}
-
-func (u *unitExtHost) BindMountFile(string, string, bool) error {
-	u.bindFileCalled = true
-	return nil
-}
-
-func TestHostOptionalInterfaces(t *testing.T) {
-	base := &unitBaseHost{}
-	if err := mountFS(base, testLoopDev, "/mnt/t", string(FSTypeExt4), nil); err != nil || !base.mountExt4Called {
-		t.Fatalf("mountFS ext4 fallback = %v, called=%v", err, base.mountExt4Called)
-	}
-	if err := mountFS(base, "/dev/loop1", "/mnt/t2", string(FSTypeXFS), []string{optNoatime}); err == nil {
-		t.Error("mountFS xfs on Host without FSMounter unexpectedly succeeded")
-	}
-	if err := bindMountFile(base, testLoopDev, "/mnt/f", true); err != nil || !base.bindCalled {
-		t.Fatalf("bindMountFile fallback = %v, called=%v", err, base.bindCalled)
-	}
-
-	ext := &unitExtHost{}
-	if err := mountFS(ext, "/dev/loop2", "/mnt/t3", string(FSTypeXFS), []string{testFlagRO}); err != nil || ext.mountFSCalled != string(FSTypeXFS) {
-		t.Fatalf("mountFS xfs = %v, fs=%q", err, ext.mountFSCalled)
-	}
-	if err := bindMountFile(ext, "/dev/loop3", "/mnt/f2", false); err != nil || !ext.bindFileCalled {
-		t.Fatalf("bindMountFile ext = %v, called=%v", err, ext.bindFileCalled)
 	}
 }
 

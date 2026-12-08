@@ -16,9 +16,10 @@ limitations under the License.
 
 // Package loopdev attaches image files to Linux loop block devices.
 //
-// It exists for the shared-storage root disk backend: every DevBox root disk
-// is an ext4 image (disk.img) on GPFS, VAST NFS or CephFS, and the loop CSI
-// node plugin exposes it as a block device the kernel can mount. Two loop
+// It backs the loop CSI driver: every volume is a filesystem image (disk.img)
+// on a shared filesystem such as GPFS, NFS, CephFS or Lustre, and the node
+// plugin exposes it as a block device the kernel can mount. Devices are always
+// configured with the atomic LOOP_CONFIGURE ioctl (Linux >= 5.8). Two loop
 // properties matter for that use and are therefore enforced rather than
 // requested:
 //
@@ -133,4 +134,32 @@ func validateGPFSDirectIOMode(hasODirect bool, mode DirectIOMode) error {
 	default:
 		return fmt.Errorf("%w: %w", ErrDirectIOUnavailable, ErrGPFSDirectIOUnsafe)
 	}
+}
+
+// kernelAtLeast reports whether a uname release string such as
+// "5.15.0-91-generic" is at least major.minor.
+func kernelAtLeast(release string, major, minor int) bool {
+	parse := func(s string) (int, string) {
+		n, i := 0, 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			n = n*10 + int(s[i]-'0')
+			i++
+		}
+		if i == 0 {
+			return -1, s
+		}
+		return n, s[i:]
+	}
+	maj, rest := parse(release)
+	if maj < 0 {
+		return false
+	}
+	if maj != major {
+		return maj > major
+	}
+	if len(rest) == 0 || rest[0] != '.' {
+		return minor == 0
+	}
+	mnr, _ := parse(rest[1:])
+	return mnr >= minor
 }

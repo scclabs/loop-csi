@@ -321,7 +321,7 @@ func TestServeWithOptionsRecordsRPCMetrics(t *testing.T) {
 func TestServeDefaultWithoutMetrics(t *testing.T) {
 	t.Parallel()
 	client := startTestCSIClient(t, func(ctx context.Context, endpoint string) error {
-		return Serve(ctx, endpoint, &IdentityServer{}, nil, nil)
+		return ServeWithOptions(ctx, endpoint, &IdentityServer{}, nil, nil, ServeOptions{})
 	})
 
 	callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -26,27 +26,32 @@ import (
 
 // LinuxQoSManager applies cgroup v2 io.max limits for pods on Linux nodes.
 type LinuxQoSManager struct {
-	Root string
+	Root  string
+	cache podCgroupCache
 }
 
-var _ QoSManager = LinuxQoSManager{}
+var _ QoSManager = (*LinuxQoSManager)(nil)
 
 // NewQoSManager returns a cgroup v2 QoSManager rooted at cgroupRoot.
 func NewQoSManager(cgroupRoot string) QoSManager {
 	if cgroupRoot == "" {
 		cgroupRoot = DefaultCgroupRoot
 	}
-	return LinuxQoSManager{Root: cgroupRoot}
+	return &LinuxQoSManager{Root: cgroupRoot}
+}
+
+func (m *LinuxQoSManager) writer() qosIOMaxWriter {
+	return qosIOMaxWriter{root: m.Root, statDev: statBlockDevice, cache: &m.cache}
 }
 
 // Apply sets per-device cgroup v2 io.max limits for podUID.
-func (m LinuxQoSManager) Apply(podUID, devPath string, limits QoSLimits) error {
-	return qosIOMaxWriter{root: m.Root, statDev: statBlockDevice}.apply(podUID, devPath, limits)
+func (m *LinuxQoSManager) Apply(podUID, devPath string, limits QoSLimits) error {
+	return m.writer().apply(podUID, devPath, limits)
 }
 
 // Clear resets per-device cgroup v2 io.max limits to max for podUID.
-func (m LinuxQoSManager) Clear(podUID, devPath string) error {
-	return qosIOMaxWriter{root: m.Root, statDev: statBlockDevice}.clear(podUID, devPath)
+func (m *LinuxQoSManager) Clear(podUID, devPath string) error {
+	return m.writer().clear(podUID, devPath)
 }
 
 func statBlockDevice(devPath string) (major, minor uint32, err error) {

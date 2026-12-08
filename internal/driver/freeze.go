@@ -52,16 +52,22 @@ const (
 // before the caller's operation completes.
 var ErrFreezeExpired = errors.New("live freeze expired before copy completed")
 
+// ErrFreezeFailed is returned when the node acknowledged a freeze request with
+// an error, including EBUSY from a filesystem that an external agent already
+// froze. The driver never copies under a freeze it does not own (it could not
+// guarantee the freeze lasts for the whole copy), so the operation is aborted
+// and retried by the CSI sidecar.
+var ErrFreezeFailed = errors.New("node failed to freeze volume")
+
 type freezeRequest struct {
 	ID         string `json:"id"`
 	DurationMs int64  `json:"durationMs"`
 }
 
 type freezeAck struct {
-	ID            string `json:"id"`
-	Node          string `json:"node"`
-	AlreadyFrozen bool   `json:"alreadyFrozen,omitempty"`
-	Error         string `json:"error,omitempty"`
+	ID    string `json:"id"`
+	Node  string `json:"node"`
+	Error string `json:"error,omitempty"`
 }
 
 func freezeReqPath(volDir string) string { return filepath.Join(volDir, freezeReqName) }
@@ -125,7 +131,7 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 		return false, err
 	}
 	volDir := volumeDir(pool, volName)
-	reqPath := freezeReqPath(volDir)
+	reqPath := c.freezeRequestPath(pool, volName)
 	ackPath := freezeAckPath(volDir)
 
 	timeout := c.FreezeTimeout
@@ -193,6 +199,45 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 	return frozen, fnErr
 }
 
+// holderInbox returns the node holding volName when that node runs the v1
+// agent (it has a live node lease and an inbox), or "" for v0.x nodes and
+// unpublished volumes.
+func (c *ControllerServer) holderInbox(pool Pool, volName string) string {
+	l, err := readLease(leasePath(pool, volName))
+	if err != nil || l == nil || !validNodeName(l.Node) {
+		return ""
+	}
+	nl, err := readNodeLease(pool.Path, l.Node)
+	if err != nil || nl == nil || c.now().Sub(nl.Heartbeat) >= c.leaseTTL() {
+		return ""
+	}
+	if l.BootID != "" && nl.BootID != "" && l.BootID != nl.BootID {
+		return ""
+	}
+	d := nodeInboxDir(pool.Path, l.Node)
+	if st, err := os.Lstat(d); err != nil || !st.IsDir() {
+		return ""
+	}
+	return l.Node
+}
+
+// freezeRequestPath is where the freeze request for volName goes: the
+// holder's inbox for v1 nodes, freeze.req next to the image otherwise.
+func (c *ControllerServer) freezeRequestPath(pool Pool, volName string) string {
+	if node := c.holderInbox(pool, volName); node != "" {
+		return inboxFreezePath(pool.Path, node, volName)
+	}
+	return freezeReqPath(volumeDir(pool, volName))
+}
+
+// notifyAttrsChanged tells the holder node that attrs.json changed so it
+// applies the change at once instead of at its next slow resync.
+func (c *ControllerServer) notifyAttrsChanged(pool Pool, volName string) {
+	if node := c.holderInbox(pool, volName); node != "" {
+		_ = writeFileAtomic(inboxAttrsPath(pool.Path, node, volName), nil)
+	}
+}
+
 func waitForFreezeAck(ctx context.Context, ackPath, reqID string, wait time.Duration) (frozen, nodeManaged bool, err error) {
 	deadline := time.Now().Add(wait)
 	poll := time.NewTicker(25 * time.Millisecond)
@@ -202,9 +247,9 @@ func waitForFreezeAck(ctx context.Context, ackPath, reqID string, wait time.Dura
 		ack, readErr := readFreezeAck(ackPath)
 		if readErr == nil && ack != nil && ack.ID == reqID {
 			if ack.Error != "" {
-				return false, false, fmt.Errorf("node %s failed to freeze volume: %s", ack.Node, ack.Error)
+				return false, false, fmt.Errorf("%w on %s: %s", ErrFreezeFailed, ack.Node, ack.Error)
 			}
-			return true, !ack.AlreadyFrozen, nil
+			return true, true, nil
 		}
 		if time.Now().After(deadline) {
 			return false, false, nil
@@ -239,24 +284,53 @@ type freezeWatcher struct {
 	frozenAt   time.Time
 	maxHold    time.Duration
 	lastSeenID string
-	reqPath    string
+	// inboxPath is the request file in the node inbox (v1 controllers).
+	inboxPath string
+	// reqPath is the v0.x request file next to the image, polled only
+	// before legacyUntil (always when legacyUntil is zero).
+	reqPath     string
+	legacyUntil time.Time
+	// activePath is the request file of the active freeze.
+	activePath string
 	ackPath    string
 	buf        [512]byte
+}
+
+func (w *freezeWatcher) legacyActive(now time.Time) bool {
+	return w.reqPath != "" && (w.legacyUntil.IsZero() || now.Before(w.legacyUntil))
+}
+
+// readRequest returns the pending request and the file it came from.
+func (w *freezeWatcher) readRequest() (*freezeRequest, string, error) {
+	if w.id != "" {
+		req, err := readFreezeReqBuf(w.activePath, w.buf[:])
+		return req, w.activePath, err
+	}
+	if w.inboxPath != "" {
+		req, err := readFreezeReqBuf(w.inboxPath, w.buf[:])
+		if err != nil || req != nil {
+			return req, w.inboxPath, err
+		}
+	}
+	if w.legacyActive(time.Now()) {
+		req, err := readFreezeReqBuf(w.reqPath, w.buf[:])
+		return req, w.reqPath, err
+	}
+	return nil, "", nil
 }
 
 // pollFreeze runs on each freeze-poll tick of a read-write volume's heartbeat
 // goroutine. It freezes v.Mount when a new freeze.req appears and always thaws
 // once the request disappears, changes ID, or reaches its safety timeout.
 func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
-	if w.reqPath == "" {
+	if w.reqPath == "" && w.inboxPath == "" {
 		volDir := filepath.Dir(v.Lease)
 		w.reqPath = freezeReqPath(volDir)
 		w.ackPath = freezeAckPath(volDir)
 	}
-	reqPath := w.reqPath
 	ackPath := w.ackPath
 
-	req, err := readFreezeReqBuf(reqPath, w.buf[:])
+	req, reqPath, err := w.readRequest()
 	if err != nil {
 		return
 	}
@@ -273,6 +347,7 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 			}
 			_ = os.Remove(ackPath)
 			w.id = ""
+			w.activePath = ""
 		} else {
 			return
 		}
@@ -290,17 +365,16 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 
 	ack := freezeAck{ID: req.ID, Node: n.NodeID}
 	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
+		// EBUSY means another agent already holds FIFREEZE; it may thaw at
+		// any moment, so report failure instead of borrowing its freeze.
+		ack.Error = freezeErr.Error()
 		if errors.Is(freezeErr, syscall.EBUSY) {
-			// An external caller already holds FIFREEZE on the mount;
-			// acknowledge frozen without taking ownership of FITHAW.
-			ack.AlreadyFrozen = true
-			n.Log.Info("Volume already frozen externally; skipping node-managed thaw", "volumeID", v.VolumeID, "freezeID", req.ID)
-		} else {
-			ack.Error = freezeErr.Error()
-			n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
+			ack.Error = "filesystem is already frozen by another agent"
 		}
+		n.Log.Error(freezeErr, "Failed to freeze volume for live snapshot", "volumeID", v.VolumeID, "freezeID", req.ID)
 	} else {
 		w.id = req.ID
+		w.activePath = reqPath
 		w.frozenAt = time.Now()
 		w.maxHold = maxHold
 	}

@@ -17,7 +17,6 @@ limitations under the License.
 package driver
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -26,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -51,8 +51,9 @@ const (
 // or for the target pod cgroup.
 var ErrQoSUnsupported = errors.New("cgroup v2 io QoS is not supported")
 
-// QoSLimits configures per-device block I/O limits in cgroup v2 io.max.
-// Zero values leave the corresponding limit unrestricted ("max").
+// QoSLimits configures per-volume IOPS and byte-rate limits, applied to the
+// pod's cgroup v2 io.max for the volume's block device. Zero values leave the
+// corresponding limit unrestricted ("max").
 type QoSLimits struct {
 	ReadIOPS  int64
 	WriteIOPS int64
@@ -89,24 +90,27 @@ type QoSManager interface {
 }
 
 func attrsFilePath(p Pool, name string) string {
-	return filepath.Join(volumeDir(p, name), "attrs.json")
+	return filepath.Join(volumeDir(p, name), AttrsFileName)
 }
 
 // readVolumeAttrs reads mutable volume attributes without following symlinks.
 // It returns (nil, nil) when the file does not exist.
 func readVolumeAttrs(path string) (*VolumeAttrs, error) {
-	b, err := readFileNoFollow(path)
+	a, _, err := readVolumeAttrsRaw(path)
+	return a, err
+}
+
+// readVolumeAttrsRaw is readVolumeAttrs that also returns the file content,
+// so callers can tell whether it changed.
+func readVolumeAttrsRaw(path string) (*VolumeAttrs, []byte, error) {
+	a, raw, err := readJSONRaw[VolumeAttrs](path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var a VolumeAttrs
-	if err := json.Unmarshal(b, &a); err != nil {
-		return nil, fmt.Errorf("parse volume attrs %s: %w", path, err)
-	}
-	return &a, nil
+	return &a, raw, nil
 }
 
 // writeVolumeAttrs writes mutable volume attributes atomically.
@@ -114,24 +118,56 @@ func writeVolumeAttrs(path string, a *VolumeAttrs) error {
 	if a == nil {
 		return errors.New("volume attrs must not be nil")
 	}
-	b, err := json.MarshalIndent(a, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(b, '\n'))
+	return writeJSON(path, a)
 }
 
 type qosIOMaxWriter struct {
 	root    string
 	statDev func(devPath string) (major, minor uint32, err error)
+	cache   *podCgroupCache
+}
+
+// maxCachedPodCgroups bounds podCgroupCache; past it the cache starts over.
+const maxCachedPodCgroups = 4096
+
+// podCgroupCache remembers where each pod's cgroup was found, so dynamic QoS
+// updates do not search /sys/fs/cgroup again (B-9). An entry is used only
+// while the directory still exists.
+type podCgroupCache struct {
+	mu   sync.Mutex
+	dirs map[string]string
+}
+
+func (c *podCgroupCache) find(root, podUID string) (string, error) {
+	if c == nil {
+		return findPodCgroupDir(root, podUID)
+	}
+	c.mu.Lock()
+	dir, ok := c.dirs[podUID]
+	c.mu.Unlock()
+	if ok && isRealDir(dir) {
+		return dir, nil
+	}
+	dir, err := findPodCgroupDir(root, podUID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		delete(c.dirs, podUID)
+		return "", err
+	}
+	if c.dirs == nil || len(c.dirs) >= maxCachedPodCgroups {
+		c.dirs = make(map[string]string)
+	}
+	c.dirs[podUID] = dir
+	return dir, nil
 }
 
 func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 	if err := validatePodUID(podUID); err != nil {
 		return err
 	}
-	if !loopdev.IsLoopDevicePath(devPath) {
-		return fmt.Errorf("invalid loop device %q", devPath)
+	if !loopdev.IsLoopDevicePath(devPath) && !isValidMapperDevicePath(devPath) {
+		return fmt.Errorf("invalid QoS block device %q", devPath)
 	}
 	if limits.ReadIOPS < 0 || limits.WriteIOPS < 0 || limits.ReadBPS < 0 || limits.WriteBPS < 0 {
 		return fmt.Errorf("qos limits must not be negative: %+v", limits)
@@ -144,7 +180,7 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 		root = DefaultCgroupRoot
 	}
 	root = filepath.Clean(root)
-	podDir, err := findPodCgroupDir(root, podUID)
+	podDir, err := w.cache.find(root, podUID)
 	if err != nil {
 		return err
 	}
@@ -230,6 +266,10 @@ func matchesPodCgroupName(dirName, uidDash, uidUnder string) bool {
 	return uidUnder != uidDash && matchesPodUIDForm(dirName, uidUnder)
 }
 
+// maxCgroupWalkDepth bounds the fallback search for a pod cgroup in
+// non-standard layouts.
+const maxCgroupWalkDepth = 5
+
 func findPodCgroupDir(root, podUID string) (string, error) {
 	if err := validatePodUID(podUID); err != nil {
 		return "", err
@@ -287,13 +327,13 @@ func findPodCgroupDir(root, podUID string) (string, error) {
 		filepath.Join(cleanRoot, cgroupKubepodsDir),
 	}
 	for _, sr := range searchRoots {
-		if found, err := walkPodCgroupSubtree(cleanRoot, sr, uidDash, uidUnder, 4); err != nil {
+		if found, err := walkPodCgroupSubtree(cleanRoot, sr, uidDash, uidUnder, maxCgroupWalkDepth); err != nil {
 			return "", err
 		} else if found != "" {
 			return found, nil
 		}
 	}
-	if found, err := walkPodCgroupSubtree(cleanRoot, cleanRoot, uidDash, uidUnder, 3); err != nil {
+	if found, err := walkPodCgroupSubtree(cleanRoot, cleanRoot, uidDash, uidUnder, maxCgroupWalkDepth); err != nil {
 		return "", err
 	} else if found != "" {
 		return found, nil

@@ -34,11 +34,7 @@ import (
 // LinuxHost is the production Host.
 type LinuxHost struct{}
 
-var (
-	_ Host            = LinuxHost{}
-	_ FSMounter       = LinuxHost{}
-	_ FileBindMounter = LinuxHost{}
-)
+var _ Host = LinuxHost{}
 
 // NewHost returns the production Host.
 func NewHost() (Host, error) { return LinuxHost{}, nil }
@@ -72,11 +68,6 @@ func (LinuxHost) Detach(dev string) error { return loopdev.Detach(dev) }
 
 // SetCapacity refreshes the size of dev.
 func (LinuxHost) SetCapacity(dev string) error { return loopdev.SetCapacity(dev) }
-
-// MountExt4 mounts dev at target.
-func (h LinuxHost) MountExt4(dev, target string, options []string) error {
-	return h.MountFS(dev, target, string(FSTypeExt4), options)
-}
 
 // MountFS mounts an ext4 or xfs filesystem on a loop or validated mapper block
 // device dev at target.
@@ -270,7 +261,7 @@ func (LinuxHost) Unmount(target string) error {
 	return fmt.Errorf("unmount %s: %w", target, err)
 }
 
-// MountState looks path up in /proc/self/mountinfo.
+// MountState looks path up in the cached /proc/self/mountinfo table.
 func (LinuxHost) MountState(path string) (MountState, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -279,12 +270,7 @@ func (LinuxHost) MountState(path string) (MountState, error) {
 	if err != nil {
 		return MountState{}, err
 	}
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return MountState{}, err
-	}
-	defer func() { _ = f.Close() }()
-	return parseMountInfo(f, resolved)
+	return procMountTable.lookup(resolved)
 }
 
 // Freeze freezes the filesystem at path so a live snapshot copy is consistent.

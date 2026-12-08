@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,7 +47,6 @@ const (
 	cmdResize2fs = "resize2fs"
 	cmdMkfsXFS   = "mkfs.xfs"
 	cmdXFSGrowfs = "xfs_growfs"
-	cmdXFSRepair = "xfs_repair"
 	cmdXFSAdmin  = "xfs_admin"
 	cmdTune2fs   = "tune2fs"
 	cmdCryptset  = "cryptsetup"
@@ -58,7 +58,6 @@ var allowedCommands = map[string]struct{}{
 	cmdResize2fs: {},
 	cmdMkfsXFS:   {},
 	cmdXFSGrowfs: {},
-	cmdXFSRepair: {},
 	cmdXFSAdmin:  {},
 	cmdTune2fs:   {},
 	cmdCryptset:  {},
@@ -69,7 +68,8 @@ type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// ExecRunner runs allowlisted e2fsprogs commands from PATH with bounded
+// ExecRunner runs allowlisted filesystem helpers resolved from a fixed set of
+// root-owned system directories, with a minimal environment and bounded
 // timeouts.
 type ExecRunner struct{}
 
@@ -83,7 +83,12 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 		ctx, cancel = context.WithTimeout(ctx, DefaultExecTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	bin, err := resolveTrustedBinary(name)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = cleanExecEnv
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -134,8 +139,8 @@ type Superblock struct {
 // Size is the filesystem size in bytes.
 func (s Superblock) Size() int64 { return int64(s.BlockSize * s.BlocksCount) }
 
-// errNoExt4 means the file does not start with an ext4 or XFS superblock.
-var errNoExt4 = errors.New("no ext4 superblock")
+// errUnrecognizedFS means the file does not start with an ext4 or XFS superblock.
+var errUnrecognizedFS = errors.New("no ext4 or xfs superblock")
 
 // readSuperblock parses the primary superblock of an ext4 or XFS image without
 // following symlinks.
@@ -184,7 +189,7 @@ func readSuperblockFile(f *os.File, path string) (Superblock, error) {
 		return parseXFSSuperblock(buf[:n])
 	}
 	if n < sbOffset+sbSize {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	return parseSuperblock(buf[sbOffset : sbOffset+sbSize])
 }
@@ -269,7 +274,7 @@ func resolveBlockOrLoopDevice(dev string) (string, error) {
 func parseXFSSuperblock(buf []byte) (Superblock, error) {
 	be := binary.BigEndian
 	if be.Uint32(buf[xfsOffMagic:]) != xfsMagic {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	bs := uint64(be.Uint32(buf[xfsOffBlockSize:]))
 	if bs < 512 || bs > 65536 || bs&(bs-1) != 0 {
@@ -285,7 +290,7 @@ func parseXFSSuperblock(buf []byte) (Superblock, error) {
 func parseSuperblock(buf []byte) (Superblock, error) {
 	le := binary.LittleEndian
 	if le.Uint16(buf[offMagic:]) != sbMagic {
-		return Superblock{}, errNoExt4
+		return Superblock{}, errUnrecognizedFS
 	}
 	logBS := le.Uint32(buf[offLogBlockSize:])
 	if logBS > 6 {
@@ -328,6 +333,9 @@ type CreateImageOptions struct {
 	BytesPerInode     uint64
 	ReservedBlocksPct int
 	SkipFormat        bool
+	// StagingDir, when set, holds the temporary image while it is created
+	// (<pool>/.staging); otherwise it is created next to the image.
+	StagingDir string
 }
 
 // createImageWithOptions creates a sparse image of opts.Size bytes at path and
@@ -347,7 +355,7 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return createSparseTemp(path, opts.Size, nil)
+		return createSparseTemp(path, opts.StagingDir, opts.Size, nil)
 	}
 	fsType, err := ParseFSType(string(opts.FSType))
 	if err != nil {
@@ -364,13 +372,13 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 			return fmt.Errorf("existing image %s has filesystem %s, want %s", path, sb.FSType, fsType)
 		}
 		return growImage(path, opts.Size)
-	} else if !errors.Is(err, errNoExt4) && !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, errUnrecognizedFS) && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if run == nil {
 		run = ExecRunner{}
 	}
-	return createSparseTemp(path, opts.Size, func(tmp string) error {
+	return createSparseTemp(path, opts.StagingDir, opts.Size, func(tmp string) error {
 		return formatImage(ctx, run, tmp, fsType, opts)
 	})
 }
@@ -397,12 +405,29 @@ func formatImage(ctx context.Context, run Runner, tmp string, fsType FSType, opt
 	return err
 }
 
-func createSparseTemp(path string, size int64, format func(tmp string) error) error {
+// createSparseTemp builds the image under a temporary name in staging (or
+// next to path when staging is empty, or on another filesystem) and renames
+// it into place.
+func createSparseTemp(path, staging string, size int64, format func(tmp string) error) error {
+	if staging != "" {
+		err := createSparseTempIn(path, staging, size, format)
+		if !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+	}
+	return createSparseTempIn(path, "", size, format)
+}
+
+func createSparseTempIn(path, staging string, size int64, format func(tmp string) error) error {
 	dir := filepath.Dir(path)
 	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s: %w", dir, ErrSymlink)
 	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".creating-*")
+	tmpDir := dir
+	if staging != "" {
+		tmpDir = staging
+	}
+	f, err := os.CreateTemp(tmpDir, "."+filepath.Base(path)+".creating-*")
 	if err != nil {
 		return err
 	}
@@ -455,11 +480,29 @@ func regenerateFSUUID(ctx context.Context, run Runner, path string, fsType FSTyp
 	}
 	switch fsType {
 	case FSTypeExt4:
+		if handled, err := regenerateExt4UUID(path); handled || err != nil {
+			return err
+		}
 		_, err := run.Run(ctx, cmdTune2fs, "-U", "random", "--", path)
 		return err
 	case FSTypeXFS:
-		_, err := run.Run(ctx, cmdXFSAdmin, "-U", "generate", "--", path)
-		return err
+		before, _, err := readFSUUID(path)
+		if err != nil {
+			return err
+		}
+		if _, err := run.Run(ctx, cmdXFSAdmin, "-U", "generate", "--", path); err != nil {
+			return err
+		}
+		// xfs_admin exits 0 without changing anything when the log is dirty
+		// (a copy of a frozen, mounted XFS), so check the result.
+		after, _, err := readFSUUID(path)
+		if err != nil {
+			return err
+		}
+		if after == before {
+			return errUUIDUnchanged
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported fsType %q for UUID regeneration", fsType)
 	}
@@ -504,22 +547,35 @@ const (
 	CopyReflink CopyMethod = "reflink"
 	// CopySparse copied data extents only.
 	CopySparse CopyMethod = "copy"
+	// CopyTemplate cloned a cached, pre-formatted template image.
+	CopyTemplate CopyMethod = "template"
 )
 
 // errReflinkUnsupported means the filesystem has no FICLONE between the two
 // files.
 var errReflinkUnsupported = errors.New("reflink is not supported by this filesystem")
 
-// copyImage copies src to dst through a temporary file that is renamed into
-// place, so dst either does not exist or is complete.
-func copyImage(src, dst string, strategy SnapshotStrategy) (CopyMethod, error) {
-	return copyImageWithContext(context.Background(), src, dst, strategy, 0)
+// copyImageWithContext copies src to dst through a temporary file (in
+// staging when set) that is atomically renamed into place, respecting ctx
+// cancellation and rateLimitBytesPerSec bandwidth pacing (> 0).
+func copyImageWithContext(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+	return copyImageWithHook(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, nil)
 }
 
-// copyImageWithContext copies src to dst through a temporary file that is
-// atomically renamed into place, respecting ctx cancellation and optional
-// rateLimitBytesPerSec bandwidth pacing (> 0).
-func copyImageWithContext(ctx context.Context, src, dst string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
+// copyImageWithHook copies src to dst like copyImageWithContext, invoking
+// postCopy on the closed temporary file before renaming it to dst. If postCopy
+// fails, dst is never created.
+func copyImageWithHook(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
+	if staging != "" {
+		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, postCopy)
+		if !errors.Is(err, syscall.EXDEV) {
+			return method, err
+		}
+	}
+	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec, postCopy)
+}
+
+func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -535,7 +591,11 @@ func copyImageWithContext(ctx context.Context, src, dst string, strategy Snapsho
 	if st, lErr := os.Lstat(dstDir); lErr == nil && st.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%s: %w", dstDir, ErrSymlink)
 	}
-	out, err := os.CreateTemp(dstDir, "."+filepath.Base(dst)+".copying-*")
+	tmpDir := dstDir
+	if staging != "" {
+		tmpDir = staging
+	}
+	out, err := os.CreateTemp(tmpDir, "."+filepath.Base(dst)+".copying-*")
 	if err != nil {
 		return "", err
 	}
@@ -578,6 +638,16 @@ func copyImageWithContext(ctx context.Context, src, dst string, strategy Snapsho
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
+	}
+	if postCopy != nil {
+		if err := postCopy(tmp); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		if err := syncPath(tmp); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
@@ -629,7 +699,7 @@ func (l *copyRateLimiter) wait(ctx context.Context, n int64) error {
 	}
 }
 
-const copyChunk = 1 << 20
+const copyChunk = 4 << 20
 
 // zeroChunk is a read-only 1 MiB zero block in .bss used with SIMD bytes.Equal.
 var zeroChunk [copyChunk]byte
@@ -639,12 +709,6 @@ var copyBufPool = sync.Pool{
 		b := make([]byte, copyChunk)
 		return &b
 	},
-}
-
-// copyRangeSkippingZeros copies [off, end) from in to out with pread/pwrite,
-// leaving all-zero chunks as holes in out.
-func copyRangeSkippingZeros(out, in *os.File, off, end int64) error {
-	return copyRangeSkippingZerosCtx(context.Background(), out, in, off, end, nil)
 }
 
 // copyRangeSkippingZerosCtx copies [off, end) from in to out with pread/pwrite,

@@ -50,17 +50,6 @@ func (l *Lease) Fresh(now time.Time, ttl time.Duration) bool {
 	return now.Sub(l.Heartbeat) < ttl
 }
 
-// ForeignAndFresh reports whether the lease belongs to a live holder on
-// another node. A lease written by this node, whether by an earlier plugin
-// process or before a reboot, is never foreign: the OFD lock already proved
-// nobody else holds the image.
-func (l *Lease) ForeignAndFresh(node string, now time.Time, ttl time.Duration) bool {
-	if l == nil || l.Node == node {
-		return false
-	}
-	return l.Fresh(now, ttl)
-}
-
 // readLease returns nil without error when there is no lease.
 func readLease(path string) (*Lease, error) {
 	b, err := readFileNoFollow(path)
@@ -109,7 +98,12 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	done := false
+	defer func() {
+		if !done { // after a successful rename there is nothing to remove
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -121,7 +115,11 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	done = true
+	return nil
 }
 
 // readBootID identifies the current kernel boot. It is recorded in the lease

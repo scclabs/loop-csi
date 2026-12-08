@@ -43,7 +43,9 @@ fsGroupPolicy: File
 podInfoOnMount: true
 
 # CSIDriver storageCapacity enables CSIStorageCapacity reporting alongside
-# external-provisioner --enable-capacity.
+# external-provisioner --enable-capacity. Also gates the extra controller RBAC
+# it needs: node reads (ClusterRole) plus CSIStorageCapacity writes and
+# Pod/ReplicaSet/Deployment/StatefulSet owner lookups (namespaced Role).
 storageCapacity: true
 
 # Supported CSI volume lifecycle modes.
@@ -51,7 +53,8 @@ volumeLifecycleModes:
   - Persistent
   - Ephemeral
 
-# Enable per-pool topology scheduling (<driverName>/pool-<pool>).
+# Enable per-pool topology scheduling (<driverName>/pool-<pool>). Node read
+# RBAC is granted only when enableTopology or storageCapacity is true.
 enableTopology: true
 
 # Enable CSI VolumeAttributesClass support in csi-resizer (--feature-gates=VolumeAttributesClass=true).
@@ -66,14 +69,17 @@ volumeAttributesClass:
 #     volumeBindingMode: Immediate   # Immediate | WaitForFirstConsumer
 #     mountOptions: []               # Allowlisted ext4/xfs mount options (e.g. [noatime, discard])
 #     fsType: ext4                   # ext4 | xfs
+#     volumeMode: filesystem         # filesystem (default) | block. block provisions raw (unformatted)
+#                                    # images and accepts only PVCs with spec.volumeMode: Block.
+#                                    # A Block PVC on a filesystem class is also served as a raw block volume.
 #     directIO: required             # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
-#     readOnlyMode: mount            # mount (default: ro loop mount) | raw (ro bind-mount of disk.img dir for userspace readers like devbox-commit)
+#     readOnlyMode: mount            # mount (default: ro loop mount) | raw (ro bind-mount of disk.img dir for unprivileged userspace image readers)
 #     trimOnUnmount: true            # FITRIM before unmount to punch holes
 #     trimMinLength: "1048576"
 #     trimInterval: ""               # Periodic background FITRIM interval (e.g. 1h)
 #     mmp: true                      # ext4 multi-mount protection
 #     bytesPerInode: 0               # ext4 bytes-per-inode ratio (0 = mkfs.ext4 default, or 4096..67108864)
-#     reservedBlocksPercentage: 5    # ext4 reserved blocks percentage (0..50)
+#     reservedBlocksPercentage: 0    # ext4 reserved blocks percentage (0..50, default 0)
 #     allowLiveClone: false          # Allow PVC-to-PVC clone of a live RW volume via host-side freeze
 #     cloneStrategy: auto            # auto | reflink | copy
 #     encrypted: false               # LUKS2 encryption (requires nodePublishSecretName/Namespace)
@@ -89,23 +95,20 @@ volumeAttributesClass:
 #     isDefaultClass: false
 storageClasses: []
 
-# Backward-compatible default VolumeSnapshotClass.
-snapshotClass:
-  create: true
-  name: loop-csi-snapclass
-  # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
-  strategy: auto
-  # Allow copying an image that is actively mounted read-write. When true, the
-  # controller automatically coordinates host-side FIFREEZE/FITHAW with the
-  # lease-holding node plugin around the copy (no caller-side freeze needed).
-  # Without it, copy snapshots of read-write volumes are refused with
-  # FailedPrecondition and retried until the volume is unpublished (atomic
-  # reflink and cephfs-snapdir snapshots still succeed).
-  allowLiveCopy: false
-  deletionPolicy: Delete
-
-# Optional list of additional VolumeSnapshotClasses (each entry accepts name,
-# strategy, allowLiveCopy, deletionPolicy, isDefaultClass, and optional create).
+# One VolumeSnapshotClass per entry (none are created by default).
+# Example:
+#   - name: loop-csi-snapclass
+#     # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
+#     strategy: auto
+#     # Allow copying an image that is actively mounted read-write. When true,
+#     # the controller automatically coordinates host-side FIFREEZE/FITHAW with
+#     # the lease-holding node plugin around the copy (no caller-side freeze
+#     # needed). Without it, copy snapshots of read-write volumes are refused
+#     # with FailedPrecondition and retried until the volume is unpublished
+#     # (atomic reflink and cephfs-snapdir snapshots still succeed).
+#     allowLiveCopy: false
+#     deletionPolicy: Delete         # Delete | Retain
+#     isDefaultClass: false          # snapshot.storage.k8s.io/is-default-class annotation
 snapshotClasses: []
 
 kubeletDir: /var/lib/kubelet
@@ -116,8 +119,10 @@ leaseTTL: 45s
 operationTimeout: 600s
 logLevel: info
 
-# Maximum number of volumes published on a single node.
-maxVolumesPerNode: 128
+# Maximum number of volumes published on a single node (node
+# --max-volumes-per-node, reported as NodeGetInfo max_volumes_per_node).
+# 0 = unlimited (the binary default).
+maxVolumesPerNode: 0
 
 # Host-side FIFREEZE/FITHAW coordination timings for live snapshots/clones.
 freezeTimeout: 30s
@@ -135,6 +140,19 @@ overprovisionRatio: 1.0
 # Background orphan temporary file garbage collection in controller.
 orphanCleanupInterval: 1h
 orphanMinAge: 1h
+# CSI ephemeral volumes whose node is gone (no lock, stale volume and node
+# lease) for this long are deleted by the controller GC leader.
+orphanEphemeralGrace: 1h
+
+# Format each distinct filesystem/size/mkfs-option combination once into
+# <pool>/.templates and create empty volumes by cloning it (reflink or sparse
+# copy) plus a UUID change.
+imageTemplates: true
+
+# After a node plugin starts it also polls the v0.x per-volume freeze.req
+# files for this long, so a not yet upgraded controller can still take live
+# snapshots during a rolling upgrade. Negative disables.
+legacyFreezeWindow: 10m
 
 # Maximum concurrent FITRIM operations on a single node.
 maxConcurrentTrims: 2
@@ -145,25 +163,28 @@ sidecars:
   snapshotter: registry.k8s.io/sig-storage/csi-snapshotter:v8.3.0
   nodeDriverRegistrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
   livenessProbe: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
-  # Default resource requests/limits applied to CSI sidecar containers, with
-  # optional per-sidecar overrides (provisioner, resizer, snapshotter,
-  # nodeDriverRegistrar, livenessProbe).
+  # CSI sidecar resources: each sidecar gets `defaults` deep-merged with the
+  # entry named after its container (an entry only needs the keys it changes,
+  # e.g. csi-provisioner: {limits: {memory: 256Mi}}). liveness-probe applies to
+  # the probe sidecar of both the controller and node pods.
   resources:
     defaults:
       requests:
         cpu: 10m
         memory: 32Mi
-    provisioner: {}
-    resizer: {}
-    snapshotter: {}
-    nodeDriverRegistrar: {}
-    livenessProbe: {}
+    csi-provisioner: {}
+    csi-resizer: {}
+    csi-snapshotter: {}
+    liveness-probe: {}
+    node-driver-registrar: {}
 
 # livenessprobe sidecar port (/healthz) for the controller and node pods. The
 # node plugin reports unhealthy when /dev/loop-control cannot be opened.
 healthPort: 9808
 
 # Prometheus metrics HTTP server (/metrics and /healthz) for controller & node.
+# The binary's --metrics-addr defaults to "" (disabled); when enabled the chart
+# passes --metrics-addr=:<port> (default :9809) and creates metrics Services.
 metrics:
   enabled: true
   port: 9809
@@ -172,6 +193,11 @@ metrics:
     interval: 30s
     labels: {}
 
+# Controller containers (driver and sidecars) always run with seccomp
+# RuntimeDefault, allowPrivilegeEscalation: false, readOnlyRootFilesystem and
+# all capabilities dropped. The driver keeps UID 0 because it owns the files it
+# creates in root-owned pool directories; it never mounts or opens devices.
+# Only the node DaemonSet's driver container is privileged.
 controller:
   replicas: 2
   # Defaults to RollingUpdate when replicas > 1 and Recreate when replicas <= 1.
