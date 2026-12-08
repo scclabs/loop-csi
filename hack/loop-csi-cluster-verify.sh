@@ -434,6 +434,8 @@ cat >/tmp/loop-verify-values-$$.yaml <<EOF
 driverName: $DRIVER
 imagePullSecrets: [{name: $PULL_SECRET}]
 image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}, pullPolicy: IfNotPresent}
+# v1 defaults to no per-node limit; set one so V3 can check CSINode allocatable.
+maxVolumesPerNode: 256
 pools:
   - name: $POOL_NAME
     path: $POOL_DIR
