@@ -2,8 +2,8 @@ apiVersion: v2
 name: loop-csi
 description: Kubernetes CSI driver serving ReadWriteOnce ext4/xfs loop-backed volumes over shared filesystems (GPFS, VAST NFS, CephFS)
 type: application
-version: 1.0.1
-appVersion: "1.0.1"
+version: 0.2.0
+appVersion: "0.2.0"
 home: https://github.com/scclabs/loop-csi
 sources:
   - https://github.com/scclabs/loop-csi
