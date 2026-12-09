@@ -1768,8 +1768,13 @@ func (n *NodeServer) publishRaw(spec publishSpec) (*nodeVolume, error) {
 // device. During recovery, an existing shared-locked loop device is reused.
 func (n *NodeServer) holdRawLock(v *nodeVolume, reuseExisting bool) error {
 	if reuseExisting {
-		if loops, err := n.Host.FindLoops(v.Image); err == nil && len(loops) > 0 {
-			if held, excl, pErr := probeLock(v.Image); pErr == nil && held && !excl {
+		if held, excl, pErr := probeLock(v.Image); pErr == nil && held && !excl {
+			if v.Device != "" {
+				if matched, err := n.Host.LoopMatches(v.Device, v.Image); err == nil && matched {
+					return nil
+				}
+			}
+			if loops, err := n.Host.FindLoops(v.Image); err == nil && len(loops) > 0 {
 				v.Device = loops[0].Path
 				return nil
 			}

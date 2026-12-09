@@ -364,28 +364,13 @@ func FindByBackingFile(path string) ([]Device, error) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
-	dir, err := os.Open("/sys/block")
+	nums, err := candidateLoopNumbers()
 	if err != nil {
-		return nil, fmt.Errorf("list /sys/block: %w", err)
-	}
-	names, err := dir.Readdirnames(-1)
-	_ = dir.Close()
-	if err != nil {
-		return nil, fmt.Errorf("list /sys/block: %w", err)
+		return nil, err
 	}
 	var out []Device
-	for _, name := range names {
-		if !strings.HasPrefix(name, "loop") {
-			continue
-		}
-		num, err := strconv.Atoi(strings.TrimPrefix(name, "loop"))
-		if err != nil {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join("/sys/block", name, "loop", "backing_file")); err != nil {
-			continue // unbound
-		}
-		devPath := "/dev/" + name
+	for _, num := range nums {
+		devPath := fmt.Sprintf("/dev/loop%d", num)
 		f, err := openLoopDeviceRO(devPath)
 		if err != nil {
 			continue
@@ -398,12 +383,88 @@ func FindByBackingFile(path string) ([]Device, error) {
 		if info.Device != st.Dev || info.Inode != st.Ino {
 			continue
 		}
+		bf := backingFileOf(num)
+		if bf == "" {
+			bf = unix.ByteSliceToString(info.File_name[:])
+		}
 		out = append(out, Device{
 			Path:        devPath,
 			Number:      num,
 			DirectIO:    info.Flags&unix.LO_FLAGS_DIRECT_IO != 0,
-			BackingFile: backingFileOf(num),
+			BackingFile: bf,
 		})
+	}
+	return out, nil
+}
+
+// candidateLoopNumbers returns loop device numbers that may be bound. It
+// prefers /sys/block (where unbound devices can be skipped without an ioctl),
+// and falls back to /dev/loop* when /sys/block is filtered or virtualized
+// (e.g. by an NRI plugin such as resview-nri) and exposes no loop* entries.
+func candidateLoopNumbers() ([]int, error) {
+	nums, sawSysfsLoop, sysErr := sysfsLoopNumbers("/sys/block")
+	if sysErr == nil && sawSysfsLoop {
+		return nums, nil
+	}
+	devNums, devErr := devLoopNumbers("/dev")
+	if devErr == nil {
+		return devNums, nil
+	}
+	if sysErr != nil {
+		return nil, sysErr
+	}
+	return nums, nil
+}
+
+func sysfsLoopNumbers(sysBlockDir string) ([]int, bool, error) {
+	dir, err := os.Open(sysBlockDir)
+	if err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", sysBlockDir, err)
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", sysBlockDir, err)
+	}
+	var out []int
+	sawLoop := false
+	for _, name := range names {
+		if !strings.HasPrefix(name, "loop") {
+			continue
+		}
+		num, err := strconv.Atoi(strings.TrimPrefix(name, "loop"))
+		if err != nil {
+			continue
+		}
+		sawLoop = true
+		if _, err := os.Stat(filepath.Join(sysBlockDir, name, "loop", "backing_file")); err != nil {
+			continue // unbound
+		}
+		out = append(out, num)
+	}
+	return out, sawLoop, nil
+}
+
+func devLoopNumbers(devDir string) ([]int, error) {
+	dir, err := os.Open(devDir)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", devDir, err)
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", devDir, err)
+	}
+	var out []int
+	for _, name := range names {
+		if !strings.HasPrefix(name, "loop") {
+			continue
+		}
+		num, err := strconv.Atoi(strings.TrimPrefix(name, "loop"))
+		if err != nil || num < 0 {
+			continue
+		}
+		out = append(out, num)
 	}
 	return out, nil
 }
