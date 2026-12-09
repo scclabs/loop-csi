@@ -1,17 +1,16 @@
-# Deployment & Configuration
+# 部署与配置指南
 
-## Helm Installation
+## Helm 安装
 
 ```bash
 helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
-  --version 0.2.0 \
   --namespace loop-csi-system --create-namespace \
   -f values.yaml
 ```
 
-> **IBM Storage Scale (GPFS)**: Set `directIO: "off"` (or `preferred`) on GPFS pools and verify your host kernel is not affected by IBM APAR `IJ60020`.
+> **IBM Storage Scale (GPFS)**：在 GPFS 存储池上请将 `directIO` 设为 `"off"`（或 `preferred`），并确认宿主机内核不受 IBM APAR `IJ60020` 影响。
 
-## Example `values.yaml`
+## `values.yaml` 示例
 
 ```yaml
 pools:
@@ -19,7 +18,7 @@ pools:
     path: /mnt/vast/loop-csi
 
 storageClasses:
-  # General-purpose RWO workloads (readOnlyMode defaults to "mount")
+  # 通用 RWO 工作负载（readOnlyMode 默认为 "mount"）
   - name: shared-loop-vast
     pool: vast
     volumeBindingMode: WaitForFirstConsumer
@@ -36,7 +35,7 @@ storageClasses:
     iopsLimit: 5000
     bpsLimit: 200Mi
 
-  # XFS encrypted volume using a kubelet-delivered Secret passphrase
+  # 使用 kubelet 下发 Secret 口令的 XFS 加密卷
   - name: encrypted-xfs-vast
     pool: vast
     fsType: xfs
@@ -45,8 +44,8 @@ storageClasses:
     nodePublishSecretName: loop-csi-luks-key
     nodePublishSecretNamespace: loop-csi-system
 
-  # Read-only raw inspection capable pool (readOnlyMode: raw lets unprivileged
-  # userspace readers such as backup or inspection jobs parse disk.img)
+  # 支持只读原始镜像读取的存储类（readOnlyMode: raw 允许非特权用户态
+  # 读取器如备份或巡检任务直接解析 disk.img）
   - name: loop-vast-raw
     pool: vast
     directIO: required
@@ -54,7 +53,7 @@ storageClasses:
     trimOnUnmount: true
     mmp: true
 
-  # Raw block volumes (unformatted disk.img exposed as a block device)
+  # 原始块卷（未格式化的 disk.img 作为块设备暴露）
   - name: loop-vast-block
     pool: vast
     volumeMode: block
@@ -62,13 +61,12 @@ storageClasses:
 snapshotClasses:
   - name: loop-csi-snapclass
     strategy: auto
-    # Copy snapshots of read-write volumes wait until unpublished.
+    # 读写挂载卷的拷贝快照默认等待卸载后执行
     allowLiveCopy: false
     deletionPolicy: Delete
     isDefaultClass: true
-  # When allowLiveCopy is true, the controller automatically coordinates
-  # host-side FIFREEZE/FITHAW with the lease-holding node plugin around the
-  # copy (no caller freeze needed).
+  # 开启 allowLiveCopy 后，控制器会自动协调持锁节点插件在拷贝前后执行
+  # 宿主机侧 FIFREEZE/FITHAW（无需调用方手动冻结）
   - name: loop-csi-snapclass-live
     strategy: auto
     allowLiveCopy: true
@@ -84,107 +82,107 @@ metrics:
       release: prometheus
 ```
 
-## Key Helm Configuration Parameters
+## 核心 Helm 配置参数
 
-Full defaults and comments are in [charts/loop-csi/values.yaml](../charts/loop-csi/values.yaml).
+完整默认值与注释请参见 [charts/loop-csi/values.yaml](../charts/loop-csi/values.yaml)。
 
-### Core, Topology, Capacity & RBAC
+### 核心、拓扑、容量与 RBAC
 
-| Parameter | Default | Description |
-|---|---|---|
-| `pools` | `[]` | Required list of `{name, path}` directories on shared storage (`nfs`, `gpfs`, `ceph`, `lustre`), mounted at the same path on controller and all nodes |
-| `allowUnsharedPools` | `false` | Allow pools on local filesystems (for tests / single-node clusters only) |
-| `fsGroupPolicy` | `File` | `CSIDriver.spec.fsGroupPolicy`; `File` applies a pod's `fsGroup` to read-write volumes |
-| `podInfoOnMount` | `true` | `CSIDriver.spec.podInfoOnMount`; passes pod metadata to `NodePublishVolume` (needed for cgroup v2 QoS and ephemeral volumes) |
-| `storageCapacity` | `true` | `CSIDriver.spec.storageCapacity`; enables `csi-provisioner --enable-capacity` and the RBAC it needs (see [Controller RBAC](#controller-rbac)) |
-| `volumeLifecycleModes` | `[Persistent, Ephemeral]` | `CSIDriver.spec.volumeLifecycleModes`; supports PVCs and CSI inline ephemeral volumes |
-| `enableTopology` | `true` | Passes `--enable-topology`; advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS` and `<driverName>/pool-<pool>` topology (grants `nodes` read RBAC) |
-| `volumeAttributesClass.enabled` | `false` | Passes `--feature-gates=VolumeAttributesClass=true` to `csi-resizer` (kept `false` by default for Kubernetes 1.32 compatibility) |
-| `poolReservePercent` | `0` | Controller `--pool-reserve-percent`; percentage of pool capacity reserved from reported available capacity |
-| `overprovisionRatio` | `1.0` | Controller `--overprovision-ratio`; capacity multiplier reported to scheduler/capacity tracking |
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `pools` | `[]` | 必填。共享存储（`nfs`、`gpfs`、`ceph`、`lustre`）上的 `{name, path}` 目录列表，控制器与所有节点须挂载到完全相同的路径 |
+| `allowUnsharedPools` | `false` | 允许在本地文件系统上配置存储池（仅用于测试或单节点集群） |
+| `fsGroupPolicy` | `File` | `CSIDriver.spec.fsGroupPolicy`；`File` 会将 Pod 的 `fsGroup` 应用到读写卷 |
+| `podInfoOnMount` | `true` | `CSIDriver.spec.podInfoOnMount`；向 `NodePublishVolume` 传递 Pod 元数据（cgroup v2 QoS 与临时卷必需） |
+| `storageCapacity` | `true` | `CSIDriver.spec.storageCapacity`；启用 `csi-provisioner --enable-capacity` 及所需 RBAC（参见 [控制器 RBAC](#控制器-rbac)） |
+| `volumeLifecycleModes` | `[Persistent, Ephemeral]` | `CSIDriver.spec.volumeLifecycleModes`；同时支持 PVC 与 CSI 内联临时卷 |
+| `enableTopology` | `true` | 传入 `--enable-topology`；声明 `VOLUME_ACCESSIBILITY_CONSTRAINTS` 与 `<driverName>/pool-<pool>` 拓扑（授予 `nodes` 只读 RBAC） |
+| `volumeAttributesClass.enabled` | `false` | 向 `csi-resizer` 传入 `--feature-gates=VolumeAttributesClass=true`（默认 `false` 以保持广泛集群兼容性） |
+| `poolReservePercent` | `0` | 控制器 `--pool-reserve-percent`；从上报可用容量中扣除的预留百分比 |
+| `overprovisionRatio` | `1.0` | 控制器 `--overprovision-ratio`；向调度器与容量追踪上报的容量超售系数 |
 
-### StorageClass Parameters (`storageClasses[]`)
+### StorageClass 参数（`storageClasses[]`）
 
-| Parameter | Default | Description |
-|---|---|---|
-| `volumeBindingMode` | `Immediate` | Kubernetes StorageClass `volumeBindingMode` (`Immediate` or `WaitForFirstConsumer`) |
-| `mountOptions` | `[]` | Kubernetes StorageClass `mountOptions` list (validated against allowlists per `fsType`) |
-| `fsType` | `ext4` | Filesystem created in `disk.img`: `ext4` or `xfs` |
-| `volumeMode` | `filesystem` | `filesystem` or `block`; rendered as the `volumeMode` StorageClass parameter (see [Raw block volumes](#raw-block-volumes)) |
-| `directIO` | `required` | `required \| preferred \| "off"` (`required` is refused on GPFS by the `statfs` panic guard) |
-| `readOnlyMode` | `mount` | `mount` (`ro,noload,noatime` loop mount) or `raw` (read-only bind-mount exposing `disk.img` under `F_RDLCK`) |
-| `trimOnUnmount` | `true` | Run batched `FITRIM` on unmount to reclaim holes |
-| `trimMinLength` | `"1048576"` | Minimum contiguous free-block extent (bytes) passed to `FITRIM` |
-| `trimInterval` | `""` | Periodic background `FITRIM` interval (e.g. `6h`); empty disables periodic trim |
-| `mmp` | `true` | Enable `ext4` Multi-Mount Protection (`mmp`) |
-| `bytesPerInode` | `0` | `ext4` `-i` bytes-per-inode ratio (`0` = `mkfs.ext4` default, or `4096`..`67108864`) |
-| `reservedBlocksPercentage` | `0` | `ext4` `-m` reserved blocks percentage (`0`..`50`); omitted means `0` (no space reserved for root) |
-| `allowLiveClone` | `false` | Allow PVC-to-PVC clone of an actively mounted RW volume using controller-coordinated `FIFREEZE`/`FITHAW` |
-| `cloneStrategy` | `auto` | Clone copy strategy: `auto`, `reflink`, or `copy` |
-| `encrypted` | `false` | Format and mount `disk.img` inside a LUKS2 container via `cryptsetup` |
-| `nodePublishSecretName` | `""` | Sets `csi.storage.k8s.io/node-publish-secret-name` for kubelet-delivered LUKS2 passphrases |
-| `nodePublishSecretNamespace` | `""` | Sets `csi.storage.k8s.io/node-publish-secret-namespace` for kubelet-delivered LUKS2 passphrases |
-| `iopsLimit` / `readIopsLimit` / `writeIopsLimit` | `0` | Cgroup v2 `io.max` IOPS caps (`iopsLimit` sets both read/write unless individually overridden) |
-| `bpsLimit` / `readBpsLimit` / `writeBpsLimit` | `"0"` | Cgroup v2 `io.max` bytes/sec caps (supports integer bytes or `K`/`M`/`G`/`Ki`/`Mi`/`Gi` suffixes) |
-| `reclaimPolicy` | `Delete` | Kubernetes StorageClass `reclaimPolicy` (`Delete` or `Retain`) |
-| `isDefaultClass` | `false` | Mark this StorageClass as the cluster default |
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `volumeBindingMode` | `Immediate` | Kubernetes StorageClass `volumeBindingMode`（`Immediate` 或 `WaitForFirstConsumer`） |
+| `mountOptions` | `[]` | Kubernetes StorageClass `mountOptions` 列表（按 `fsType` 执行白名单校验） |
+| `fsType` | `ext4` | `disk.img` 内部创建的文件系统类型：`ext4` 或 `xfs` |
+| `volumeMode` | `filesystem` | `filesystem` 或 `block`；渲染为 StorageClass 的 `volumeMode` 参数（参见 [原始块卷](#原始块卷)） |
+| `directIO` | `required` | `required \| preferred \| "off"`（在 GPFS 上 `required` 会被 `statfs` 崩溃保护拦截） |
+| `readOnlyMode` | `mount` | `mount`（`ro,noload,noatime` loop 挂载）或 `raw`（在 `F_RDLCK` 下只读 bind-mount 暴露 `disk.img`） |
+| `trimOnUnmount` | `true` | 卸载时执行分批 `FITRIM` 以回收空闲块 |
+| `trimMinLength` | `"1048576"` | 传递给 `FITRIM` 的最小连续空闲块长度（字节） |
+| `trimInterval` | `""` | 后台周期性 `FITRIM` 间隔（如 `6h`）；为空则关闭周期 trim |
+| `mmp` | `true` | 开启 `ext4` 多挂载保护（`mmp`） |
+| `bytesPerInode` | `0` | `ext4` `-i` 每 inode 字节数（`0` 表示 `mkfs.ext4` 默认值，或 `4096`..`67108864`） |
+| `reservedBlocksPercentage` | `0` | `ext4` `-m` 预留块百分比（`0`..`50`）；省略时为 `0`（不为 root 预留空间） |
+| `allowLiveClone` | `false` | 允许通过控制器协调 `FIFREEZE`/`FITHAW` 对正在读写挂载的卷执行 PVC 克隆 |
+| `cloneStrategy` | `auto` | 克隆拷贝策略：`auto`、`reflink` 或 `copy` |
+| `encrypted` | `false` | 通过 `cryptsetup` 将 `disk.img` 格式化并挂载为 LUKS2 加密容器 |
+| `nodePublishSecretName` | `""` | 设置 `csi.storage.k8s.io/node-publish-secret-name`，用于 kubelet 下发 LUKS2 口令 |
+| `nodePublishSecretNamespace` | `""` | 设置 `csi.storage.k8s.io/node-publish-secret-namespace`，用于 kubelet 下发 LUKS2 口令 |
+| `iopsLimit` / `readIopsLimit` / `writeIopsLimit` | `0` | cgroup v2 `io.max` IOPS 上限（未单独覆盖时 `iopsLimit` 同时作用于读写） |
+| `bpsLimit` / `readBpsLimit` / `writeBpsLimit` | `"0"` | cgroup v2 `io.max` 带宽上限（支持纯数字字节或 `K`/`M`/`G`/`Ki`/`Mi`/`Gi` 后缀） |
+| `reclaimPolicy` | `Delete` | Kubernetes StorageClass `reclaimPolicy`（`Delete` 或 `Retain`） |
+| `isDefaultClass` | `false` | 将该 StorageClass 设为集群默认类 |
 
-### SnapshotClass Parameters (`snapshotClasses[]`)
+### SnapshotClass 参数（`snapshotClasses[]`）
 
-`snapshotClasses` is a list (default `[]`, so no `VolumeSnapshotClass` is created unless listed), symmetric with `storageClasses`. Each entry:
+`snapshotClasses` 为列表结构（默认 `[]`，不配置则不创建 `VolumeSnapshotClass`），与 `storageClasses` 保持对称。每项支持：
 
-| Parameter | Default | Description |
-|---|---|---|
-| `name` | required | `VolumeSnapshotClass` name |
-| `strategy` | `auto` | `auto` (`FICLONE` reflink with sparse copy fallback), `reflink`, `copy`, or `cephfs-snapdir` |
-| `allowLiveCopy` | `false` | Allow snapshot of an actively mounted read-write volume (controller coordinates automatic host-side `FIFREEZE`/`FITHAW`) |
-| `deletionPolicy` | `Delete` | Kubernetes VolumeSnapshotClass `deletionPolicy` (`Delete` or `Retain`) |
-| `isDefaultClass` | `false` | Sets the `snapshot.storage.k8s.io/is-default-class` annotation |
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `name` | 必填 | `VolumeSnapshotClass` 名称 |
+| `strategy` | `auto` | `auto`（优先 `FICLONE` reflink，回退稀疏拷贝）、`reflink`、`copy` 或 `cephfs-snapdir` |
+| `allowLiveCopy` | `false` | 允许对正在读写挂载的卷创建快照（控制器自动协调宿主机侧 `FIFREEZE`/`FITHAW`） |
+| `deletionPolicy` | `Delete` | Kubernetes VolumeSnapshotClass `deletionPolicy`（`Delete` 或 `Retain`） |
+| `isDefaultClass` | `false` | 设置 `snapshot.storage.k8s.io/is-default-class` 注解 |
 
-### Controller HA, Node DaemonSet, Runtime Tuning & Observability
+### 控制器高可用、节点 DaemonSet、运行时调优与可观测性
 
-| Parameter | Default | Description |
-|---|---|---|
-| `controller.replicas` | `2` | Controller Deployment replicas (`strategy` defaults to `RollingUpdate` when `> 1`, `Recreate` when `1`) |
-| `controller.strategy` | `{}` | Optional Deployment `strategy` override |
-| `controller.pdb` | `{enabled: true, minAvailable: 1}` | `PodDisruptionBudget` rendered when `enabled` and `controller.replicas > 1` |
-| `controller.affinity` | `{}` | Defaults to soft `podAntiAffinity` across `kubernetes.io/hostname` when empty |
-| `node.updateStrategy` | `RollingUpdate (maxUnavailable: 1)` | Node DaemonSet update strategy |
-| `node.affinity` | `{}` | Optional node DaemonSet pod affinity |
-| `sidecars.resources.defaults` | `{requests: {cpu: 10m, memory: 32Mi}}` | Resource requests/limits applied to every CSI sidecar |
-| `sidecars.resources.<container-name>` | `{}` | Per-sidecar override deep-merged over `defaults`; keys are container names: `csi-provisioner`, `csi-resizer`, `csi-snapshotter`, `liveness-probe` (controller and node), `node-driver-registrar` |
-| `leaseInterval` / `leaseTTL` | `10s` / `45s` | Node lease renewal interval (one write per node and pool) and the TTL after which a claim whose node lease stopped is considered dead |
-| `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | Controller freeze hold timeout (`--freeze-timeout`), ack wait (`--freeze-wait`), and node poll cadence (`--freeze-poll-interval`) |
-| `copyBandwidthLimit` | `"0"` | Controller `--copy-bandwidth-limit` rate cap for copy operations (`"0"` = unlimited) |
-| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | Controller `--orphan-cleanup-interval` and `--orphan-min-age` for sweeping stale temp files (`.staging/` and legacy locations; only the `.gc.lock` holder runs it) |
-| `orphanEphemeralGrace` | `1h` | Controller `--orphan-ephemeral-grace`: CSI ephemeral volumes of a vanished node (no lock, stale claim and node lease) are deleted after this long; negative disables |
-| `imageTemplates` | `true` | Controller `--image-templates`: create empty volumes by cloning a per-pool template formatted once per filesystem/size/mkfs options (`<pool>/.templates/`) |
-| `legacyFreezeWindow` | `10m` | Node `--legacy-freeze-window`: after start, also poll v0.x per-volume `freeze.req` files for this long (rolling upgrades from v0.x); negative disables |
-| `maxVolumesPerNode` | `0` | Node `--max-volumes-per-node` publish limit; `0` = unlimited (also the binary default) |
-| `maxConcurrentTrims` | `2` | Node `--max-concurrent-trims` concurrency limit for `FITRIM` |
-| `operationTimeout` | `600s` | Timeout passed to `csi-provisioner`, `csi-resizer`, and `csi-snapshotter` |
-| `healthPort` | `9808` | HTTP `/healthz` port served by the `livenessprobe` sidecar |
-| `metrics.enabled` / `metrics.port` | `true` / `9809` | The binary's `--metrics-addr` defaults to `""` (metrics server disabled); when enabled the chart passes `--metrics-addr=:<port>` (`:9809`) and creates `<release>-controller-metrics` and `<release>-node-metrics` `ClusterIP` Services |
-| `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | Creates a `monitoring.coreos.com/v1` `ServiceMonitor` when both `metrics.enabled` and `metrics.serviceMonitor.enabled` are `true` |
-| `logLevel` | `info` | Driver log level (`debug`, `info`, `warn`, `error`) |
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `controller.replicas` | `2` | 控制器 Deployment 副本数（`> 1` 时策略默认 `RollingUpdate`，为 `1` 时默认 `Recreate`） |
+| `controller.strategy` | `{}` | 可选的 Deployment `strategy` 覆盖 |
+| `controller.pdb` | `{enabled: true, minAvailable: 1}` | 当 `enabled` 且 `controller.replicas > 1` 时渲染 `PodDisruptionBudget` |
+| `controller.affinity` | `{}` | 为空时默认配置按 `kubernetes.io/hostname` 的软性 `podAntiAffinity` |
+| `node.updateStrategy` | `RollingUpdate (maxUnavailable: 1)` | 节点 DaemonSet 更新策略 |
+| `node.affinity` | `{}` | 可选的节点 DaemonSet Pod 亲和性 |
+| `sidecars.resources.defaults` | `{requests: {cpu: 10m, memory: 32Mi}}` | 应用于所有 CSI sidecar 的默认资源 requests/limits |
+| `sidecars.resources.<container-name>` | `{}` | 按容器名深度合并覆盖 `defaults`；可用键为：`csi-provisioner`、`csi-resizer`、`csi-snapshotter`、`liveness-probe`（控制器与节点）、`node-driver-registrar` |
+| `leaseInterval` / `leaseTTL` | `10s` / `45s` | 节点租约续期间隔（每节点每池一次写入）以及节点租约停止后判定声明失效的 TTL |
+| `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | 控制器冻结持有超时（`--freeze-timeout`）、等待 ack 超时（`--freeze-wait`）与节点轮询周期（`--freeze-poll-interval`） |
+| `copyBandwidthLimit` | `"0"` | 控制器 `--copy-bandwidth-limit` 拷贝限速（`"0"` 表示不限速） |
+| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | 控制器 `--orphan-cleanup-interval` 与 `--orphan-min-age`，清理过期临时文件（扫描 `.staging/` 与旧版位置，仅 `.gc.lock` 持有者执行） |
+| `orphanEphemeralGrace` | `1h` | 控制器 `--orphan-ephemeral-grace`：失联节点的 CSI 临时卷（无锁且声明与节点租约均过期）超过该宽限期后自动删除；负值禁用 |
+| `imageTemplates` | `true` | 控制器 `--image-templates`：通过克隆按文件系统/容量/mkfs 参数缓存的每池模板（`<pool>/.templates/`）快速创建空卷 |
+| `legacyFreezeWindow` | `10m` | 节点 `--legacy-freeze-window`：启动后在此时间窗口内同时轮询旧版按卷存放的 `freeze.req`（用于从旧版滚动升级）；负值禁用 |
+| `maxVolumesPerNode` | `0` | 节点 `--max-volumes-per-node` 发布数量上限；`0` 表示不限制（也是二进制默认值） |
+| `maxConcurrentTrims` | `2` | 节点 `--max-concurrent-trims` `FITRIM` 并发上限 |
+| `operationTimeout` | `600s` | 传递给 `csi-provisioner`、`csi-resizer` 与 `csi-snapshotter` 的操作超时时间 |
+| `healthPort` | `9808` | `livenessprobe` sidecar 暴露的 HTTP `/healthz` 端口 |
+| `metrics.enabled` / `metrics.port` | `true` / `9809` | 二进制 `--metrics-addr` 默认为 `""`（关闭）；开启时 Chart 会传入 `--metrics-addr=:<port>`（`:9809`）并创建 `<release>-controller-metrics` 与 `<release>-node-metrics` `ClusterIP` Service |
+| `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | 当 `metrics.enabled` 与 `metrics.serviceMonitor.enabled` 均为 `true` 时创建 `monitoring.coreos.com/v1` `ServiceMonitor` |
+| `logLevel` | `info` | 驱动日志级别（`debug`、`info`、`warn`、`error`） |
 
-## Upgrading from v0.x
+## 从旧版升级
 
-The pool layout is read in place: existing volumes, snapshots and ephemeral volumes stay where they are, and only new objects go to the sharded `volumes/`, `snapshots/` and `ephemeral/` directories. Controller and node plugins of both versions interoperate during a rolling upgrade: a v1 node keeps polling v0.x `freeze.req` files for `legacyFreezeWindow`, and a v1 controller only uses a node's inbox when that node has a live node lease.
+存储池布局支持原地兼容读取：已有卷、快照与临时卷留在原位，仅新创建的对象写入分片目录 `volumes/`、`snapshots/` 与 `ephemeral/`。滚动升级期间新旧控制器与节点插件可互通协作：新版节点会在 `legacyFreezeWindow` 内继续轮询旧版 `freeze.req`，新版控制器仅在目标节点拥有活跃节点租约时才使用节点信箱。
 
-Chart values changed shape; migrate before `helm upgrade`:
+执行 `helm upgrade` 前请注意迁移以下已调整的 Chart 配置项：
 
-| v0.x | v1 |
+| 旧版配置 | 当前配置 |
 | --- | --- |
-| `snapshotClass: {create, name, strategy, allowLiveCopy, deletionPolicy}`, created by default as `loop-csi-snapclass` | `snapshotClasses: [{name, strategy, allowLiveCopy, deletionPolicy, isDefaultClass}]`, empty by default: add the old class as an entry or the upgrade deletes it |
-| `create` keys on snapshot classes | removed: every list entry is created |
-| `controller.sidecarResources.*`, `sidecarResources.*` | `sidecars.resources.defaults` and `sidecars.resources.<container-name>` |
-| `maxVolumesPerNode: 128` (default) | default `0` (unlimited): set it explicitly to keep a limit |
-| `reservedBlocksPercentage` documented as `5` | default `0` (what v0.x actually used) |
+| `snapshotClass: {create, name, strategy, allowLiveCopy, deletionPolicy}`（默认创建 `loop-csi-snapclass`） | `snapshotClasses: [{name, strategy, allowLiveCopy, deletionPolicy, isDefaultClass}]`（默认为空列表；如需保留原快照类，请在列表中显式添加，否则升级会删除它） |
+| 快照类上的 `create` 字段 | 已移除：列表中的每一项都会被创建 |
+| `controller.sidecarResources.*`、`sidecarResources.*` | `sidecars.resources.defaults` 与 `sidecars.resources.<container-name>` |
+| `maxVolumesPerNode: 128`（默认值） | 默认改为 `0`（不限制）；如需限制请显式设置 |
+| 文档中误标 `reservedBlocksPercentage` 默认为 `5` | 默认为 `0`（与实际行为一致） |
 
-## Raw Block Volumes
+## 原始块卷
 
-A StorageClass with `volumeMode: block` provisions an unformatted `disk.img` (no `mkfs`, `fsType`/`mountOptions`/ext4 tuning do not apply) and only accepts PVCs with `spec.volumeMode: Block`; a `Filesystem` PVC on such a class is rejected with `InvalidArgument`. A PVC with `spec.volumeMode: Block` on a `filesystem` class is also provisioned as a raw block volume, because the requested block access type wins. Pods consume it through `volumeDevices`:
+配置 `volumeMode: block` 的 StorageClass 会创建未格式化的 `disk.img`（不执行 `mkfs`，`fsType`/`mountOptions`/ext4 参数不生效），且仅接受 `spec.volumeMode: Block` 的 PVC；在该类上创建 `Filesystem` PVC 会返回 `InvalidArgument`。在 `filesystem` 类上请求 `spec.volumeMode: Block` 的 PVC 同样会按原始块卷供应（以请求的块访问类型为准）。Pod 通过 `volumeDevices` 使用：
 
 ```yaml
 apiVersion: v1
@@ -196,7 +194,7 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 10Gi}}
 ---
-# in the Pod spec
+# 在 Pod spec 中
 containers:
   - name: app
     volumeDevices:
@@ -207,25 +205,24 @@ volumes:
     persistentVolumeClaim: {claimName: data-blk}
 ```
 
-The node plugin publishes the loop device itself as the block device; single-writer fencing and online expansion apply as for filesystem volumes.
+节点插件会将 loop 设备本身作为块设备发布，单写隔离与在线扩容同样适用。
 
-## Controller RBAC
+## 控制器 RBAC
 
-The controller `ClusterRole` always grants what the sidecars need for PVs, PVCs, events, StorageClasses, CSINodes, VolumeAttributesClasses and VolumeSnapshots/Contents. Everything else is conditional:
+控制器 `ClusterRole` 始终仅授予 sidecar 操作 PV、PVC、Event、StorageClass、CSINode、VolumeAttributesClass 与 VolumeSnapshot/Content 所需的最小权限，其余权限按功能开关按需授予：
 
-| Permission | Scope | Granted when |
-|---|---|---|
-| `nodes` get/list/watch | ClusterRole | `enableTopology: true` or `storageCapacity: true` |
-| `csistoragecapacities` get/list/watch/create/update/patch/delete | Role (release namespace) | `storageCapacity: true` |
-| `pods` get, `apps` `replicasets`/`deployments`/`statefulsets` get (owner lookup for `--capacity-ownerref-level=2`) | Role (release namespace) | `storageCapacity: true` |
-| `coordination.k8s.io` `leases` (sidecar leader election) | Role (release namespace) | always |
+| 权限 | 作用域 | 授予条件 |
+| --- | --- | --- |
+| `nodes` get/list/watch | ClusterRole | `enableTopology: true` 或 `storageCapacity: true` |
+| `csistoragecapacities` get/list/watch/create/update/patch/delete | Role（Release 命名空间） | `storageCapacity: true` |
+| `pods` get、`apps` `replicasets`/`deployments`/`statefulsets` get（供 `--capacity-ownerref-level=2` 查询属主） | Role（Release 命名空间） | `storageCapacity: true` |
+| `coordination.k8s.io` `leases`（sidecar 选主） | Role（Release 命名空间） | 始终授予 |
 
-`csi-resizer` runs with `--handle-volume-inuse-error=false` (the driver supports ONLINE expansion), so it needs no cluster-wide `pods` access.
+`csi-resizer` 以 `--handle-volume-inuse-error=false` 运行（驱动原生支持在线扩容），因此无需全集群 `pods` 读取权限。
 
-## Security & Behavioral Notes
+## 安全与行为说明
 
-- **Hardened controller**: Every controller container (driver and sidecars) runs with `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` and `capabilities.drop: [ALL]`. The driver keeps UID 0 because it owns the files it creates in the root-owned pool directories; it never mounts or opens block devices. Only the node DaemonSet's driver container is privileged.
-
-- **Zero controller Secret RBAC**: The controller `ClusterRole` never grants access to Kubernetes `secrets`. When `encrypted: true` is used, kubelet reads `csi.storage.k8s.io/node-publish-secret-name` / `node-publish-secret-namespace` and delivers the passphrase directly to `NodePublishVolume`.
-- Read-only publishes (`mount` and `raw`) do not block snapshots or clones; only a read-write mount (or a fresh lease of another node) does.
-- `DeleteVolume` is refused while any publish (`F_WRLCK` or `F_RDLCK` or fresh lease) exists.
+- **控制器安全加固**：所有控制器容器（驱动与 sidecar）均以 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true` 及 `capabilities.drop: [ALL]` 运行。驱动进程保留 UID 0 以匹配 root 属主的存储池目录文件权限，但从不挂载文件系统或打开块设备。仅节点 DaemonSet 的驱动容器以特权模式运行。
+- **控制器零 Secret RBAC**：控制器 `ClusterRole` 永不授予访问 Kubernetes `secrets` 的权限。启用 `encrypted: true` 时，由 kubelet 读取 `csi.storage.k8s.io/node-publish-secret-name` / `node-publish-secret-namespace` 并将口令直接传递给 `NodePublishVolume`。
+- 只读发布（`mount` 与 `raw`）不会阻塞快照或克隆操作；仅读写挂载（或其他节点的有效租约）会阻塞。
+- 只要存在任何发布状态（`F_WRLCK`、`F_RDLCK` 或有效租约），`DeleteVolume` 均会被拒绝。

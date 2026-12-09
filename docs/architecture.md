@@ -1,102 +1,103 @@
-# loop-csi Architecture & Storage Backend Guide
+# loop-csi 架构与存储后端指南
 
-`loop-csi` (`v1.0`, `loop.csi.scclabs.dev`) turns a directory on a shared parallel filesystem (**IBM Storage Scale / GPFS**, **VAST Data NFS**, **CephFS**) into a standard Kubernetes `ReadWriteOnce` CSI storage class backed by sparse `ext4` or `xfs` images, with raw `Block` volumes, CSI inline ephemeral volumes, LUKS2 encryption, and per-volume cgroup v2 I/O QoS.
+`loop-csi`（CSI 驱动名称 `loop.csi.scclabs.dev`）可将共享并行文件系统（**IBM Storage Scale / GPFS**、**VAST Data NFS**、**CephFS**）上的目录转换为标准的 Kubernetes `ReadWriteOnce` CSI 存储类，底层由稀疏 `ext4` 或 `xfs` 磁盘镜像支撑，同时支持原始 `Block` 卷、CSI 内联临时卷、LUKS2 加密以及单卷 cgroup v2 I/O QoS。
 
-## 1. Pool On-Disk Layout
+## 1. 存储池磁盘布局
 
-Every configured pool (`--pool=<name>=<path>`) must be mounted at the exact same path on every controller Pod and on every node DaemonSet host. Objects are spread over two levels of 256 hash shards (`<h0>/<h1>` are the first two bytes of the SHA-256 of the name, in hex), so no directory grows beyond a few dozen entries even with 10^6 volumes:
+每个配置的存储池（`--pool=<name>=<path>`）必须在所有控制器 Pod 与所有节点 DaemonSet 宿主机上挂载到完全相同的路径。对象按名称 SHA-256 的前两个字节（十六进制 `<h0>/<h1>`）分散到两级 256 分片目录中，即使单池达到 $10^6$ 个卷，单个叶目录也不会超过数十个条目：
 
 ```text
 <pool_root>/
 ├── volumes/<h0>/<h1>/<volume>/
-│   ├── disk.img          # Sparse ext4/xfs (or LUKS2-wrapped) image (4 KiB blocks, F_OFD_SETLK target)
-│   ├── disk.img.lease    # Read-write claim (node, bootID, volumeID, device, acquired), written once per publish
-│   ├── volume.json       # Creation metadata (capacity, copyMethod, source, VolumeParams)
-│   ├── attrs.json        # Optional mutable overrides (trim settings, QoS limits)
-│   ├── uuid.pending      # Transient: XFS UUID still to change on first read-write publish
-│   └── .snap/<snap>/     # (cephfs-snapdir strategy only) CephFS snapshot view
-├── snapshots/<h0>/<h1>/<snap>/{disk.img,meta.json}   # reflink/copy snapshots
-├── ephemeral/<h0>/<h1>/<volume>/                     # CSI inline ephemeral volumes
+│   ├── disk.img          # 稀疏 ext4/xfs（或 LUKS2 封装）镜像（4 KiB 块，F_OFD_SETLK 锁目标）
+│   ├── disk.img.lease    # 读写归属声明（node、bootID、volumeID、device、acquired），每次发布写入一次
+│   ├── volume.json       # 创建元数据（capacity、copyMethod、source、VolumeParams）
+│   ├── attrs.json        # 可选的可变覆盖参数（trim 配置、QoS 限速）
+│   ├── uuid.pending      # 临时标记：XFS UUID 待首次读写发布时重置
+│   └── .snap/<snap>/     # （仅 cephfs-snapdir 策略）CephFS 快照视图
+├── snapshots/<h0>/<h1>/<snap>/{disk.img,meta.json}   # reflink/copy 快照
+├── ephemeral/<h0>/<h1>/<volume>/                     # CSI 内联临时卷
 ├── .nodes/
-│   ├── <node>.lease      # Node lease: one heartbeat per node and pool
-│   └── <node>/inbox/     # Controller -> node requests: <volume>.freeze, <volume>.attrs
-├── .staging/             # Large temporaries (image creation, copies) before their rename
-├── .templates/           # Pre-formatted template images, one per fs/size/mkfs options
-└── .gc.lock              # OFD lock electing the one controller replica that runs GC
+│   ├── <node>.lease      # 节点租约：每节点每存储池唯一心跳文件
+│   └── <node>/inbox/     # 控制器 -> 节点控制请求：<volume>.freeze、<volume>.attrs
+├── .staging/             # 大体积临时文件（镜像创建、拷贝）重命名前的暂存目录
+├── .templates/           # 预格式化模板镜像，按文件系统/容量/mkfs 参数缓存
+└── .gc.lock              # OFD 锁，用于选举唯一执行 GC 的控制器副本
 ```
 
-Pools written by v0.x (`<pool>/<volume>`, `<pool>/.snapshots/<snap>`, `<pool>/.ephemeral/<volume>`) keep working in place: lookups try the sharded path and fall back to the legacy one, and new objects are always created sharded. Nothing is migrated.
+使用旧版扁平布局（`<pool>/<volume>`、`<pool>/.snapshots/<snap>`、`<pool>/.ephemeral/<volume>`）创建的存量存储池可原地继续使用：查找时优先访问分片路径，不存在时回退至旧版路径，所有新建对象一律写入分片目录，无需数据迁移。
 
-`.staging/` holds image-sized temporaries; when it is on a different filesystem (`EXDEV`) the copy falls back to a temporary next to the target. Small metadata temporaries (`.*.tmp-*`) stay next to their file. The periodic orphan GC (`--orphan-cleanup-interval`, `--orphan-min-age`) scans `.staging/` and the legacy locations only, so its cost does not grow with the pool; `loop-csi inspect --clean-temp` does a full walk. The same GC deletes CSI ephemeral volumes whose node is gone (no OFD lock, stale claim and node lease for `--orphan-ephemeral-grace`), and with two controller replicas only the holder of `.gc.lock` runs it.
+`.staging/` 用于存放镜像级别的临时文件；当其与目标位于不同文件系统（`EXDEV`）时，拷贝会自动回退到目标同级目录创建临时文件。小体积元数据临时文件（`.*.tmp-*`）直接保留在目标文件同级目录。周期性孤儿 GC（`--orphan-cleanup-interval`、`--orphan-min-age`）仅扫描 `.staging/` 与旧版遗留路径，开销不会随存储池规模增长；`loop-csi inspect --clean-temp` 则执行全量扫描清理。同一 GC 流程还会回收失联节点的 CSI 临时卷（无 OFD 锁，且卷声明与节点租约过期超过 `--orphan-ephemeral-grace`）；多副本控制器场景下仅持有 `.gc.lock` 的副本执行 GC。
 
-## 2. Three-Layer Single-Writer Fencing
+## 2. 三层单写隔离（Fencing）
 
-Because the underlying pool is `ReadWriteMany`, `loop-csi` enforces single-writer exclusivity at three independent layers:
+由于底层存储池是 `ReadWriteMany` 共享文件系统，`loop-csi` 在三个独立层次上强制保证单写互斥：
 
-1. **OFD Lock on `disk.img` (`F_OFD_SETLK`)**: `NodePublishVolume` acquires `F_WRLCK` (or `F_RDLCK` for read-only) on the open file description of `disk.img` and hands that locked fd directly to the Linux `loop` driver (`LOOP_CONFIGURE`). Because OFD locks are bound to the kernel `struct file` rather than process PID, the cross-node lock remains held across `loop-csi` DaemonSet restarts and releases automatically via `LO_FLAGS_AUTOCLEAR` on unmount. Raw read-only publishes have no mount to keep the device open, so their loop device is bound without autoclear and detached explicitly on unpublish.
-2. **Claim plus node lease**: a read-write publish writes the volume's claim (`disk.img.lease`) once. Liveness comes from the node lease `<pool>/.nodes/<node>.lease`, which a single node agent goroutine renews every `leaseInterval` (default `10s`) for all of the node's volumes in that pool. A claim is alive while its own timestamp is younger than `leaseTTL` (default `45s`) or while the holder's node lease is fresh and carries the same `bootID` (a rebooted node does not keep its old claims alive). Idle shared-filesystem I/O is therefore one small write per node and pool per interval instead of one per volume. Requires NTP/chrony clock sync across nodes. Unpublish stops the volume's goroutine before removing the claim, and the node lease of a pool is removed once the node has no active volumes there. When renewals keep failing for longer than `leaseTTL`, `NodeGetVolumeStats` reports the volume abnormal.
-3. **`ext4` Multi-Mount Protection (`mmp`)**: Enabled by default on `ext4` volumes (configurable via `mmp: "false"`).
+1. **针对 `disk.img` 的内核 OFD 锁（`F_OFD_SETLK`）**：`NodePublishVolume` 在 `disk.img` 的打开文件描述（open file description）上获取 `F_WRLCK`（只读挂载时为 `F_RDLCK`），并将该持锁 fd 直接交给 Linux `loop` 驱动（`LOOP_CONFIGURE`）。由于 OFD 锁绑定在内核 `struct file` 而非进程 PID 上，跨节点锁在 `loop-csi` DaemonSet 重启期间依然保持有效，并在卸载时通过 `LO_FLAGS_AUTOCLEAR` 自动释放。只读 `raw` 发布没有挂载点来保持设备打开，因此其 loop 设备不启用 autoclear，在 unpublish 时显式解绑。
+2. **静态卷声明与节点聚合租约**：读写发布仅写入一次卷声明（`disk.img.lease`）。存活性由节点租约 `<pool>/.nodes/<node>.lease` 维持——每个节点上的单一代理协程每 `leaseInterval`（默认 `10s`）为该节点在该存储池中的所有卷统一续期一次。只要声明自身时间戳在 `leaseTTL`（默认 `45s`）内，或持有者的节点租约未过期且 `bootID` 一致（节点重启后不会延续旧声明的存活性），该声明即视为存活。由此，空闲态共享文件系统 I/O 从“每卷一次写入”降为“每节点每池一次小写入”。该机制依赖节点间 NTP/chrony 时钟同步。卸载时会先停止卷协程再删除声明；节点在某存储池中无活跃卷时自动移除对应节点租约。若续期持续失败超过 `leaseTTL`，`NodeGetVolumeStats` 会将该卷标记为异常（abnormal）。
+3. **`ext4` 多挂载保护（`mmp`）**：`ext4` 卷默认开启（可通过 `mmp: "false"` 关闭）。
 
-## 3. Filesystems, Encryption, Mount Options & QoS
+## 3. 文件系统、加密、挂载选项与 QoS
 
-- **Filesystems (`fsType`)**:
-  - `ext4` (default): `mkfs.ext4 -F -q -b 4096 -m <reservedBlocksPercentage, default 0> [-i <bytesPerInode>] -O ^orphan_file,metadata_csum_seed[,mmp] -E lazy_itable_init=1,lazy_journal_init=1,nodiscard[,mmp_update_interval=5]`, `e2fsck -p`, `resize2fs`.
-  - `xfs`: `mkfs.xfs -f -b size=4096 -s size=4096`, `xfs_growfs`, `xfs_admin`.
-  - **UUIDs**: restores, clones and template copies get a new filesystem UUID, so a copy can be mounted on the same node as its source. For `ext4` (always formatted with `metadata_csum_seed`) the driver rewrites the UUID in the primary and backup superblocks in process and marks the MMP block clean, in about a millisecond, with no `tune2fs` and no MMP wait; other images fall back to `tune2fs -U random`. For `xfs` it runs `xfs_admin -U generate` and reads the superblock back, because `xfs_admin` exits 0 without changing anything when the log is dirty (a live copy). In that case the volume gets a `uuid.pending` marker, and the node replays the log (`nouuid` mount and unmount) and changes the UUID on the first read-write publish.
-- **Template images (`--image-templates`, default on)**: the first volume with a given filesystem, size and mkfs options is formatted into `<pool>/.templates/`; later ones are cloned from it (`FICLONE` where the pool supports reflinks, otherwise a sparse `SEEK_DATA`/`SEEK_HOLE` copy in 4 MiB chunks) and given a new UUID. If anything fails the volume is formatted directly. Up to 64 templates are kept per pool.
-- **Mount Options (`mountOptions`)**: Validated against a strict per-filesystem allowlist (`ValidateMountFlags`) rejecting empty values, commas, whitespace, NUL bytes, and unknown flags before mounting.
-- **LUKS2 Encryption (`encrypted: "true"`)**: Formats and opens the attached loop device with `cryptsetup` (`--type luks2 --key-file -` via stdin—never on the CLI or in temp files/logs) using mapper name `loop-csi-<sha256[:16]>`. Passphrases come from kubelet via `csi.storage.k8s.io/node-publish-secret-name` and `csi.storage.k8s.io/node-publish-secret-namespace` in `NodePublishVolumeRequest.Secrets`; the controller ClusterRole has **zero `secrets` RBAC access**.
-- **Per-Volume cgroup v2 QoS**: With `podInfoOnMount: true` and `/sys/fs/cgroup` mounted (`--cgroup-root=/sys/fs/cgroup`), the node plugin resolves the workload pod's cgroup v2 directory (both cgroupfs and systemd slice naming) and writes `<major>:<minor> rbps=... wbps=... riops=... wiops=...` to `io.max`. Live changes via `VolumeAttributesClass` (`volumeAttributesClass.enabled`) persist to `attrs.json` on the pool.
+- **文件系统（`fsType`）**：
+  - `ext4`（默认）：使用 `mkfs.ext4 -F -q -b 4096 -m <reservedBlocksPercentage, 默认 0> [-i <bytesPerInode>] -O ^orphan_file,metadata_csum_seed[,mmp] -E lazy_itable_init=1,lazy_journal_init=1,nodiscard[,mmp_update_interval=5]` 格式化，配合 `e2fsck -p` 与 `resize2fs`。
+  - `xfs`：使用 `mkfs.xfs -f -b size=4096 -s size=4096` 格式化，配合 `xfs_growfs` 与 `xfs_admin`。
+  - **UUID 重置**：快照恢复、克隆及模板拷贝出来的卷都会生成新的文件系统 UUID，从而允许副本与源卷在同一节点同时挂载。对于 `ext4`（始终启用 `metadata_csum_seed`），驱动在进程内直接重写主备超级块中的 UUID 并将 MMP 块置为干净状态，耗时约 1 毫秒，无需调用 `tune2fs` 且无 MMP 等待；其余镜像回退使用 `tune2fs -U random`。对于 `xfs`，驱动执行 `xfs_admin -U generate` 并回读超级块校验，因为当日志为脏（在线拷贝）时 `xfs_admin` 会以退出码 0 退出但实际不修改 UUID；此时驱动会写入 `uuid.pending` 标记，由节点在首次读写发布时先通过 `nouuid` 挂载/卸载重放日志，再完成 UUID 重置。
+- **模板镜像池（`--image-templates`，默认开启）**：按文件系统、容量与 mkfs 选项组合，首个卷会格式化到 `<pool>/.templates/` 中作为模板；后续同规格卷直接从模板克隆（底层支持 reflink 时使用 `FICLONE`，否则按 4 MiB 分块执行 `SEEK_DATA`/`SEEK_HOLE` 稀疏拷贝）并赋予新 UUID。若模板路径发生异常则回退为直接格式化。每个存储池最多保留 64 个模板。
+- **挂载选项（`mountOptions`）**：挂载前按文件系统类型执行严格白名单校验（`ValidateMountFlags`），拒绝空值、逗号、空白字符、NUL 字节及未知选项。
+- **LUKS2 加密（`encrypted: "true"`）**：通过 `cryptsetup`（`--type luks2 --key-file -` 经由标准输入传递口令，绝不出现在命令行、临时文件或日志中）格式化并打开已绑定的 loop 设备，映射名称为 `loop-csi-<sha256[:16]>`。口令由 kubelet 通过 `NodePublishVolumeRequest.Secrets`（对应 `csi.storage.k8s.io/node-publish-secret-name` 与 `node-publish-secret-namespace`）直接下发，控制器 `ClusterRole` 拥有**零 `secrets` RBAC 权限**。
+- **单卷 cgroup v2 QoS**：在启用 `podInfoOnMount: true` 且挂载宿主机 `/sys/fs/cgroup`（`--cgroup-root=/sys/fs/cgroup`）的前提下，节点插件会解析业务 Pod 的 cgroup v2 目录（兼容 cgroupfs 与 systemd slice 命名），并将 `<major>:<minor> rbps=... wbps=... riops=... wiops=...` 写入 `io.max`。通过 `VolumeAttributesClass`（`volumeAttributesClass.enabled`）进行的动态变更会持久化至存储池中的 `attrs.json`。
 
-## 4. Publish Modes (`Publish-Only` CSI Node)
+## 4. 发布模式（仅 Publish 的 CSI 节点实现）
 
-`NodeGetCapabilities` intentionally omits `STAGE_UNSTAGE_VOLUME` because kubelet does not pass `readonly` to `NodeStageVolume`. `NodePublishVolume` routes each publish cleanly:
+由于 kubelet 不会向 `NodeStageVolume` 传递 `readonly` 标志，`NodeGetCapabilities` 有意省略了 `STAGE_UNSTAGE_VOLUME`，由 `NodePublishVolume` 统一分流处理：
 
-- **Read-Write (`ModeReadWrite`)**: Acquires `F_WRLCK` → checks lease → runs `fsck` if superblock `Errors` is set → attaches loop device (`4096` block size, `LO_FLAGS_DIRECT_IO` verified via `LOOP_GET_STATUS64` readback, `LO_FLAGS_AUTOCLEAR`) → unlocks LUKS2 mapper if `encrypted` → mounts `ext4` or `xfs` (with validated `mountOptions`) → grows filesystem if image grew → applies cgroup v2 `io.max` QoS → bind-mounts to target.
-- **Read-Only Mount (`readOnlyMode: mount`, default)**: Acquires `F_RDLCK` → checks lease → attaches read-only loop device → mounts `ext4` (`ro,noload,noatime`) or `xfs` → read-only bind-mount to target.
-- **Read-Only Raw (`readOnlyMode: raw`)**: Acquires `F_RDLCK` → checks lease → binds a read-only, buffered loop device without autoclear (it only holds the lock; nothing mounts it) → read-only bind-mounts the volume directory itself (exposing `disk.img` as a file). Meant for unprivileged userspace readers of the image (for example an `ext4` image exporter or backup job).
+- **读写模式（`ModeReadWrite`）**：获取 `F_WRLCK` → 校验租约 → 若超级块置有 `Errors` 标志则执行 `fsck` → 绑定 loop 设备（4096 块大小，通过 `LOOP_GET_STATUS64` 回读验证 `LO_FLAGS_DIRECT_IO`，开启 `LO_FLAGS_AUTOCLEAR`）→ 若为加密卷则解锁 LUKS2 映射 → 挂载 `ext4` 或 `xfs`（附带经校验的 `mountOptions`）→ 若镜像已扩容则扩展文件系统 → 应用 cgroup v2 `io.max` QoS → bind-mount 到目标路径。
+- **只读挂载模式（`readOnlyMode: mount`，默认）**：获取 `F_RDLCK` → 校验租约 → 绑定只读 loop 设备 → 挂载 `ext4`（`ro,noload,noatime`）或 `xfs` → 只读 bind-mount 到目标路径。
+- **只读原始镜像模式（`readOnlyMode: raw`）**：获取 `F_RDLCK` → 校验租约 → 绑定不带 autoclear 的只读缓冲 loop 设备（仅用于持有内核锁，不挂载文件系统）→ 将卷目录本身只读 bind-mount 到目标路径（将 `disk.img` 作为普通文件暴露）。适用于非特权用户态镜像读取器（如 `ext4` 镜像导出或离线备份任务）。
 
-The superblock is read only after the lock is taken, and before any new publish the node re-checks that the pool is on a shared filesystem. The node accepts unknown volume-context keys (a newer controller during a rolling upgrade); the controller still rejects unknown StorageClass parameters.
+超级块仅在获取文件锁之后读取，且每次新发布前节点都会复检存储池是否仍位于共享文件系统上。节点侧对未知的 volume-context 键采取宽容忽略策略（以兼容滚动升级期间的新版控制器），而控制器仍会严格拒绝未知的 StorageClass 参数。
 
-## 5. Controller HA, Topology, Capacity & Live Freeze
+## 5. 控制器高可用、拓扑、容量与在线冻结
 
-- **Controller High Availability**: Runs 2 replicas (`controller.replicas: 2`) with `RollingUpdate` strategy, soft `podAntiAffinity`, `PodDisruptionBudget` (`minAvailable: 1`), and leader election across `csi-provisioner`, `csi-resizer`, and `csi-snapshotter`.
-- **Topology & Storage Capacity**: When `--enable-topology=true` (default), `IdentityServer` advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS` and volumes/nodes use `<driverName>/pool-<pool>` topology keys (compatible with `volumeBindingMode: WaitForFirstConsumer`). With `storageCapacity: true`, `csi-provisioner --enable-capacity` publishes `CSIStorageCapacity` objects bounded by `--pool-reserve-percent` and `--overprovision-ratio`.
-- **Automatic Host-Side Live Freeze (`allowLiveCopy` / `allowLiveClone`)**: Snapshots and clones of a mounted read-write volume are refused unless `allowLiveCopy` (on `VolumeSnapshotClass`) or `allowLiveClone` (on `StorageClass`) is `true` (or an atomic `reflink` / `cephfs-snapdir` strategy applies). When enabled, the controller writes `<volume>.freeze` into the claim holder's inbox (`<pool>/.nodes/<node>/inbox/`); the node agent checks each inbox directory every `--freeze-poll-interval` (default `100ms`, one `stat` per pool, re-reading the directory only when it changed), issues `FIFREEZE`, and writes `freeze.ack`. For `--legacy-freeze-window` (default `10m`) after start a node also polls the v0.x per-volume `freeze.req`, so a controller that is not upgraded yet keeps working during a rolling upgrade. `ControllerModifyVolume` likewise drops `<volume>.attrs` into the inbox, so QoS and trim changes apply at once instead of on the next `attrs.json` resync. Copy contexts are bounded by the remaining freeze deadline (`--freeze-timeout`, default `30s`) and verify `freeze.ack` has not expired (`ErrFreezeExpired`) so a stalled copy can never silently produce a torn snapshot after timeout thaw. Bandwidth can be capped with `--copy-bandwidth-limit`.
-- **Controller Checks & Hardening**:
-  - `CreateVolume` is idempotent only for a compatible capacity: an existing volume smaller than `required` or larger than `limit` returns `AlreadyExists`.
-  - `DeleteVolume` is refused while any lock, fresh lease, or CephFS snapshot exists.
-  - Every pool operation re-checks the pool filesystem and returns `FailedPrecondition` if the shared filesystem is not mounted. Expected refusals (`FailedPrecondition`, `Aborted`, `AlreadyExists`) are logged at info level.
-  - Pool paths, volume/snapshot names, and backing files are validated against traversal (`..`), symlinks (`O_NOFOLLOW`), and non-regular files (FIFOs/device nodes); external tools (`mkfs.ext4`, `e2fsck`, `resize2fs`, `tune2fs`, `mkfs.xfs`, `xfs_growfs`, `xfs_admin`, `cryptsetup`) are resolved from fixed root-owned system directories with a minimal clean environment, allowlisted, bounded by timeout, and terminated with `--`. Per-volume/snapshot striped locks allow concurrent operations across distinct volumes without global mutex serialization or AB-BA clone/snapshot deadlocks.
+- **控制器高可用**：默认运行 2 个副本（`controller.replicas: 2`），采用 `RollingUpdate` 策略、软性 `podAntiAffinity`、`PodDisruptionBudget`（`minAvailable: 1`），并在 `csi-provisioner`、`csi-resizer` 与 `csi-snapshotter` 中启用选主。
+- **拓扑与存储容量**：当 `--enable-topology=true`（默认）时，`IdentityServer` 声明 `VOLUME_ACCESSIBILITY_CONSTRAINTS`，卷与节点使用 `<driverName>/pool-<pool>` 拓扑键（兼容 `volumeBindingMode: WaitForFirstConsumer`）。开启 `storageCapacity: true` 时，`csi-provisioner --enable-capacity` 会结合 `--pool-reserve-percent` 与 `--overprovision-ratio` 发布 `CSIStorageCapacity` 对象。
+- **宿主机侧自动在线冻结（`allowLiveCopy` / `allowLiveClone`）**：对正在读写挂载的卷执行快照或克隆默认被拒绝，除非在 `VolumeSnapshotClass` 上开启 `allowLiveCopy: true`、在 `StorageClass` 上开启 `allowLiveClone: true`，或适用原子 `reflink` / `cephfs-snapdir` 策略。开启后，控制器向持有节点信箱（`<pool>/.nodes/<node>/inbox/`）投递 `<volume>.freeze`；节点代理按 `--freeze-poll-interval`（默认 `100ms`，每池仅一次 `stat`，仅在目录变更时重读）检测信箱，执行 `FIFREEZE` 并写入 `freeze.ack`。节点启动后在 `--legacy-freeze-window`（默认 `10m`）内还会同时兼容轮询旧版按卷存放的 `freeze.req`，确保滚动升级期间平滑过渡。`ControllerModifyVolume` 同样向信箱投递 `<volume>.attrs`，使 QoS 与 trim 变更立即生效而无需等待下一次 `attrs.json` 同步。拷贝上下文严格受限于剩余冻结截止时间（`--freeze-timeout`，默认 `30s`）并校验 `freeze.ack` 未过期（`ErrFreezeExpired`），防止停滞拷贝在超时解冻后静默产出撕裂快照。可通过 `--copy-bandwidth-limit` 限制拷贝带宽。
+- **控制器校验与安全加固**：
+  - `CreateVolume` 仅在容量兼容时保持幂等：若已存在卷小于 `required` 或大于 `limit`，返回 `AlreadyExists`。
+  - 只要存在任何锁、有效租约或 CephFS 快照，`DeleteVolume` 均会被拒绝。
+  - 每次存储池操作都会复检底层文件系统，若共享存储未挂载则返回 `FailedPrecondition`。预期内的拒绝错误（`FailedPrecondition`、`Aborted`、`AlreadyExists`）以 info 级别记录日志。
+  - 存储池路径、卷/快照名称及底层镜像文件均经过路径穿越（`..`）、符号链接（`O_NOFOLLOW`）与非常规文件（FIFO/设备节点）校验；外部命令（`mkfs.ext4`、`e2fsck`、`resize2fs`、`tune2fs`、`mkfs.xfs`、`xfs_growfs`、`xfs_admin`、`cryptsetup`）仅从固定的 root 属主系统目录解析，使用最小化净空环境、白名单约束、超时控制并以 `--` 终止选项。按卷/快照分段加锁支持不同卷并发执行，避免全局互斥串行化及克隆/快照 AB-BA 死锁。
+- **列表分页**：`ListVolumes` 与 `ListSnapshots` 基于按存储池维护的内存有序名称索引（首次使用或每 30 秒重建一次，本副本的创建/删除会原地更新）与字典序游标（`next_token` 为本页最后一个 ID）实现分页，每次翻页仅需一次二分查找加上该页的元数据读取，并发增删不会导致漏项或重复。
 
-- **Listing**: `ListVolumes` and `ListSnapshots` page through an in-memory, per-pool sorted name index (rebuilt from the layout every 30s or on first use, updated in place by this replica's creates and deletes) with a keyset token (`next_token` is the last ID returned), so a page costs a binary search plus the metadata reads for that page, and concurrent creates or deletes never make a page skip or repeat an entry.
+## 6. 节点内部机制
 
-## 6. Node Internals
+- **挂载表缓存**：`/proc/self/mountinfo` 解析一次后存入内存映射，仅当对其 `poll(2)` 返回挂载命名空间变更事件（`POLLPRI`）时才重新解析，使卷统计与监控指标采集仅需一次内存查表，避免按卷重复解析整张挂载表。
+- **路径安全**：在 Linux 上，存储池根目录或插件状态目录下的所有元数据与镜像文件打开操作均通过单次 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` 从锚定根目录完成，内核会直接拒绝检查与打开之间被替换为符号链接的组件。存储池根目录之上的符号链接由运维人员自行决定并正常跟随。目录创建、重命名与删除仍先执行逐级 `Lstat` 校验（`ensurePoolPathSafe`）再按路径执行。
+- **Pod cgroup 缓存**：QoS 规则对应的 Pod cgroup 路径按 Pod 缓存并在使用时复检；`/sys/fs/cgroup` 回退遍历深度限制为 5 层。
 
-- **Mount table cache**: `/proc/self/mountinfo` is parsed once into a map and re-read only when `poll(2)` on it reports a mount namespace change (`POLLPRI`), so volume stats and metrics cost a map lookup instead of a full table parse per volume.
-- **Path safety**: on Linux every metadata or image file below a pool root or the plugin's state directory is opened with one `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` walk from the root, so a component swapped for a symlink between a check and the open is refused by the kernel. Symlinks above the pool root are the operator's choice and are followed. Directory creation, renames and removals still go by path after a component-wise `Lstat` check (`ensurePoolPathSafe`).
-- **Pod cgroups**: the cgroup a QoS rule goes to is cached per pod and revalidated on use; the fallback walk of `/sys/fs/cgroup` is limited to depth 5.
+## 7. 可观测性
 
-## 7. Observability
+当设置 `--metrics-addr` 时（二进制默认值为 `""` 即关闭；Helm Chart 默认传入 `--metrics-addr=:9809`），控制器与节点驱动 Pod 会基于独立的 `prometheus.Registry` 暴露 Prometheus `/metrics` 与 `/healthz`，通过 ClusterIP Service（`<release>-controller-metrics`、`<release>-node-metrics`）及可选的 `monitoring.coreos.com/v1` `ServiceMonitor` 对外提供。
 
-Controller and node driver pods expose Prometheus `/metrics` when `--metrics-addr` is set (the binary default is `""`, disabled; the Helm chart passes `--metrics-addr=:9809`) and `/healthz` from an isolated `prometheus.Registry`, exposed through ClusterIP Services (`<release>-controller-metrics`, `<release>-node-metrics`) and an optional `monitoring.coreos.com/v1` `ServiceMonitor`. Metric families include `loop_csi_rpc_requests_total`, `loop_csi_rpc_duration_seconds`, `loop_csi_pool_bytes_total`, `loop_csi_pool_bytes_available`, `loop_csi_pool_usable`, `loop_csi_node_published_volumes`, `loop_csi_node_abnormal_volumes`, `loop_csi_node_lease_max_age_seconds`, `loop_csi_lease_renewal_failures_total`, `loop_csi_lock_conflicts_total`, `loop_csi_fsck_runs_total`, `loop_csi_trim_runs_total`, `loop_csi_trim_reclaimed_bytes_total`, `loop_csi_trim_duration_seconds`, `loop_csi_snapshot_operations_total`, `loop_csi_snapshot_duration_seconds`, `loop_csi_freeze_operations_total`, `loop_csi_freeze_duration_seconds`, `loop_csi_orphan_files_cleaned_total`, and `loop_csi_gc_orphan_ephemeral_deleted_total`. `loop_csi_node_lease_max_age_seconds` and `loop_csi_lease_renewal_failures_total` track the node lease.
+主要指标族包括：`loop_csi_rpc_requests_total`、`loop_csi_rpc_duration_seconds`、`loop_csi_pool_bytes_total`、`loop_csi_pool_bytes_available`、`loop_csi_pool_usable`、`loop_csi_node_published_volumes`、`loop_csi_node_abnormal_volumes`、`loop_csi_node_lease_max_age_seconds`、`loop_csi_lease_renewal_failures_total`、`loop_csi_lock_conflicts_total`、`loop_csi_fsck_runs_total`、`loop_csi_trim_runs_total`、`loop_csi_trim_reclaimed_bytes_total`、`loop_csi_trim_duration_seconds`、`loop_csi_snapshot_operations_total`、`loop_csi_snapshot_duration_seconds`、`loop_csi_freeze_operations_total`、`loop_csi_freeze_duration_seconds`、`loop_csi_orphan_files_cleaned_total` 以及 `loop_csi_gc_orphan_ephemeral_deleted_total`。其中 `loop_csi_node_lease_max_age_seconds` 与 `loop_csi_lease_renewal_failures_total` 用于监控节点租约健康度。
 
-## 8. Storage Backend Compatibility Matrix
+## 8. 存储后端兼容性矩阵
 
-| Feature | IBM Storage Scale (GPFS) | VAST Data (NFS) | CephFS (`ceph.ko`) |
+| 特性 | IBM Storage Scale (GPFS) | VAST Data (NFS) | CephFS (`ceph.ko`) |
 | --- | --- | --- | --- |
-| **`directIO`** | **Must use `"off"` (or `preferred`)**: `statfs(0x47504653)` guard blocks `O_DIRECT` / `LO_FLAGS_DIRECT_IO` to prevent `mmfs26` `dioRdWr` NULL dereference when loop `kworker` (`current->mm == NULL`) issues async DIO. Verify kernel is unaffected by IBM APAR `IJ60020`. | `required` supported (`DIO=1` verified on VAST NFSv3; `nfsvers=4.1/4.2` + `hard` recommended for production). | `required` / `preferred` supported with kernel client. |
-| **Cross-node OFD Lock** | Verified (GPFS distributed token locks + 45s node lease). | Verified (do not use `nolock`). | MDS session locks. |
-| **`FITRIM` Reclamation** | Verified (`FALLOC_FL_PUNCH_HOLE` reclaims freed blocks on unmount). | NFSv3 / v4.1 do not reclaim; NFSv4.2 depends on server `DEALLOCATE`. | Supported (RADOS object punch). |
-| **Snapshot Strategy** | `auto` / `copy` (automatic controller-coordinated `FIFREEZE`/`FITHAW` for live volumes). | `auto` (`reflink` on NFSv4.2 `CLONE`, else sparse `copy`). | `cephfs-snapdir` (`.snap/<name>`). |
+| **`directIO`** | **必须设为 `"off"`（或 `preferred`）**：`statfs(0x47504653)` 保护机制会拦截 `O_DIRECT` / `LO_FLAGS_DIRECT_IO`，防止 loop `kworker`（`current->mm == NULL`）发起异步 DIO 时触发 `mmfs26` `dioRdWr` 空指针崩溃。请确认宿主机内核不受 IBM APAR `IJ60020` 影响。 | 支持 `required`（已在 VAST NFSv3 验证 `DIO=1`；生产建议 `nfsvers=4.1/4.2` + `hard`）。 | 内核客户端支持 `required` / `preferred`。 |
+| **跨节点 OFD 锁** | 已验证（GPFS 分布式令牌锁 + 45s 节点租约）。 | 已验证（切勿使用 `nolock`）。 | MDS 会话锁。 |
+| **`FITRIM` 空间回收** | 已验证（卸载时通过 `FALLOC_FL_PUNCH_HOLE` 回收空闲块）。 | NFSv3 / v4.1 不支持回收；NFSv4.2 取决于服务端 `DEALLOCATE` 支持。 | 支持（RADOS 对象打洞回收）。 |
+| **快照策略** | `auto` / `copy`（在线卷由控制器自动协调 `FIFREEZE`/`FITHAW`）。 | `auto`（NFSv4.2 支持 `CLONE` 时使用 `reflink`，否则回退稀疏 `copy`）。 | `cephfs-snapdir`（`.snap/<name>`）。 |
 
-## 9. Deviations from the v1.0 Blueprint
+## 9. 与设计方案的差异说明
 
-`docs/implementation-plan.md` is the design this release implements. Where the implementation differs:
+当前实现基于 [docs/implementation-plan.md](implementation-plan.md) 中的设计落地，以下几点与原方案存在差异：
 
-- **Claim file**: the per-volume `disk.img.lease` is kept as the claim (written once per publish, no longer renewed) instead of a new `claim.json`, so v0.x pools need no migration and old and new nodes read each other's claims.
-- **Per-volume goroutines**: they remain, but only run timers (periodic trim, attrs resync) and poll their own freeze request while frozen; all idle shared-filesystem I/O is in the single node agent.
-- **Inbox notification**: the agent stats each inbox directory every poll interval and re-reads it on an mtime change (or at least every second); there is no `inotify`, which does not see changes made by other nodes on GPFS or NFS.
-- **Staging**: only image-sized temporaries use `.staging/`; metadata temporaries stay next to their file so their rename stays within one directory.
-- **openat2**: anchored, symlink-free resolution covers every file open below a pool root or the state directory. Directory creation, rename and removal still go by path after a component check, and the pool root is opened per call rather than held, because a held descriptor would point at the old directory after the shared filesystem is remounted.
-- **Index**: one sorted slice per pool and kind, guarded by one mutex, refreshed by TTL; no 64-way sharding was needed (a 10^6-name page is about 2 µs).
+- **声明文件**：保留按卷存放的 `disk.img.lease` 作为静态声明（每次发布仅写一次，不再续期），未另建 `claim.json`，从而使旧版存储池无需迁移且新旧节点可互通读取声明。
+- **按卷协程**：仍保留按卷协程，但仅负责定时器任务（周期 trim、attrs 同步）及冻结期间轮询自身冻结请求；所有空闲态共享文件系统 I/O 均已收敛至单一节点代理。
+- **信箱通知**：代理按轮询间隔对各信箱目录执行 `stat`，在 `mtime` 变更（或至少每秒一次）时重读目录；未使用 `inotify`，因为 GPFS/NFS 上 `inotify` 无法感知其他节点的写入。
+- **暂存区**：仅镜像级别的大临时文件放入 `.staging/`；小元数据临时文件留在目标同级目录，保证重命名位于单目录内。
+- **`openat2`**：锚定无符号链接解析覆盖存储池根目录与状态目录下的所有文件打开操作。目录创建、重命名与删除仍先做逐级校验再按路径执行，且存储池根目录按次打开而非长期持有 fd，防止共享文件系统重新挂载后旧 fd 失效。
+- **内存索引**：每池每种对象使用单一有序切片加互斥锁并按 TTL 刷新，无需 64 路分片（$10^6$ 名称规模下单页查询约 2 µs）。

@@ -1,4 +1,4 @@
-# `loop-csi` 下一代架构重构与极致优化实施方案（v1.0 Blueprint）
+# `loop-csi` 下一代架构重构与极致优化实施方案
 
 > **文档目标**：在不引入任何外部业务耦合的前提下，全面简化 `loop-csi` 设计与实现、清理历史遗留包袱、统一代码/接口/Helm/文档契约，并通过底层存储布局、内存索引、节点级聚合心跳/信箱、内核原语（`openat2` / `FICLONE` / `poll(mountinfo)`）实现 **核心热路径性能提升 $\ge 10,000\times$、后台与元数据资源消耗降低 $\ge 10,000\times$、单池与单节点支撑规模提升 $\ge 10,000\times$**，同时消除全部已识别的安全隐患、权限泄露风险与程序缺陷（Bug 清零）。
 
@@ -19,11 +19,11 @@
 
 ## 1. 总体目标与 10,000× 量化基线对比
 
-当前 `v0.2.0` 基于**扁平单目录存储池（`<pool>/<vol>/`）+ 每卷独立轮询 Goroutine + 全量扫描分页 + 子进程 `mkfs`/`tune2fs` 串行调用**构建，在百级卷规模下功能完备，但在百万级卷（$10^6$）与高密节点（$10^3\sim 10^4$ 卷/节点）下存在严重的 $O(N)$ 与 $O(V \times M)$ 复杂度墙。
+早期架构基于**扁平单目录存储池（`<pool>/<vol>/`）+ 每卷独立轮询 Goroutine + 全量扫描分页 + 子进程 `mkfs`/`tune2fs` 串行调用**构建，在百级卷规模下功能完备，但在百万级卷（$10^6$）与高密节点（$10^3\sim 10^4$ 卷/节点）下存在严重的 $O(N)$ 与 $O(V \times M)$ 复杂度墙。
 
 下表给出核心维度的**现状实测/复杂度基线**、**目标指标**及**达成 $\ge 10,000\times$ 跃迁的工程机制**：
 
-| 维度 | 核心场景 / 指标 | 当前基线（v0.2.0） | 目标指标（v1.0） | 提升 / 降低倍数 | 核心工程机制 |
+| 维度 | 核心场景 / 指标 | 重构前基线 | 目标指标 | 提升 / 降低倍数 | 核心工程机制 |
 |---|---|---|---|---|---|
 | **性能（延迟/吞吐）** | `ListVolumes(max_entries=50)`（$10^6$ 卷池） | 全量遍历 $10^6$ 目录并逐个执行 `Lstat` + 读 `volume.json` + `Lstat(disk.img)` + 读 `lease`（约 $7\times 10^6$ 次远程元数据 RPC，耗时 $>120\text{ s}$） | 内存有序游标索引（B-Tree / 有序切片二分）直接返回 50 条（$0$ 次磁盘/网络调用，耗时 $<10\ \mu\text{s}$） | **$> 12,000,000\times$** | 控制器分片内存元数据索引 + Keyset 游标分页 |
 | **性能（延迟/吞吐）** | `ListSnapshots(snapshot_id=X)` 或分页列举（$10^6$ 卷 NFS/GPFS 池） | 扫描全部 `.snapshots` 并遍历全部 $10^6$ 个卷目录探测 `.snap`（耗时 $>100\text{ s}$） | 非 CephFS 池跳过 `.snap` 探测 + 内存快照索引 $O(\log N)$ / $O(1)$ 点查（耗时 $<5\ \mu\text{s}$） | **$> 20,000,000\times$** | `pool.FSType == cephSuperMagic` 门控 + 内存快照索引 |
@@ -65,7 +65,7 @@
 ### 3.1 死代码与过时兼容层清理清单
 
 1. **删除彻底废弃的 `validateCapability` 函数（`internal/driver/node.go:2480-2501`）**
-   - **现状**：该函数硬编码报错 `"raw block volumes are not supported"` 与 `"images are ext4"`，属于 `v0.1.0` 遗留死代码，早已被 `validateNodeCapability`（`node.go:827`）取代，全仓无任何生产调用。
+   - **现状**：该函数硬编码报错 `"raw block volumes are not supported"` 与 `"images are ext4"`，属于早期遗留死代码，早已被 `validateNodeCapability`（`node.go:827`）取代，全仓无任何生产调用。
    - **动作**：彻底删除 `validateCapability` 及其关联旧单测，统一收敛至单一能力校验入口。
 
 2. **删除仅服务旧测试的过渡包装函数**
@@ -82,7 +82,7 @@
    - **现状**：Kubernetes 1.32+、cgroup v2 `io.max` 与现代容器运行时均要求 Linux 内核 $\ge 5.8$（生产主流为 $5.14\sim 6.12$）。保留 `< 5.8` 的 `LOOP_SET_FD` + `LOOP_SET_STATUS64` 多步非原子 ioctl 不仅增加维护分支，还会引入设备已绑定但 `LO_FLAGS_AUTOCLEAR` / `LO_FLAGS_READ_ONLY` 尚未生效的竞态窗口。
    - **动作**：仅保留单次原子系统调用 `LOOP_CONFIGURE`（Linux $\ge 5.8$），并在节点启动自检时显式校验内核 `LOOP_CONFIGURE` 支持能力。
 
-5. **移除 `v0.1.0 -> v0.1.1` 外部手动 `FIFREEZE` 滚动升级兼容桩（`internal/driver/freeze.go:237`、`e2e_linux_test.go:237-251`）**
+5. **移除早期外部手动 `FIFREEZE` 滚动升级兼容桩（`internal/driver/freeze.go:237`、`e2e_linux_test.go:237-251`）**
    - **现状**：早期版本曾依赖业务容器在外部先行调用 `FIFREEZE`，因此 `freeze.go` 保留了 `AlreadyFrozen`（忽略 `EBUSY` 并跳过解冻）的特殊分支。这不仅与通用 CSI 职责边界冲突，还可能掩盖异常残留的内核冻结状态。
    - **动作**：移除外部预冻结假设，所有在线快照/克隆的冻结生命周期由 `NodeServer` 唯一闭环管理；若遇非预期的内核 `EBUSY`，按标准可重试错误返回 `codes.Aborted`，绝不静默放行未受控的拷贝。
 
