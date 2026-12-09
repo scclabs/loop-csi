@@ -56,7 +56,28 @@ const (
 	cryptPBKDFMemoryKB = "65536"
 	cryptPBKDFParallel = "1"
 	cryptIterTimeMS    = "200"
+
+	// defaultMaxConcurrentCrypt caps concurrent Argon2id cryptsetup invocations
+	// (luksFormat/open) to prevent memory spikes on nodes under burst publishes.
+	defaultMaxConcurrentCrypt = 2
 )
+
+var defaultCryptSem = make(chan struct{}, defaultMaxConcurrentCrypt)
+
+func acquireCryptSlot(ctx context.Context, sem chan struct{}) (func(), error) {
+	if sem == nil {
+		sem = defaultCryptSem
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 var validMapperNameRe = regexp.MustCompile("^" + mapperNamePrefix + "[a-f0-9]{16}$")
 
@@ -205,6 +226,7 @@ func cryptExitCode(err error) int {
 type cryptManager struct {
 	runner      cryptRunner
 	mapperDir   string
+	sem         chan struct{}
 	readSectors func(majMin string) (uint64, error)
 }
 
@@ -237,7 +259,12 @@ func (m cryptManager) Format(ctx context.Context, devPath string, passphrase []b
 	if err := validatePassphrase(passphrase); err != nil {
 		return err
 	}
-	_, err := m.runner.runBin(
+	release, err := acquireCryptSlot(ctx, m.sem)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = m.runner.runBin(
 		ctx,
 		cryptsetupBin,
 		passphrase,
@@ -259,6 +286,11 @@ func (m cryptManager) Open(ctx context.Context, devPath, mapperName string, pass
 	if err := validatePassphrase(passphrase); err != nil {
 		return "", err
 	}
+	release, err := acquireCryptSlot(ctx, m.sem)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	// Disable kernel keyring so online NodeExpandVolume (which receives no CSI
 	// secrets) can safely reload the active dm-crypt table size via dmsetup.
 	if _, err := m.runner.runBin(

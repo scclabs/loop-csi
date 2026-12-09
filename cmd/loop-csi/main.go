@@ -80,6 +80,7 @@ type runConfig struct {
 	metricsAddr           string
 	enableTopology        bool
 	maxVolumesPerNode     int64
+	maxEphemeralSize      string
 	freezeTimeout         time.Duration
 	freezeWait            time.Duration
 	copyBandwidthLimit    string
@@ -154,6 +155,8 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 		"Advertise per-pool CSI topology segments (<driver-name>/pool-<pool>).")
 	flag.Int64Var(&cfg.maxVolumesPerNode, "max-volumes-per-node", 0,
 		"Maximum volumes reportable per node in NodeGetInfo (0 means unlimited).")
+	flag.StringVar(&cfg.maxEphemeralSize, "max-ephemeral-volume-size", "10Gi",
+		"Maximum size allowed for CSI inline ephemeral volumes on this node.")
 	flag.DurationVar(&cfg.freezeTimeout, "freeze-timeout", driver.DefaultFreezeTimeout,
 		"Maximum time a node keeps a volume frozen during a live snapshot or clone.")
 	flag.DurationVar(&cfg.freezeWait, "freeze-wait", driver.DefaultFreezeWait,
@@ -373,6 +376,14 @@ func runNodeMode(
 	node.AllowUnsharedPools = cfg.allowLocal
 	node.EnableTopology = cfg.enableTopology
 	node.MaxVolumesPerNode = cfg.maxVolumesPerNode
+	if cfg.maxEphemeralSize != "" {
+		maxEph, err := driver.ParseByteRate(cfg.maxEphemeralSize)
+		if err != nil || maxEph <= 0 {
+			return fmt.Errorf("invalid --max-ephemeral-volume-size %q", cfg.maxEphemeralSize)
+		}
+		node.MaxEphemeralVolumeSize = maxEph
+	}
+	node.PoolReservePercent = cfg.poolReservePercent
 	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
 	node.CgroupRoot = cfg.cgroupRoot
 	node.Metrics = metrics

@@ -77,7 +77,11 @@ const (
 
 	// MinVolumeSize is the smallest image CreateVolume makes.
 	MinVolumeSize int64 = 1 << 30
-	sizeAlign     int64 = 1 << 20
+	// DefaultMaxEphemeralVolumeSize caps inline CSI ephemeral volumes by default.
+	DefaultMaxEphemeralVolumeSize int64 = 10 << 30
+	// MinTrimInterval is the minimum allowed non-zero periodic FITRIM interval.
+	MinTrimInterval       = time.Minute
+	sizeAlign       int64 = 1 << 20
 
 	maxIDLength    = 128
 	maxNameLength  = 90
@@ -102,6 +106,7 @@ const (
 	ParamCloneStrategy     = "cloneStrategy"
 	ParamEncrypted         = "encrypted"
 	ParamVolumeMode        = "volumeMode"
+	ParamAllowBlockMode    = "allowBlockMode"
 	ParamIOPSLimit         = "iopsLimit"
 	ParamReadIOPSLimit     = "readIopsLimit"
 	ParamWriteIOPSLimit    = "writeIopsLimit"
@@ -648,6 +653,7 @@ type VolumeParams struct {
 	CloneStrategy     SnapshotStrategy
 	Encrypted         bool
 	VolumeMode        VolMode
+	AllowBlockMode    bool
 	QoS               QoSLimits
 }
 
@@ -683,6 +689,22 @@ func ParseVolumeParams(in map[string]string) (VolumeParams, error) {
 // node plugin does not know during a rolling upgrade.
 func parseVolumeContext(in map[string]string) (VolumeParams, error) {
 	return parseVolumeParams(in, false)
+}
+
+var minTrimInterval = MinTrimInterval
+
+func parseTrimInterval(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must not be negative")
+	}
+	if d > 0 && d < minTrimInterval {
+		return 0, fmt.Errorf("must be 0 or at least %s", minTrimInterval)
+	}
+	return d, nil
 }
 
 const (
@@ -760,12 +782,7 @@ func applyVolumeParam(out *VolumeParams, k, v string, strict bool) error {
 		}
 		out.ReservedBlocksPct = pct
 	case ParamTrimInterval:
-		var d time.Duration
-		d, err = time.ParseDuration(v)
-		if err == nil && d < 0 {
-			err = fmt.Errorf("must not be negative")
-		}
-		out.TrimInterval = d
+		out.TrimInterval, err = parseTrimInterval(v)
 	case ParamAllowLiveClone:
 		out.AllowLiveClone, err = strconv.ParseBool(v)
 	case ParamCloneStrategy:
@@ -774,6 +791,8 @@ func applyVolumeParam(out *VolumeParams, k, v string, strict bool) error {
 		out.Encrypted, err = strconv.ParseBool(v)
 	case ParamVolumeMode:
 		out.VolumeMode, err = ParseVolMode(v)
+	case ParamAllowBlockMode:
+		out.AllowBlockMode, err = strconv.ParseBool(v)
 	default:
 		if strict && !isInjectedParam(k) {
 			err = fmt.Errorf("unknown parameter")
@@ -964,10 +983,7 @@ func ParseMutableParams(in map[string]string) (MutableVolumeParams, error) {
 			}
 		case ParamTrimInterval:
 			var d time.Duration
-			d, err = time.ParseDuration(v)
-			if err == nil && d < 0 {
-				err = fmt.Errorf("must not be negative")
-			}
+			d, err = parseTrimInterval(v)
 			if err == nil {
 				out.TrimInterval = &d
 			}

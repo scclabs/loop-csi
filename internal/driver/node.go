@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,7 +133,8 @@ type nodeVolume struct {
 	// NodePublishVolume can be checked for compatibility (CSI ALREADY_EXISTS).
 	// State files written before it existed have no entries; those targets
 	// are accepted as compatible.
-	TargetOpts map[string]targetOpts `json:"targetOpts,omitempty"`
+	TargetOpts    map[string]targetOpts `json:"targetOpts,omitempty"`
+	TargetPodUIDs map[string]string     `json:"targetPodUIDs,omitempty"`
 	// TearingDown is set (and persisted) once the last target is gone and
 	// teardown has started. A volume in this state never gains new targets:
 	// NodePublishVolume first completes the teardown and then publishes
@@ -230,19 +232,21 @@ type NodeServer struct {
 	// StateDir is the plugin's directory under the kubelet root, e.g.
 	// /var/lib/kubelet/plugins/loop.csi.scclabs.dev. Private ext4 mounts
 	// live under it, so it must be mounted with Bidirectional propagation.
-	StateDir           string
-	Host               Host
-	Runner             Runner
-	Crypt              CryptManager
-	QoS                QoSManager
-	Metrics            *Metrics
-	EnableTopology     bool
-	MaxVolumesPerNode  int64
-	MaxConcurrentTrims int
-	CgroupRoot         string
-	LeaseInterval      time.Duration
-	LeaseTTL           time.Duration
-	FreezePollInterval time.Duration
+	StateDir               string
+	Host                   Host
+	Runner                 Runner
+	Crypt                  CryptManager
+	QoS                    QoSManager
+	Metrics                *Metrics
+	EnableTopology         bool
+	MaxVolumesPerNode      int64
+	MaxEphemeralVolumeSize int64
+	PoolReservePercent     int
+	MaxConcurrentTrims     int
+	CgroupRoot             string
+	LeaseInterval          time.Duration
+	LeaseTTL               time.Duration
+	FreezePollInterval     time.Duration
 	// LegacyFreezeWindow is how long after Start the node also polls the
 	// v0.x per-volume freeze.req files (DefaultLegacyFreezeWindow if zero,
 	// never if negative).
@@ -429,6 +433,11 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 		if !st.Mounted {
 			return true, n.recoverDroppedFS(ctx, v, live, file, log)
 		}
+		if v.Mode == ModeReadWrite {
+			// A previous loop-csi-node process may have been SIGKILLed mid-freeze;
+			// issue an idempotent FITHAW so the mount is never left frozen.
+			_ = n.Host.Thaw(v.Mount)
+		}
 	case ModeRaw:
 		if len(live) > 0 {
 			if err := n.holdRawLock(v, true); err != nil {
@@ -470,9 +479,13 @@ func (n *NodeServer) recoverRWState(v *nodeVolume, log logr.Logger) {
 			v.acquired = l.Acquired
 		}
 	}
-	if dev := n.qosDevice(v); v.PodUID != "" && !v.QoS.IsZero() && dev != "" && n.QoS != nil {
-		if err := n.QoS.Apply(v.PodUID, dev, v.QoS); err != nil && !errors.Is(err, ErrQoSUnsupported) {
-			log.Error(err, "Failed to reapply QoS on recovery", logKeyPod, v.PodUID, logKeyDevice, dev)
+	if !v.QoS.IsZero() && n.QoS != nil {
+		for _, podUID := range v.allPodUIDs() {
+			for _, dev := range n.qosDevices(v) {
+				if err := n.QoS.Apply(podUID, dev, v.QoS); err != nil && !errors.Is(err, ErrQoSUnsupported) {
+					log.Error(err, "Failed to reapply QoS on recovery", logKeyPod, podUID, logKeyDevice, dev)
+				}
+			}
 		}
 	}
 }
@@ -607,6 +620,7 @@ type publishSpec struct {
 	params     VolumeParams
 	secrets    map[string]string
 	podUID     string
+	mountGroup string
 	trimOn     bool
 	trimMinLen uint64
 	trimInt    time.Duration
@@ -670,7 +684,7 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		if _, err := ensurePublishTarget(target, isBlock); err != nil {
 			return nil, status.Errorf(codes.Internal, "create target: %v", err)
 		}
-		return &csi.NodePublishVolumeResponse{}, n.addTarget(id, v, target, opts)
+		return &csi.NodePublishVolumeResponse{}, n.addTarget(id, v, target, req.GetVolumeContext()[csiParamPodUID], opts)
 	}
 
 	// A pool whose shared filesystem is missing on this node would show an
@@ -692,6 +706,7 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		params:     params,
 		secrets:    req.GetSecrets(),
 		podUID:     req.GetVolumeContext()[csiParamPodUID],
+		mountGroup: vc.GetMount().GetVolumeMountGroup(),
 		target:     target,
 	})
 	if err != nil {
@@ -780,6 +795,7 @@ type publishPrepInput struct {
 	params     VolumeParams
 	secrets    map[string]string
 	podUID     string
+	mountGroup string
 	target     string
 }
 
@@ -794,6 +810,7 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 		params:     in.params,
 		secrets:    in.secrets,
 		podUID:     in.podUID,
+		mountGroup: in.mountGroup,
 		trimOn:     in.params.TrimOnUnmount,
 		trimMinLen: in.params.TrimMinLength,
 		trimInt:    in.params.TrimInterval,
@@ -802,6 +819,9 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 	}
 	createdEph := false
 	if in.isEph {
+		if err := n.checkEphemeralPoolReserve(in.pool, in.ephSize); err != nil {
+			return publishSpec{}, false, err
+		}
 		spec.ephDir = ephemeralVolumeDir(in.pool, in.id.Name)
 		if err := ensurePoolPathSafe(in.pool.Path, spec.ephDir); err != nil {
 			return publishSpec{}, false, status.Error(codes.Internal, err.Error())
@@ -860,6 +880,23 @@ func (n *NodeServer) preparePublishSpec(ctx context.Context, in publishPrepInput
 	return spec, false, nil
 }
 
+func (n *NodeServer) checkEphemeralPoolReserve(pool Pool, reqBytes int64) error {
+	if n.PoolReservePercent <= 0 {
+		return nil
+	}
+	totalBytes, availBytes, err := statfsCapacity(pool.Path)
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	reserveBytes := poolReserveBytes(totalBytes, n.PoolReservePercent)
+	if availBytes <= reserveBytes || availBytes-reqBytes < reserveBytes {
+		return status.Errorf(codes.ResourceExhausted,
+			"pool %s available space (%d bytes) cannot satisfy ephemeral volume (%d bytes) above reserve floor (%d bytes)",
+			pool.Name, availBytes, reqBytes, reserveBytes)
+	}
+	return nil
+}
+
 func (n *NodeServer) resolvePublishPoolAndID(rawID string, isEphemeral bool, params VolumeParams, volCtx map[string]string) (VolumeID, Pool, int64, error) {
 	if isEphemeral {
 		pool, err := n.Pools.Resolve(params.Pool)
@@ -872,6 +909,14 @@ func (n *NodeServer) resolvePublishPoolAndID(rawID string, isEphemeral bool, par
 			if err != nil {
 				return VolumeID{}, Pool{}, 0, status.Error(codes.InvalidArgument, err.Error())
 			}
+		}
+		maxSize := n.MaxEphemeralVolumeSize
+		if maxSize <= 0 {
+			maxSize = DefaultMaxEphemeralVolumeSize
+		}
+		if size > maxSize {
+			return VolumeID{}, Pool{}, 0, status.Errorf(codes.OutOfRange,
+				"ephemeral volume size %d exceeds maximum allowed %d bytes", size, maxSize)
 		}
 		return VolumeID{Name: sanitizeEphemeralName(rawID)}, pool, size, nil
 	}
@@ -1119,7 +1164,7 @@ func rwWord(readOnly bool) string {
 	return "read-write"
 }
 
-func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, opts targetOpts) error {
+func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target, podUID string, opts targetOpts) error {
 	readOnly := opts.ReadOnly
 	v.mu.Lock()
 	alreadyListed := slices.Contains(v.Targets, target)
@@ -1136,7 +1181,7 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, opts t
 	var err error
 	switch v.Mode {
 	case ModeRaw:
-		err = n.Host.BindMount(filepath.Dir(v.Image), target, true)
+		err = n.bindRawTarget(v, target)
 	case ModeBlock:
 		src := v.Device
 		if v.CryptName != "" {
@@ -1156,6 +1201,14 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, opts t
 	v.Targets = append(v.Targets, target)
 	prevOpts, hadOpts := v.TargetOpts[target]
 	v.setTargetOpts(target, opts)
+	prevPodUID, hadPodUID := v.TargetPodUIDs[target]
+	if podUID != "" {
+		v.setTargetPodUID(target, podUID)
+		if v.PodUID == "" {
+			v.PodUID = podUID
+		}
+	}
+	qos := v.QoS
 	v.mu.Unlock()
 	if err := n.save(id, v); err != nil {
 		v.mu.Lock()
@@ -1165,9 +1218,22 @@ func (n *NodeServer) addTarget(id VolumeID, v *nodeVolume, target string, opts t
 		} else {
 			delete(v.TargetOpts, target)
 		}
+		if hadPodUID {
+			v.TargetPodUIDs[target] = prevPodUID
+		} else {
+			delete(v.TargetPodUIDs, target)
+		}
 		v.mu.Unlock()
+		if v.Mode == ModeRaw {
+			_ = n.Host.Unmount(filepath.Join(target, ImageName))
+		}
 		_ = n.Host.Unmount(target)
 		return saveStateError(err)
+	}
+	if podUID != "" && !qos.IsZero() {
+		if err := n.applyQoSToPod(v, podUID, qos); err != nil {
+			n.Log.Error(err, "Failed to apply QoS for additional target pod", "volumeID", v.VolumeID, logKeyPod, podUID)
+		}
 	}
 	return nil
 }
@@ -1178,6 +1244,34 @@ func (v *nodeVolume) setTargetOpts(target string, opts targetOpts) {
 		v.TargetOpts = make(map[string]targetOpts)
 	}
 	v.TargetOpts[target] = opts
+}
+
+// setTargetPodUID records podUID for target. Callers hold v.mu.
+func (v *nodeVolume) setTargetPodUID(target, podUID string) {
+	if v.TargetPodUIDs == nil {
+		v.TargetPodUIDs = make(map[string]string)
+	}
+	v.TargetPodUIDs[target] = podUID
+}
+
+// allPodUIDs returns all unique non-empty pod UIDs currently associated with v.
+func (v *nodeVolume) allPodUIDs() []string {
+	seen := make(map[string]struct{}, len(v.TargetPodUIDs)+1)
+	var out []string
+	if v.PodUID != "" {
+		seen[v.PodUID] = struct{}{}
+		out = append(out, v.PodUID)
+	}
+	for _, uid := range v.TargetPodUIDs {
+		if uid == "" {
+			continue
+		}
+		if _, ok := seen[uid]; !ok {
+			seen[uid] = struct{}{}
+			out = append(out, uid)
+		}
+	}
+	return out
 }
 
 // imageError maps an error from opening or attaching an image to a CSI
@@ -1308,32 +1402,63 @@ func (n *NodeServer) checkLease(id VolumeID, path string) error {
 	return nil
 }
 
-// qosDevice returns the block device whose I/O the pod actually issues: the
-// dm-crypt mapper for encrypted volumes (I/O throttled on the loop device
-// below dm-crypt is attributed to kcryptd, not the pod cgroup), otherwise the
-// loop device.
-func (n *NodeServer) qosDevice(v *nodeVolume) string {
+// qosDevices returns all block devices that should receive cgroup v2 io.max
+// rules for v. For LUKS2 encrypted volumes this includes BOTH the dm-crypt
+// mapper device (where pod-originated I/O is charged) and the underlying loop
+// device.
+func (n *NodeServer) qosDevices(v *nodeVolume) []string {
+	var devs []string
 	if v.CryptName != "" {
-		return n.crypt().DevicePath(v.CryptName)
+		if dm := n.crypt().DevicePath(v.CryptName); dm != "" {
+			devs = append(devs, dm)
+		}
 	}
-	return v.Device
+	if v.Device != "" && !slices.Contains(devs, v.Device) {
+		devs = append(devs, v.Device)
+	}
+	return devs
+}
+
+func (n *NodeServer) applyQoSToPod(v *nodeVolume, podUID string, qos QoSLimits) error {
+	if podUID == "" || qos.IsZero() {
+		return nil
+	}
+	for _, dev := range n.qosDevices(v) {
+		err := n.qos().Apply(podUID, dev, qos)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, ErrQoSUnsupported) {
+			n.Log.Info("Host does not support cgroup v2 io QoS; continuing without QoS enforcement",
+				"volumeID", v.VolumeID, logKeyPod, podUID, "reason", err.Error())
+			return nil
+		}
+		return status.Errorf(codes.Internal, "apply QoS: %v", err)
+	}
+	return nil
+}
+
+func (n *NodeServer) clearQoSForPod(v *nodeVolume, podUID string) {
+	if podUID == "" {
+		return
+	}
+	for _, dev := range n.qosDevices(v) {
+		if err := n.qos().Clear(podUID, dev); err != nil && !errors.Is(err, ErrQoSUnsupported) {
+			n.Log.Error(err, "Failed to clear pod QoS", "volumeID", v.VolumeID, logKeyPod, podUID, logKeyDevice, dev)
+		}
+	}
 }
 
 func (n *NodeServer) applyPublishQoS(v *nodeVolume) error {
-	dev := n.qosDevice(v)
-	if v.PodUID == "" || v.QoS.IsZero() || dev == "" {
+	if v.QoS.IsZero() {
 		return nil
 	}
-	err := n.qos().Apply(v.PodUID, dev, v.QoS)
-	if err == nil {
-		return nil
+	for _, podUID := range v.allPodUIDs() {
+		if err := n.applyQoSToPod(v, podUID, v.QoS); err != nil {
+			return err
+		}
 	}
-	if errors.Is(err, ErrQoSUnsupported) {
-		n.Log.Info("Host does not support cgroup v2 io QoS; continuing without QoS enforcement",
-			"volumeID", v.VolumeID, logKeyPod, v.PodUID, "reason", err.Error())
-		return nil
-	}
-	return status.Errorf(codes.Internal, "apply QoS: %v", err)
+	return nil
 }
 
 func (n *NodeServer) publishFSMount(ctx context.Context, spec publishSpec, readOnly bool) (*nodeVolume, error) {
@@ -1360,6 +1485,7 @@ func (n *NodeServer) publishFSMount(ctx context.Context, spec publishSpec, readO
 		Ephemeral:     spec.ephemeral,
 		EphemeralDir:  spec.ephDir,
 		PodUID:        spec.podUID,
+		TargetPodUIDs: initTargetPodUIDs(spec.target, spec.podUID),
 		TrimOnUnmount: spec.trimOn,
 		TrimMinLength: spec.trimMinLen,
 		TrimInterval:  spec.trimInt,
@@ -1515,8 +1641,8 @@ func (n *NodeServer) mountAndFinalizeFS(
 		return err
 	}
 	if err := n.finishPublish(spec.id, v, spec.target, spec.opts); err != nil {
-		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
+		if !v.QoS.IsZero() {
+			n.clearQoSForPod(v, v.PodUID)
 		}
 		closeCrypt()
 		return err
@@ -1656,6 +1782,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		Ephemeral:     spec.ephemeral,
 		EphemeralDir:  spec.ephDir,
 		PodUID:        spec.podUID,
+		TargetPodUIDs: initTargetPodUIDs(spec.target, spec.podUID),
 		TrimOnUnmount: spec.trimOn,
 		TrimMinLength: spec.trimMinLen,
 		TrimInterval:  spec.trimInt,
@@ -1706,8 +1833,8 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		return nil, err
 	}
 	if err := n.Host.BindMountFile(exposeDev, spec.target, spec.readOnly); err != nil {
-		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
+		if !v.QoS.IsZero() {
+			n.clearQoSForPod(v, v.PodUID)
 		}
 		cleanupAttach()
 		return nil, status.Error(codes.Internal, err.Error())
@@ -1716,8 +1843,8 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 	v.TargetOpts = map[string]targetOpts{spec.target: spec.opts}
 	if err := n.save(spec.id, v); err != nil {
 		_ = n.Host.Unmount(spec.target)
-		if v.PodUID != "" && !v.QoS.IsZero() {
-			_ = n.qos().Clear(v.PodUID, n.qosDevice(v))
+		if !v.QoS.IsZero() {
+			n.clearQoSForPod(v, v.PodUID)
 		}
 		cleanupAttach()
 		return nil, saveStateError(err)
@@ -1730,30 +1857,113 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 	return v, nil
 }
 
+func initTargetPodUIDs(target, podUID string) map[string]string {
+	if target == "" || podUID == "" {
+		return nil
+	}
+	return map[string]string{target: podUID}
+}
+
+// ensureRawStageDir prepares a private empty directory containing only an empty
+// disk.img placeholder file so readOnlyMode=raw never exposes sibling pool
+// metadata (disk.img.lease, volume.json, attrs.json, CephFS .snap/*).
+func ensureRawStageDir(stageDir string) error {
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return fmt.Errorf("create raw stage dir %s: %w", stageDir, err)
+	}
+	_ = os.Chmod(stageDir, 0o755)
+	placeholder := filepath.Join(stageDir, ImageName)
+	if st, err := os.Lstat(placeholder); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("raw placeholder %s is not a regular file", placeholder)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat raw placeholder %s: %w", placeholder, err)
+	}
+	f, err := os.OpenFile(placeholder, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o444)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return fmt.Errorf("create raw placeholder %s: %w", placeholder, err)
+	}
+	return f.Close()
+}
+
+func (n *NodeServer) bindRawTarget(v *nodeVolume, target string) error {
+	stageDir := v.Mount
+	if stageDir == "" {
+		id, err := recoveredVolumeID(v)
+		if err != nil {
+			return err
+		}
+		stageDir = n.mountDir(id)
+		v.Mount = stageDir
+	}
+	if err := ensureRawStageDir(stageDir); err != nil {
+		return err
+	}
+	if err := n.Host.BindMount(stageDir, target, true); err != nil {
+		return err
+	}
+	if err := n.Host.BindMountFile(v.Image, filepath.Join(target, ImageName), true); err != nil {
+		_ = n.Host.Unmount(target)
+		return err
+	}
+	return nil
+}
+
+func applyRawMountGroup(imgPath, mountGroup string) error {
+	if mountGroup == "" {
+		return nil
+	}
+	gid, err := strconv.Atoi(mountGroup)
+	if err != nil || gid < 0 {
+		return fmt.Errorf("invalid volume_mount_group %q", mountGroup)
+	}
+	if err := os.Chown(imgPath, 0, gid); err != nil {
+		return fmt.Errorf("chown %s to 0:%d: %w", imgPath, gid, err)
+	}
+	if err := os.Chmod(imgPath, 0o640); err != nil {
+		return fmt.Errorf("chmod %s to 0640: %w", imgPath, err)
+	}
+	return nil
+}
+
 func (n *NodeServer) publishRaw(spec publishSpec) (*nodeVolume, error) {
 	v := &nodeVolume{
-		VolumeID:     spec.rawID,
-		Mode:         ModeRaw,
-		Image:        spec.img,
-		Lease:        spec.lp,
-		ReadOnly:     true,
-		Ephemeral:    spec.ephemeral,
-		EphemeralDir: spec.ephDir,
-		PodUID:       spec.podUID,
-		QoS:          spec.qos,
-		lastAttrsRaw: spec.rawAttrs,
+		VolumeID:      spec.rawID,
+		Mode:          ModeRaw,
+		Image:         spec.img,
+		Lease:         spec.lp,
+		Mount:         n.mountDir(spec.id),
+		ReadOnly:      true,
+		Ephemeral:     spec.ephemeral,
+		EphemeralDir:  spec.ephDir,
+		PodUID:        spec.podUID,
+		TargetPodUIDs: initTargetPodUIDs(spec.target, spec.podUID),
+		QoS:           spec.qos,
+		lastAttrsRaw:  spec.rawAttrs,
+	}
+	if err := applyRawMountGroup(spec.img, spec.mountGroup); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.holdRawLock(v, false); err != nil {
 		return nil, err
 	}
-	release := func() { n.releaseLoops(v, n.Log.WithValues("volumeID", spec.rawID)) }
-	if err := n.Host.BindMount(filepath.Dir(spec.img), spec.target, true); err != nil {
+	release := func() {
+		_ = os.RemoveAll(v.Mount)
+		n.releaseLoops(v, n.Log.WithValues("volumeID", spec.rawID))
+	}
+	if err := n.bindRawTarget(v, spec.target); err != nil {
 		release()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	v.Targets = []string{spec.target}
 	v.TargetOpts = map[string]targetOpts{spec.target: spec.opts}
 	if err := n.save(spec.id, v); err != nil {
+		_ = n.Host.Unmount(filepath.Join(spec.target, ImageName))
 		_ = n.Host.Unmount(spec.target)
 		release()
 		return nil, saveStateError(err)
@@ -1928,9 +2138,9 @@ func (s *switchTicker) stop() {
 // volumeFreezeWatcher returns the freeze watcher of a read-write volume: the
 // node inbox request for pooled volumes, plus the v0.x freeze.req during the
 // legacy window.
-func (n *NodeServer) volumeFreezeWatcher(v *nodeVolume) freezeWatcher {
+func (n *NodeServer) volumeFreezeWatcher(v *nodeVolume) *freezeWatcher {
 	volDir := filepath.Dir(v.Image)
-	fw := freezeWatcher{
+	fw := &freezeWatcher{
 		reqPath:     freezeReqPath(volDir),
 		ackPath:     freezeAckPath(volDir),
 		legacyUntil: n.legacyFreezeUntil,
@@ -1974,12 +2184,12 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 	isFS := v.Mode == ModeReadWrite
 	freezeT := switchTicker{interval: freezeInterval}
 	defer freezeT.stop()
-	var fw freezeWatcher
+	var fw *freezeWatcher
 	syncFreeze := func() {}
 	if isFS {
 		fw = n.volumeFreezeWatcher(v)
-		defer n.thawActive(v, &fw)
-		syncFreeze = func() { freezeT.set(fw.id != "" || fw.legacyActive(time.Now())) }
+		defer n.thawActive(v, fw)
+		syncFreeze = func() { freezeT.set(fw.isFrozen() || fw.legacyActive(time.Now())) }
 		syncFreeze()
 	}
 
@@ -2008,7 +2218,7 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 		}
 	}
 	trimDue := func(now time.Time) bool {
-		return isFS && trimInterval > 0 && fw.id == "" &&
+		return isFS && trimInterval > 0 && !fw.isFrozen() &&
 			(time.Since(lastTrimWall) >= trimInterval || now.Sub(lastTrimVirt) >= trimInterval)
 	}
 
@@ -2021,17 +2231,17 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 				applyAttrs()
 			}
 			if isFS {
-				n.pollFreeze(v, &fw)
+				n.pollFreeze(v, fw)
 				syncFreeze()
 			}
 		case <-freezeT.C:
-			n.pollFreeze(v, &fw)
+			n.pollFreeze(v, fw)
 			syncFreeze()
 		case <-trimT.C:
 			v.mu.Lock()
 			cur := v.TrimInterval
 			v.mu.Unlock()
-			if cur > 0 && time.Since(lastTrimWall) >= cur && fw.id == "" {
+			if cur > 0 && time.Since(lastTrimWall) >= cur && !fw.isFrozen() {
 				lastTrimWall = time.Now()
 				lastTrimVirt = n.now()
 				n.launchPeriodicTrim(v, &trimActive, &trimWg)
@@ -2095,7 +2305,7 @@ func applyVolumeAttrs(a *VolumeAttrs, trimOn *bool, trimMinLen *uint64, trimInt 
 		*trimMinLen = *a.TrimMinLength
 	}
 	if a.TrimInterval != nil {
-		if d, err := time.ParseDuration(*a.TrimInterval); err == nil && d >= 0 {
+		if d, err := parseTrimInterval(*a.TrimInterval); err == nil {
 			*trimInt = d
 		}
 	}
@@ -2136,8 +2346,8 @@ func (n *NodeServer) reloadVolumeAttrs(v *nodeVolume) (time.Duration, bool) {
 	applyVolumeAttrs(attrs, &v.TrimOnUnmount, &v.TrimMinLength, &v.TrimInterval, &v.QoS)
 	newQoS := v.QoS
 	newTrimInt := v.TrimInterval
-	podUID := v.PodUID
-	dev := n.qosDevice(v)
+	podUIDs := v.allPodUIDs()
+	devs := n.qosDevices(v)
 	v.mu.Unlock()
 
 	if id, pErr := recoveredVolumeID(v); pErr == nil {
@@ -2145,18 +2355,22 @@ func (n *NodeServer) reloadVolumeAttrs(v *nodeVolume) (time.Duration, bool) {
 			n.Log.Error(sErr, "Failed to persist node state after attrs.json update", "volumeID", v.VolumeID)
 		}
 	}
-	if podUID != "" && dev != "" && !prevQoS.Equal(newQoS) {
-		var qosErr error
-		if newQoS.IsZero() {
-			qosErr = n.qos().Clear(podUID, dev)
-		} else {
-			qosErr = n.qos().Apply(podUID, dev, newQoS)
-		}
-		if qosErr != nil {
-			if errors.Is(qosErr, ErrQoSUnsupported) {
-				n.Log.Info("Host does not support cgroup v2 io QoS; skipping attrs reload update", "volumeID", v.VolumeID, "reason", qosErr.Error())
-			} else {
-				n.Log.Error(qosErr, "Failed to update QoS from attrs.json", "volumeID", v.VolumeID, logKeyPod, podUID)
+	if len(podUIDs) > 0 && len(devs) > 0 && !prevQoS.Equal(newQoS) {
+		for _, podUID := range podUIDs {
+			for _, dev := range devs {
+				var qosErr error
+				if newQoS.IsZero() {
+					qosErr = n.qos().Clear(podUID, dev)
+				} else {
+					qosErr = n.qos().Apply(podUID, dev, newQoS)
+				}
+				if qosErr != nil {
+					if errors.Is(qosErr, ErrQoSUnsupported) {
+						n.Log.Info("Host does not support cgroup v2 io QoS; skipping attrs reload update", "volumeID", v.VolumeID, "reason", qosErr.Error())
+					} else {
+						n.Log.Error(qosErr, "Failed to update QoS from attrs.json", "volumeID", v.VolumeID, logKeyPod, podUID, logKeyDevice, dev)
+					}
+				}
 			}
 		}
 	}
@@ -2210,6 +2424,9 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	tok := n.volLock.lockVol(id)
 	defer n.volLock.unlock(tok)
 
+	if preVol != nil && preVol.Mode == ModeRaw {
+		_ = n.Host.Unmount(filepath.Join(target, ImageName))
+	}
 	if err := n.Host.Unmount(target); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -2223,11 +2440,26 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	v.mu.Lock()
 	v.Targets = slices.DeleteFunc(v.Targets, func(t string) bool { return t == target })
 	delete(v.TargetOpts, target)
+	removedPod := v.TargetPodUIDs[target]
+	delete(v.TargetPodUIDs, target)
+	stillUsedByPod := false
+	if removedPod != "" {
+		for _, uid := range v.TargetPodUIDs {
+			if uid == removedPod {
+				stillUsedByPod = true
+				break
+			}
+		}
+	}
+	qos := v.QoS
 	remaining := len(v.Targets)
 	if remaining == 0 {
 		v.TearingDown = true
 	}
 	v.mu.Unlock()
+	if removedPod != "" && !stillUsedByPod && remaining > 0 && !qos.IsZero() {
+		n.clearQoSForPod(v, removedPod)
+	}
 	// Persist the removed target (and the tearing-down mark) before any
 	// teardown step, so a crash or a failed teardown never leaves state that
 	// still lists a target that is gone.
@@ -2262,13 +2494,17 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 			return err
 		}
 	}
+	if v.Mode == ModeRaw && v.Mount != "" {
+		_ = os.RemoveAll(v.Mount)
+	}
 	v.mu.Lock()
 	qos := v.QoS
+	podUIDs := v.allPodUIDs()
 	v.mu.Unlock()
-	if qdev := n.qosDevice(v); v.PodUID != "" && !qos.IsZero() && qdev != "" {
-		// Clear before closing the mapper: io.max is keyed by the dm device.
-		if err := n.qos().Clear(v.PodUID, qdev); err != nil && !errors.Is(err, ErrQoSUnsupported) {
-			log.Error(err, "Failed to clear pod QoS", logKeyPod, v.PodUID, logKeyDevice, qdev)
+	if !qos.IsZero() {
+		// Clear before closing the mapper: io.max is keyed by dm and loop devices.
+		for _, podUID := range podUIDs {
+			n.clearQoSForPod(v, podUID)
 		}
 	}
 	if v.CryptName != "" {

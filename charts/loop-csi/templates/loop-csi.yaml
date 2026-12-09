@@ -496,6 +496,7 @@ spec:
         {{- include "loop-csi.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ $name }}-node
+      automountServiceAccountToken: false
       {{- with .Values.node.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -520,6 +521,8 @@ spec:
             {{- end }}
             - --enable-topology={{ $enableTopology }}
             - --max-volumes-per-node={{ $maxVolumesPerNode }}
+            - --max-ephemeral-volume-size={{ .Values.maxEphemeralVolumeSize | default "10Gi" }}
+            - --pool-reserve-percent={{ .Values.poolReservePercent | default 0 }}
             - --freeze-poll-interval={{ .Values.freezePollInterval | default "100ms" }}
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
@@ -556,6 +559,7 @@ spec:
             # need host device access and CAP_SYS_ADMIN. Only this node agent
             # is privileged; workload pods never see a block device.
             privileged: true
+            readOnlyRootFilesystem: true
           volumeMounts:
             - name: kubelet-dir
               mountPath: {{ $kubelet }}
@@ -564,6 +568,10 @@ spec:
               mountPath: /dev
             - name: cgroup
               mountPath: /sys/fs/cgroup
+            - name: run-cryptsetup
+              mountPath: /run/cryptsetup
+            - name: tmp
+              mountPath: /tmp
             {{- range .Values.pools }}
             - name: pool-{{ .name }}
               mountPath: {{ .path }}
@@ -627,6 +635,14 @@ spec:
           hostPath:
             path: /sys/fs/cgroup
             type: DirectoryOrCreate
+        - name: run-cryptsetup
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
         {{- range .Values.pools }}
         - name: pool-{{ .name }}
           hostPath:
@@ -757,6 +773,11 @@ parameters:
   {{- end }}
   {{- with .volumeMode }}
   volumeMode: {{ toString . | lower | quote }}
+  {{- end }}
+  {{- if hasKey . "allowBlockMode" }}
+  {{- if and (ne (kindOf .allowBlockMode) "invalid") (ne (toString .allowBlockMode) "") }}
+  allowBlockMode: {{ ternary "true" "false" (eq (toString .allowBlockMode) "true") | quote }}
+  {{- end }}
   {{- end }}
   {{- if hasKey . "bytesPerInode" }}
   {{- if and (ne (kindOf .bytesPerInode) "invalid") (ne (toString .bytesPerInode) "") }}

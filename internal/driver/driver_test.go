@@ -490,8 +490,10 @@ func TestRawPublishBlocksWriter(t *testing.T) {
 	if err := publish(a, vol, ta2, true); err != nil {
 		t.Fatal(err)
 	}
-	if ha.mounts[ta] != volumeDir(e.pool, "pvc-a") || !ha.readOnly[ta] {
-		t.Errorf("raw publish mounted %q ro=%v", ha.mounts[ta], ha.readOnly[ta])
+	if ha.mounts[ta] == volumeDir(e.pool, "pvc-a") || !ha.readOnly[ta] ||
+		ha.mounts[filepath.Join(ta, ImageName)] != imagePath(e.pool, "pvc-a") || !ha.readOnly[filepath.Join(ta, ImageName)] {
+		t.Errorf("raw publish mounted dir=%q(ro=%v) file=%q(ro=%v)",
+			ha.mounts[ta], ha.readOnly[ta], ha.mounts[filepath.Join(ta, ImageName)], ha.readOnly[filepath.Join(ta, ImageName)])
 	}
 	if !ha.has("attach /dev/loop0 pvc-a keep=true") || ha.has("mount ") {
 		t.Errorf("raw publish should hold the lock with an unmounted KeepBound device: %v", ha.calls)

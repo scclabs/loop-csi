@@ -48,10 +48,10 @@ podInfoOnMount: true
 # Pod/ReplicaSet/Deployment/StatefulSet owner lookups (namespaced Role).
 storageCapacity: true
 
-# Supported CSI volume lifecycle modes.
+# Supported CSI volume lifecycle modes. Ephemeral is disabled by default to
+# prevent unprivileged pod specs from bypassing PVC ResourceQuota.
 volumeLifecycleModes:
   - Persistent
-  - Ephemeral
 
 # Enable per-pool topology scheduling (<driverName>/pool-<pool>). Node read
 # RBAC is granted only when enableTopology or storageCapacity is true.
@@ -123,6 +123,8 @@ logLevel: info
 # --max-volumes-per-node, reported as NodeGetInfo max_volumes_per_node).
 # 0 = unlimited (the binary default).
 maxVolumesPerNode: 0
+# Maximum size allowed for CSI inline ephemeral volumes when Ephemeral is enabled.
+maxEphemeralVolumeSize: "10Gi"
 
 # Host-side FIFREEZE/FITHAW coordination timings for live snapshots/clones.
 freezeTimeout: 30s
@@ -215,6 +217,9 @@ controller:
     requests:
       cpu: 10m
       memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 node:
   priorityClassName: system-node-critical
@@ -230,3 +235,6 @@ node:
     requests:
       cpu: 10m
       memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

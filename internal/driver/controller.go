@@ -81,6 +81,9 @@ type snapshotMeta struct {
 	SizeBytes    int64     `json:"sizeBytes"`
 	Created      time.Time `json:"created"`
 	CopyMethod   string    `json:"copyMethod"`
+	VolumeMode   VolMode   `json:"volumeMode,omitempty"`
+	FSType       FSType    `json:"fsType,omitempty"`
+	Encrypted    bool      `json:"encrypted,omitempty"`
 }
 
 // ControllerServer implements the CSI controller service. It runs next to
@@ -481,6 +484,11 @@ func (c *ControllerServer) prepareCreateVolume(req *csi.CreateVolumeRequest) (Vo
 		return VolumeID{}, Pool{}, VolumeParams{}, 0, err
 	}
 	if capRes.hasBlock {
+		if params.VolumeMode != VolModeBlock && !params.AllowBlockMode {
+			return VolumeID{}, Pool{}, VolumeParams{}, 0, status.Errorf(codes.InvalidArgument,
+				"block volume capability requires StorageClass parameter %s=%s or %s=true",
+				ParamVolumeMode, VolModeBlock, ParamAllowBlockMode)
+		}
 		params.VolumeMode = VolModeBlock
 	}
 	if !hasExplicitFS && capRes.capFS != "" && params.FSType == FSTypeExt4 {
@@ -635,7 +643,7 @@ func ensureVolumeDir(dir string, raw bool) (created bool, err error) {
 func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, size int64, params VolumeParams, src parsedContentSource, meta *volumeMeta) error {
 	switch {
 	case src.rawSnap != "":
-		method, err := c.restoreSnapshot(ctx, src.snapID, img, size)
+		method, err := c.restoreSnapshot(ctx, src.snapID, img, size, params)
 		if err != nil {
 			return err
 		}
@@ -770,7 +778,35 @@ func (c *ControllerServer) observeFreezeResult(frozen bool, err error, dur time.
 	}
 }
 
-func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, img string, size int64) (CopyMethod, error) {
+func normalizeVolMode(m VolMode) VolMode {
+	if m == "" {
+		return VolModeFilesystem
+	}
+	return m
+}
+
+// validateContentSourceCompatibility forbids Block <-> Filesystem and
+// Unencrypted <-> Encrypted transitions when cloning a volume or restoring a
+// snapshot. Allowing a raw Block image (untrusted tenant bytes) to be promoted
+// to a host-mounted Filesystem volume would expose host kernel mount(2) and
+// root e2fsck/xfs_repair to crafted superblocks.
+func validateContentSourceCompatibility(srcMode VolMode, srcEncrypted bool, dstParams VolumeParams, kind, srcID string) error {
+	sm := normalizeVolMode(srcMode)
+	dm := normalizeVolMode(dstParams.VolumeMode)
+	if sm != dm {
+		return status.Errorf(codes.InvalidArgument,
+			"cannot create %s volume from %s %s (%s): cross-mode Block <-> Filesystem transition is not allowed",
+			dm, kind, srcID, sm)
+	}
+	if srcEncrypted != dstParams.Encrypted {
+		return status.Errorf(codes.InvalidArgument,
+			"cannot create encrypted=%v volume from %s %s (encrypted=%v): cross-encryption transition is not allowed",
+			dstParams.Encrypted, kind, srcID, srcEncrypted)
+	}
+	return nil
+}
+
+func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, img string, size int64, params VolumeParams) (CopyMethod, error) {
 	sp, err := c.pool(sid.Pool, codes.NotFound)
 	if err != nil {
 		return "", err
@@ -781,6 +817,26 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 	}
 	if err := validateCopySource(srcImg, size); err != nil {
 		return "", err
+	}
+	switch sid.Kind {
+	case SnapshotFile:
+		metaPath := filepath.Join(fileSnapshotDir(sp, sid.Name), SnapshotMetaName)
+		if sm, mErr := readJSON[snapshotMeta](metaPath); mErr == nil {
+			if err := validateContentSourceCompatibility(sm.VolumeMode, sm.Encrypted, params, "snapshot", sid.String()); err != nil {
+				return "", err
+			}
+		} else if !errors.Is(mErr, os.ErrNotExist) {
+			return "", status.Error(codes.Internal, mErr.Error())
+		}
+	case SnapshotCephDir:
+		metaPath := filepath.Join(filepath.Dir(srcImg), VolumeMetaName)
+		if vm, mErr := readJSON[volumeMeta](metaPath); mErr == nil {
+			if err := validateContentSourceCompatibility(vm.VolumeMode, vm.Encrypted, params, "snapshot", sid.String()); err != nil {
+				return "", err
+			}
+		} else if !errors.Is(mErr, os.ErrNotExist) {
+			return "", status.Error(codes.Internal, mErr.Error())
+		}
 	}
 	start := time.Now()
 	method, err := copyImageWithContext(ctx, srcImg, img, c.stagingFor(img), StrategyAuto, c.CopyBandwidthLimit)
@@ -806,6 +862,13 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 	}
 	if err := validateCopySource(srcImg, size); err != nil {
 		return "", err
+	}
+	if vm, mErr := readJSON[volumeMeta](volumeMetaPath(vp, vid.Name)); mErr == nil {
+		if err := validateContentSourceCompatibility(vm.VolumeMode, vm.Encrypted, params, "volume", vid.String()); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(mErr, os.ErrNotExist) {
+		return "", status.Error(codes.Internal, mErr.Error())
 	}
 	use, err := c.inUse(vp, vid.Name)
 	if err != nil {
@@ -1455,7 +1518,18 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 		_ = os.RemoveAll(sdir)
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	m := snapshotMeta{Name: name, SourceVolume: vid.String(), SizeBytes: st.Size(), Created: c.now().UTC(), CopyMethod: string(method)}
+	m := snapshotMeta{
+		Name:         name,
+		SourceVolume: vid.String(),
+		SizeBytes:    st.Size(),
+		Created:      c.now().UTC(),
+		CopyMethod:   string(method),
+	}
+	if vm, vmErr := readJSON[volumeMeta](volumeMetaPath(pool, vid.Name)); vmErr == nil {
+		m.VolumeMode = normalizeVolMode(vm.VolumeMode)
+		m.FSType = vm.FSType
+		m.Encrypted = vm.Encrypted
+	}
 	if err := writeJSON(metaPath, m); err != nil {
 		_ = os.RemoveAll(sdir)
 		return nil, status.Error(codes.Internal, err.Error())
