@@ -382,7 +382,7 @@ func TestCreateVolumeBlockXFSInodesEncryptedAndMountFlags(t *testing.T) {
 	blkResp, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
 		Name:               "vol-blk",
 		VolumeCapabilities: []*csi.VolumeCapability{newBlockCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)},
-		Parameters:         map[string]string{ParamPool: testPoolShared},
+		Parameters:         map[string]string{ParamPool: testPoolShared, ParamAllowBlockMode: strTrue},
 	})
 	if err != nil {
 		t.Fatalf("CreateVolume block: %v", err)
@@ -397,7 +397,7 @@ func TestCreateVolumeBlockXFSInodesEncryptedAndMountFlags(t *testing.T) {
 	if _, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
 		Name:               "vol-blk",
 		VolumeCapabilities: []*csi.VolumeCapability{newBlockCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)},
-		Parameters:         map[string]string{ParamPool: testPoolShared},
+		Parameters:         map[string]string{ParamPool: testPoolShared, ParamAllowBlockMode: strTrue},
 	}); err != nil {
 		t.Fatalf("block volume idempotent retry: %v", err)
 	}

@@ -944,6 +944,10 @@ func TestE2ELiveFreezeEarlyThaw(t *testing.T) {
 }
 
 func TestE2EPeriodicTrim(t *testing.T) {
+	origMin := minTrimInterval
+	minTrimInterval = 100 * time.Millisecond
+	t.Cleanup(func() { minTrimInterval = origMin })
+
 	c := setupE2ECluster(t, 100*time.Millisecond)
 	m := NewMetrics()
 	c.nodeA.Metrics = m

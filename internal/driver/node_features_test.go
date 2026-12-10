@@ -1410,6 +1410,9 @@ func TestNodePeriodicTrimAndMetrics(t *testing.T) {
 	ha.fmu.Unlock()
 
 	ctx := t.Context()
+	prevMinTrim := minTrimInterval
+	minTrimInterval = 0
+	t.Cleanup(func() { minTrimInterval = prevMinTrim })
 	t1 := filepath.Join(t.TempDir(), "trim1")
 	t2 := filepath.Join(t.TempDir(), "trim2")
 	for _, pair := range []struct{ id, tgt string }{{v1, t1}, {v2, t2}} {
