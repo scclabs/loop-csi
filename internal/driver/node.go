@@ -2765,6 +2765,12 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 				log.Error(err, "Failed to remove lease")
 			}
 		}
+	} else {
+		// Read-only loop devices also drop their backing file asynchronously
+		// via deferred kernel fput. Wait briefly so an immediate DeleteVolume
+		// or RW publish does not trip on our own stale shared OFD lock, while
+		// bounding the wait when another node legitimately holds a shared lock.
+		waitReadLockReleased(v.Image, roLockReleaseTimeout)
 	}
 	cleanupEphemeralDir(v, log)
 	n.forget(id)
@@ -2852,7 +2858,28 @@ func cleanupEphemeralDir(v *nodeVolume, log logr.Logger) {
 
 // lockReleaseTimeout bounds how long unpublish waits for the kernel to close
 // the image file of a detached loop device.
-const lockReleaseTimeout = 10 * time.Second
+const (
+	lockReleaseTimeout   = 10 * time.Second
+	roLockReleaseTimeout = 500 * time.Millisecond
+)
+
+// waitReadLockReleased briefly polls until no OFD lock remains on image so a
+// read-only unpublish lets an immediate DeleteVolume or writer proceed once the
+// kernel finishes deferred fput of the detached loop device. When another node
+// still holds a shared read lock, the wait is bounded by timeout.
+func waitReadLockReleased(image string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		held, _, err := probeLock(image)
+		if err != nil || !held {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // waitWriteLockReleased polls until nobody holds a write lock on image. It
 // reports false on timeout; errors (a missing image) count as released.
