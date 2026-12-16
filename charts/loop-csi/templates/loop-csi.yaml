@@ -1,7 +1,12 @@
 {{- $ns := .Values.namespaceOverride | default .Release.Namespace }}
 {{- $name := include "loop-csi.fullname" . }}
 {{- $driver := .Values.driverName | default "loop.csi.scclabs.dev" }}
-{{- $kubelet := .Values.kubeletDir }}
+{{- $kubelet := .Values.kubeletDir | default "/var/lib/kubelet" }}
+{{- $healthPort := .Values.healthPort | default 9808 }}
+{{- $leaseInterval := .Values.leaseInterval | default "10s" }}
+{{- $leaseTTL := .Values.leaseTTL | default "45s" }}
+{{- $logLevel := .Values.logLevel | default "info" }}
+{{- $opTimeout := .Values.operationTimeout | default "600s" }}
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- if not .Values.pools }}
 {{- fail "pools must list at least one pool (name and path)" }}
@@ -248,8 +253,8 @@ spec:
             - --mode=controller
             - --driver-name={{ $driver }}
             - --endpoint=unix:///csi/csi.sock
-            - --lease-ttl={{ .Values.leaseTTL }}
-            - --log-level={{ .Values.logLevel }}
+            - --lease-ttl={{ $leaseTTL }}
+            - --log-level={{ $logLevel }}
             {{- if $metricsEnabled }}
             - --metrics-addr=:{{ $metricsPort }}
             {{- end }}
@@ -271,7 +276,7 @@ spec:
             {{- end }}
           ports:
             - name: healthz
-              containerPort: {{ .Values.healthPort }}
+              containerPort: {{ $healthPort }}
             {{- if $metricsEnabled }}
             - name: metrics
               containerPort: {{ $metricsPort }}
@@ -312,7 +317,7 @@ spec:
           image: {{ .Values.sidecars.livenessProbe }}
           args:
             - --csi-address=/csi/csi.sock
-            - --http-endpoint=:{{ .Values.healthPort }}
+            - --http-endpoint=:{{ $healthPort }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -332,7 +337,7 @@ spec:
             - --csi-address=/csi/csi.sock
             - --leader-election
             - --leader-election-namespace={{ $ns }}
-            - --timeout={{ .Values.operationTimeout }}
+            - --timeout={{ $opTimeout }}
             {{- if $storageCapacity }}
             - --enable-capacity
             - --capacity-ownerref-level=2
@@ -369,7 +374,7 @@ spec:
             - --csi-address=/csi/csi.sock
             - --leader-election
             - --leader-election-namespace={{ $ns }}
-            - --timeout={{ .Values.operationTimeout }}
+            - --timeout={{ $opTimeout }}
             {{- if $vacEnabled }}
             - --feature-gates=VolumeAttributesClass=true
             {{- end }}
@@ -397,7 +402,7 @@ spec:
             - --csi-address=/csi/csi.sock
             - --leader-election
             - --leader-election-namespace={{ $ns }}
-            - --timeout={{ .Values.operationTimeout }}
+            - --timeout={{ $opTimeout }}
             - --v=2
           securityContext:
             allowPrivilegeEscalation: false
@@ -513,9 +518,9 @@ spec:
             - --driver-name={{ $driver }}
             - --endpoint=unix://{{ $kubelet }}/plugins/{{ $driver }}/csi.sock
             - --state-dir={{ $kubelet }}/plugins/{{ $driver }}
-            - --lease-interval={{ .Values.leaseInterval }}
-            - --lease-ttl={{ .Values.leaseTTL }}
-            - --log-level={{ .Values.logLevel }}
+            - --lease-interval={{ $leaseInterval }}
+            - --lease-ttl={{ $leaseTTL }}
+            - --log-level={{ $logLevel }}
             {{- if $metricsEnabled }}
             - --metrics-addr=:{{ $metricsPort }}
             {{- end }}
@@ -540,7 +545,7 @@ spec:
                   fieldPath: spec.nodeName
           ports:
             - name: healthz
-              containerPort: {{ .Values.healthPort }}
+              containerPort: {{ $healthPort }}
             {{- if $metricsEnabled }}
             - name: metrics
               containerPort: {{ $metricsPort }}
@@ -583,10 +588,12 @@ spec:
           image: {{ .Values.sidecars.livenessProbe }}
           args:
             - --csi-address=/csi/csi.sock
-            - --http-endpoint=:{{ .Values.healthPort }}
+            - --http-endpoint=:{{ $healthPort }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
@@ -604,6 +611,8 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
           volumeMounts:
@@ -762,8 +771,10 @@ parameters:
   directIO: {{ $dio | quote }}
   readOnlyMode: {{ .readOnlyMode | default "mount" | quote }}
   trimOnUnmount: {{ ternary "true" "false" (ne (toString .trimOnUnmount) "false") | quote }}
-  {{- with .trimMinLength }}
-  trimMinLength: {{ . | quote }}
+  {{- if hasKey . "trimMinLength" }}
+  {{- if and (ne (kindOf .trimMinLength) "invalid") (ne (toString .trimMinLength) "") }}
+  trimMinLength: {{ toString .trimMinLength | quote }}
+  {{- end }}
   {{- end }}
   {{- if eq (toString .mmp) "false" }}
   mmp: "false"

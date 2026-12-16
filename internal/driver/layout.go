@@ -18,6 +18,7 @@ package driver
 
 import (
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,7 +210,10 @@ func enumerateLayout(root, kind string) ([]layoutEntry, error) {
 			p0 := filepath.Join(shardRoot, d0.Name())
 			l1, err := os.ReadDir(p0)
 			if err != nil {
-				continue
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, err
 			}
 			for _, d1 := range l1 {
 				if !d1.IsDir() || len(d1.Name()) != 2 {
@@ -218,7 +222,10 @@ func enumerateLayout(root, kind string) ([]layoutEntry, error) {
 				p1 := filepath.Join(p0, d1.Name())
 				l2, err := os.ReadDir(p1)
 				if err != nil {
-					continue
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					return nil, err
 				}
 				for _, d2 := range l2 {
 					name := d2.Name()

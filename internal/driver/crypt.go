@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
@@ -98,7 +101,15 @@ type CryptManager interface {
 }
 
 func mapperNameForVolume(id VolumeID) string {
-	sum := sha256.Sum256([]byte(id.String()))
+	return mapperNameForDriverVolume("", id)
+}
+
+func mapperNameForDriverVolume(driverName string, id VolumeID) string {
+	key := id.String()
+	if driverName != "" && driverName != DefaultDriverName {
+		key = driverName + "\x00" + key
+	}
+	sum := sha256.Sum256([]byte(key))
 	return mapperNamePrefix + hex.EncodeToString(sum[:8])
 }
 
@@ -224,14 +235,15 @@ func cryptExitCode(err error) int {
 }
 
 type cryptManager struct {
+	driverName  string
 	runner      cryptRunner
 	mapperDir   string
 	sem         chan struct{}
 	readSectors func(majMin string) (uint64, error)
 }
 
-func (cryptManager) MapperName(id VolumeID) string {
-	return mapperNameForVolume(id)
+func (m cryptManager) MapperName(id VolumeID) string {
+	return mapperNameForDriverVolume(m.driverName, id)
 }
 
 func (cryptManager) DevicePath(mapperName string) string {
@@ -308,7 +320,13 @@ func (m cryptManager) Close(ctx context.Context, mapperName string) error {
 	if err := validateMapperName(mapperName); err != nil {
 		return err
 	}
+	if m.mapperDir != "" && !m.IsOpen(mapperName) {
+		return nil
+	}
 	_, err := m.runner.runBin(ctx, cryptsetupBin, nil, "close", cryptArgEnd, mapperName)
+	if err != nil && m.mapperDir != "" && !m.IsOpen(mapperName) {
+		return nil
+	}
 	return err
 }
 
@@ -331,8 +349,11 @@ func (m cryptManager) Resize(ctx context.Context, mapperName string) error {
 	if _, err := m.runner.runBin(ctx, dmsetupBin, newTable, "reload", cryptArgEnd, mapperName); err != nil {
 		return err
 	}
-	_, err = m.runner.runBin(ctx, dmsetupBin, nil, "resume", cryptArgEnd, mapperName)
-	return err
+	if _, err := m.runner.runBin(ctx, dmsetupBin, nil, "resume", cryptArgEnd, mapperName); err != nil {
+		_, _ = m.runner.runBin(context.WithoutCancel(ctx), dmsetupBin, nil, "clear", cryptArgEnd, mapperName)
+		return err
+	}
+	return nil
 }
 
 func (m cryptManager) backingSectors(majMin string) (uint64, error) {
@@ -394,6 +415,10 @@ func buildResizedDMTable(tableBytes []byte, readSectors func(string) (uint64, er
 		return nil, false, fmt.Errorf("backing sectors %d <= LUKS data offset %d", totalSectors, dataOffset)
 	}
 	newSectors := totalSectors - dataOffset
+	if bytes.Contains(line, []byte("sector_size:4096")) {
+		const sectorsPer4K = loopdev.DefaultBlockSize / 512
+		newSectors &^= sectorsPer4K - 1
+	}
 	if newSectors <= oldSectors {
 		return nil, false, nil
 	}
@@ -449,10 +474,23 @@ func readSysfsBlockSectors(majMin string) (uint64, error) {
 		return 0, fmt.Errorf("invalid major:minor %q", majMin)
 	}
 	b, err := os.ReadFile("/sys/dev/block/" + majMin + "/size")
-	if err != nil {
-		return 0, fmt.Errorf("read backing block size for %s: %w", majMin, err)
+	if err == nil {
+		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 	}
-	return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	// Fallback when /sys/dev/block hides loop devices (e.g. virtualized /sys).
+	if maj, minStr, ok := strings.Cut(majMin, ":"); ok && maj == "7" {
+		devPath := "/dev/loop" + minStr
+		if loopdev.IsLoopDevicePath(devPath) {
+			if f, openErr := os.OpenFile(devPath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); openErr == nil {
+				sz, seekErr := f.Seek(0, io.SeekEnd)
+				_ = f.Close()
+				if seekErr == nil && sz >= 0 {
+					return uint64(sz / 512), nil
+				}
+			}
+		}
+	}
+	return 0, fmt.Errorf("read backing block size for %s: %w", majMin, err)
 }
 
 func (m cryptManager) IsOpen(mapperName string) bool {

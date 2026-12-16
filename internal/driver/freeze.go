@@ -172,6 +172,12 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 		return false, err
 	}
 	volDir := volumeDir(pool, volName)
+	if err := ensurePoolPathSafe(pool.Path, volDir); err != nil {
+		return false, err
+	}
+	if err := ensurePoolPathSafe(pool.Path, freezeLockPath(volDir)); err != nil {
+		return false, err
+	}
 	lockFile, err := acquireFreezeLock(ctx, volDir)
 	if err != nil {
 		return false, err
@@ -180,6 +186,12 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 
 	reqPath := c.freezeRequestPath(pool, volName)
 	ackPath := freezeAckPath(volDir)
+	if err := ensurePoolPathSafe(pool.Path, reqPath); err != nil {
+		return false, err
+	}
+	if err := ensurePoolPathSafe(pool.Path, ackPath); err != nil {
+		return false, err
+	}
 
 	timeout := c.FreezeTimeout
 	if timeout <= 0 {
@@ -212,6 +224,17 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 	frozen, nodeManagedFreeze, err = waitForFreezeAck(ctx, ackPath, req.ID, wait)
 	if err != nil {
 		return false, err
+	}
+	if !nodeManagedFreeze {
+		// Unlink the unacknowledged request before copying so a slow node
+		// cannot pick it up and freeze/auto-thaw mid-copy.
+		_ = os.Remove(reqPath)
+		if ack, readErr := readFreezeAck(ackPath); readErr == nil && ack != nil && ack.ID == req.ID {
+			if ack.Error != "" {
+				return false, fmt.Errorf("%w on %s: %s", ErrFreezeFailed, ack.Node, ack.Error)
+			}
+			waitForThawAck(ctx, ackPath)
+		}
 	}
 
 	copyCtx := ctx
@@ -262,6 +285,9 @@ func (c *ControllerServer) holderInbox(pool Pool, volName string) string {
 		return ""
 	}
 	d := nodeInboxDir(pool.Path, l.Node)
+	if ensurePoolPathSafe(pool.Path, d) != nil {
+		return ""
+	}
 	if st, err := os.Lstat(d); err != nil || !st.IsDir() {
 		return ""
 	}
@@ -281,7 +307,10 @@ func (c *ControllerServer) freezeRequestPath(pool Pool, volName string) string {
 // applies the change at once instead of at its next slow resync.
 func (c *ControllerServer) notifyAttrsChanged(pool Pool, volName string) {
 	if node := c.holderInbox(pool, volName); node != "" {
-		_ = writeFileAtomic(inboxAttrsPath(pool.Path, node, volName), nil)
+		p := inboxAttrsPath(pool.Path, node, volName)
+		if ensurePoolPathSafe(pool.Path, p) == nil {
+			_ = writeFileAtomic(p, nil)
+		}
 	}
 }
 
@@ -326,12 +355,14 @@ func waitForThawAck(ctx context.Context, ackPath string) {
 }
 
 // freezeWatcher tracks one active freeze handled by the node heartbeat loop.
-// State is guarded by mu because each Freeze() is also backed by an independent
-// local time.AfterFunc safety thaw timer that fires even if shared-storage I/O
-// blocks the heartbeat goroutine.
+// State is guarded by opMu (serializing Freeze/Thaw syscalls and request/ack
+// file removals across pollFreeze, forceThawTimeout, and thawActive) and mu
+// (guarding id for non-blocking isFrozen checks).
 type freezeWatcher struct {
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	id         string
+	stopped    bool
 	frozenAt   time.Time
 	maxHold    time.Duration
 	lastSeenID string
@@ -381,8 +412,11 @@ func (w *freezeWatcher) readRequest(activeID, activePath string) (*freezeRequest
 // forceThawTimeout is invoked by the independent local time.AfterFunc safety
 // timer if the freeze has not been thawed before maxHold elapses.
 func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID string) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	w.mu.Lock()
-	if w.id != freezeID {
+	if w.stopped || w.id != freezeID {
 		w.mu.Unlock()
 		return
 	}
@@ -408,7 +442,14 @@ func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID 
 // goroutine. It freezes v.Mount when a new freeze.req appears and always thaws
 // once the request disappears, changes ID, or reaches its safety timeout.
 func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return
+	}
 	if w.reqPath == "" && w.inboxPath == "" {
 		volDir := filepath.Dir(v.Lease)
 		w.reqPath = freezeReqPath(volDir)
@@ -514,7 +555,11 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 // thawActive ensures any active freeze held by this watcher is released when
 // the heartbeat stops (e.g. during volume unpublish).
 func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	w.mu.Lock()
+	w.stopped = true
 	activeID := w.id
 	if w.thawTimer != nil {
 		w.thawTimer.Stop()

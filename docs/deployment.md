@@ -95,10 +95,11 @@ metrics:
 | `fsGroupPolicy` | `File` | `CSIDriver.spec.fsGroupPolicy`；`File` 会将 Pod 的 `fsGroup` 应用到读写卷 |
 | `podInfoOnMount` | `true` | `CSIDriver.spec.podInfoOnMount`；向 `NodePublishVolume` 传递 Pod 元数据（cgroup v2 QoS 与临时卷必需） |
 | `storageCapacity` | `true` | `CSIDriver.spec.storageCapacity`；启用 `csi-provisioner --enable-capacity` 及所需 RBAC（参见 [控制器 RBAC](#控制器-rbac)） |
-| `volumeLifecycleModes` | `[Persistent, Ephemeral]` | `CSIDriver.spec.volumeLifecycleModes`；同时支持 PVC 与 CSI 内联临时卷 |
+| `volumeLifecycleModes` | `[Persistent]` | `CSIDriver.spec.volumeLifecycleModes`；默认仅启用 PVC 持久卷（避免非特权 Pod 绕过 PVC `ResourceQuota`），如需 CSI 内联临时卷可设为 `[Persistent, Ephemeral]` |
+| `maxEphemeralVolumeSize` | `"10Gi"` | 节点 `--max-ephemeral-volume-size`；开启 `Ephemeral` 时单卷允许的最大内联临时卷容量 |
 | `enableTopology` | `true` | 传入 `--enable-topology`；声明 `VOLUME_ACCESSIBILITY_CONSTRAINTS` 与 `<driverName>/pool-<pool>` 拓扑（授予 `nodes` 只读 RBAC） |
 | `volumeAttributesClass.enabled` | `false` | 向 `csi-resizer` 传入 `--feature-gates=VolumeAttributesClass=true`（默认 `false` 以保持广泛集群兼容性） |
-| `poolReservePercent` | `0` | 控制器 `--pool-reserve-percent`；从上报可用容量中扣除的预留百分比 |
+| `poolReservePercent` | `0` | 控制器与节点 `--pool-reserve-percent`；从上报可用容量中扣除的预留百分比，同时用于建卷、扩容及临时卷的容量水位保护 |
 | `overprovisionRatio` | `1.0` | 控制器 `--overprovision-ratio`；向调度器与容量追踪上报的容量超售系数 |
 
 ### StorageClass 参数（`storageClasses[]`）
@@ -109,11 +110,12 @@ metrics:
 | `mountOptions` | `[]` | Kubernetes StorageClass `mountOptions` 列表（按 `fsType` 执行白名单校验） |
 | `fsType` | `ext4` | `disk.img` 内部创建的文件系统类型：`ext4` 或 `xfs` |
 | `volumeMode` | `filesystem` | `filesystem` 或 `block`；渲染为 StorageClass 的 `volumeMode` 参数（参见 [原始块卷](#原始块卷)） |
+| `allowBlockMode` | `false` | 在 `volumeMode: filesystem` 的 StorageClass 上是否允许同时供应 `spec.volumeMode: Block` 的 PVC |
 | `directIO` | `required` | `required \| preferred \| "off"`（在 GPFS 上 `required` 会被 `statfs` 崩溃保护拦截） |
-| `readOnlyMode` | `mount` | `mount`（`ro,noload,noatime` loop 挂载）或 `raw`（在 `F_RDLCK` 下只读 bind-mount 暴露 `disk.img`） |
+| `readOnlyMode` | `mount` | `mount`（`ro,noload,noatime` loop 挂载）或 `raw`（在 `F_RDLCK` 下通过私有隔离目录单文件只读 bind-mount 暴露 `disk.img`） |
 | `trimOnUnmount` | `true` | 卸载时执行分批 `FITRIM` 以回收空闲块 |
 | `trimMinLength` | `"1048576"` | 传递给 `FITRIM` 的最小连续空闲块长度（字节） |
-| `trimInterval` | `""` | 后台周期性 `FITRIM` 间隔（如 `6h`）；为空则关闭周期 trim |
+| `trimInterval` | `""` | 后台周期性 `FITRIM` 间隔（非零时至少 `1m`，如 `6h`）；为空或 `0` 则关闭周期 trim |
 | `mmp` | `true` | 开启 `ext4` 多挂载保护（`mmp`） |
 | `bytesPerInode` | `0` | `ext4` `-i` 每 inode 字节数（`0` 表示 `mkfs.ext4` 默认值，或 `4096`..`67108864`） |
 | `reservedBlocksPercentage` | `0` | `ext4` `-m` 预留块百分比（`0`..`50`）；省略时为 `0`（不为 root 预留空间） |
@@ -182,7 +184,7 @@ metrics:
 
 ## 原始块卷
 
-配置 `volumeMode: block` 的 StorageClass 会创建未格式化的 `disk.img`（不执行 `mkfs`，`fsType`/`mountOptions`/ext4 参数不生效），且仅接受 `spec.volumeMode: Block` 的 PVC；在该类上创建 `Filesystem` PVC 会返回 `InvalidArgument`。在 `filesystem` 类上请求 `spec.volumeMode: Block` 的 PVC 同样会按原始块卷供应（以请求的块访问类型为准）。Pod 通过 `volumeDevices` 使用：
+配置 `volumeMode: block` 的 StorageClass 会创建未格式化的 `disk.img`（不执行 `mkfs`，`fsType`/`mountOptions`/ext4 参数不生效），且仅接受 `spec.volumeMode: Block` 的 PVC；在该类上创建 `Filesystem` PVC 会返回 `InvalidArgument`。默认的 `volumeMode: filesystem` 类会拒绝 `spec.volumeMode: Block` 的 PVC（除非显式配置 `allowBlockMode: true`），且禁止在克隆或快照恢复时发生 `Block <-> Filesystem` 或 `加密 <-> 非加密` 跨模式转换。Pod 通过 `volumeDevices` 使用：
 
 ```yaml
 apiVersion: v1

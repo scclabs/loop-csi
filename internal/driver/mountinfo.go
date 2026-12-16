@@ -55,8 +55,17 @@ func mountLineState(line []byte) (mountPoint []byte, st MountState, ok bool) {
 		rest = next
 		if len(tok) == 1 && tok[0] == '-' {
 			_, rest = nextSpaceField(rest) // fstype
-			_, rest = nextSpaceField(rest) // source
-			superOpts, _ := nextSpaceField(rest)
+			// In /proc/self/mountinfo, mount_source may be empty (" - tmpfs  ro,..."),
+			// so take the final whitespace-delimited token as superOpts.
+			var superOpts []byte
+			for {
+				field, after := nextSpaceField(rest)
+				if len(field) == 0 {
+					break
+				}
+				superOpts = field
+				rest = after
+			}
 			if hasCommaOpt(superOpts, "ro") {
 				st.ReadOnly = true
 			}

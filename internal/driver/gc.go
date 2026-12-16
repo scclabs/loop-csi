@@ -171,6 +171,9 @@ func cleanTempDir(poolRoot, dir string, minAge time.Duration, now time.Time) (in
 			errs = append(errs, err)
 			continue
 		}
+		if held, _, pErr := probeLock(full); pErr == nil && held {
+			continue
+		}
 		if err := os.Remove(full); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
@@ -217,6 +220,9 @@ func cleanStaging(poolRoot string, minAge time.Duration, now time.Time) (int, er
 		full := filepath.Join(dir, e.Name())
 		fst, err := os.Lstat(full)
 		if err != nil || !fst.Mode().IsRegular() || now.Sub(fst.ModTime()) < minAge {
+			continue
+		}
+		if held, _, pErr := probeLock(full); pErr == nil && held {
 			continue
 		}
 		if err := os.Remove(full); err != nil {

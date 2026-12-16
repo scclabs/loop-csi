@@ -317,7 +317,7 @@ cleanup() {
 	kc delete secret verify-luks-secret --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete storageclass \
-		"$SC_NAME" "$SC_NAME-raw" "$SC_NAME-local" "$SC_NAME-bad" \
+		"$SC_NAME" "$SC_NAME-raw" "$SC_NAME-block" "$SC_NAME-local" "$SC_NAME-bad" \
 		"$SC_NAME-inodes" "$SC_NAME-opts" "$SC_NAME-badopts" \
 		"$SC_NAME-wffc" "$SC_NAME-trim" "$SC_NAME-liveclone" \
 		"$SC_NAME-xfs" "$SC_NAME-luks" "$SC_NAME-qos" \
@@ -430,10 +430,20 @@ fi
 pass "pool directory is the same filesystem on both nodes ($mount_a)"
 
 section "deploy the driver"
+IMG_TAIL="${IMAGE##*/}"
+if [[ $IMG_TAIL == *:* ]]; then
+	IMG_REPO="${IMAGE%:*}"
+	IMG_TAG="${IMAGE##*:}"
+else
+	IMG_REPO="$IMAGE"
+	IMG_TAG="latest"
+fi
 cat >/tmp/loop-verify-values-$$.yaml <<EOF
 driverName: $DRIVER
 imagePullSecrets: [{name: $PULL_SECRET}]
-image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}, pullPolicy: IfNotPresent}
+image: {repository: $IMG_REPO, tag: $IMG_TAG, pullPolicy: IfNotPresent}
+# Enable Ephemeral alongside Persistent so V10 exercises inline CSI volumes.
+volumeLifecycleModes: [Persistent, Ephemeral]
 # v1 defaults to no per-node limit; set one so V3 can check CSINode allocatable.
 maxVolumesPerNode: 256
 pools:
@@ -451,6 +461,10 @@ storageClasses:
     pool: $POOL_NAME
     directIO: "$DIRECT_IO"
     readOnlyMode: raw
+  - name: $SC_NAME-block
+    pool: $POOL_NAME
+    directIO: "$DIRECT_IO"
+    volumeMode: block
   - name: $SC_NAME-local
     pool: local
 snapshotClasses:
@@ -816,6 +830,11 @@ if wait_for 180 "raw reader" pod_running_on verify-raw-r "$NODE_A"; then
 	else
 		fail "R3 raw reader could not read the image ('$got')"
 	fi
+	if kc exec verify-raw-r -- sh -c 'test ! -e /data/volume.json && test ! -e /data/disk.img.lease' >/dev/null 2>&1; then
+		pass "R3 raw publish isolates disk.img and hides sibling pool metadata"
+	else
+		fail "R3 raw publish exposed sibling pool metadata files"
+	fi
 	if kc exec verify-raw-r -- sh -c 'touch /data/x || dd if=/dev/zero of=/data/disk.img bs=4k count=1 conv=notrunc' >/dev/null 2>&1; then
 		fail "R3 raw publish is writable"
 	else
@@ -1069,7 +1088,7 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata: {name: $SC_NAME-trim}
 provisioner: $DRIVER
-parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", trimInterval: "10s", trimMinLength: "1048576"}
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO", trimInterval: "1m", trimMinLength: "1048576"}
 EOF
 pvc verify-v5-trim "$SC_NAME-trim" 1Gi
 wait_for 120 "V5 PVC bound" pvc_bound verify-v5-trim
@@ -1086,7 +1105,7 @@ if wait_for 180 "V5 pod on $NODE_A" pod_running_on verify-v5-pod "$NODE_A"; then
 	kc exec verify-v5-pod -- bash -c 'rm -f /data/trim.bin && sync' >/dev/null
 	v5_ok=0
 	AFTER_TRIMS=$BEFORE_TRIMS
-	v5_deadline=$((SECONDS + 60))
+	v5_deadline=$((SECONDS + 110))
 	while ((SECONDS < v5_deadline)); do
 		AFTER_TRIMS=$(trim_periodic_count "$NODE_A_POD" || echo 0)
 		AFTER_TRIMS=${AFTER_TRIMS:-0}
@@ -1258,13 +1277,30 @@ section "V9 raw block volume, online expand, and cross-node fence"
 cat <<EOF | kc apply -f - >/dev/null
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: {name: verify-v9-blk}
+metadata: {name: verify-v9-blk-denied}
 spec:
   storageClassName: $SC_NAME
   volumeMode: Block
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: verify-v9-blk}
+spec:
+  storageClassName: $SC_NAME-block
+  volumeMode: Block
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
 EOF
+sleep 10
+blk_denied_ev=$(kc get events --field-selector involvedObject.name=verify-v9-blk-denied -o jsonpath='{range .items[*]}{.message}{"\n"}{end}')
+if ! pvc_bound verify-v9-blk-denied && grep -Eqi 'allowBlockMode|volumeMode=block|InvalidArgument' <<<"$blk_denied_ev"; then
+	pass "V9 block PVC on default filesystem StorageClass refused without allowBlockMode"
+else
+	fail "V9 block PVC on default filesystem StorageClass was not refused: $(tail -1 <<<"$blk_denied_ev")"
+fi
+kc delete pvc verify-v9-blk-denied --wait=false --ignore-not-found >/dev/null 2>&1 || true
 wait_for 120 "V9 block PVC bound" pvc_bound verify-v9-blk
 V9_VOL=$(kc get pvc verify-v9-blk -o jsonpath='{.spec.volumeName}')
 run_block_pod verify-v9-pod-a "$NODE_A" verify-v9-blk
@@ -1462,6 +1498,8 @@ if wait_for 180 "V12 QoS pod on $NODE_A" pod_running_on verify-v12-pod "$NODE_A"
 		fi
 		if grep -q 'rbps=52428800' <<<"$IOMAX" && grep -q 'riops=500' <<<"$IOMAX"; then
 			pass "V12 cgroup v2 io.max enforced on $NODE_A ($IOMAX)"
+		elif [[ -n $POD_CG ]] && on_node "$NODE_A" test -f "$POD_CG/io.max" 2>/dev/null; then
+			fail "V12 $POD_CG/io.max exists on $NODE_A but expected limits were not written ($IOMAX)"
 		else
 			note "V12 cgroup v2 io controller not delegated to pod cgroup ($POD_CG); graceful fallback succeeded"
 		fi

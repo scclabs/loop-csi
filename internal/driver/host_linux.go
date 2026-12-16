@@ -132,15 +132,70 @@ func (LinuxHost) BindMount(source, target string, readOnly bool) error {
 	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("bind target %s: %w", target, ErrSymlink)
 	}
+	if readOnly {
+		return bindMountReadOnly(source, target, true)
+	}
 	if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind %s on %s: %w", source, target, err)
 	}
-	if readOnly {
-		// A bind mount ignores MS_RDONLY; it takes a remount.
-		if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
-			_ = unix.Unmount(target, 0)
-			return fmt.Errorf("remount %s read-only: %w", target, err)
+	return nil
+}
+
+// bindMountReadOnly attaches a read-only bind mount of source at target.
+//
+// On Linux 5.12+, it uses open_tree(OPEN_TREE_CLONE) + mount_setattr +
+// move_mount instead of MS_BIND followed by MS_BIND|MS_REMOUNT|MS_RDONLY.
+// In a CSI node container with Bidirectional mount propagation to the host,
+// MS_REMOUNT only updates the container's own vfsmount and never propagates
+// MS_RDONLY to the host copy (leaving submounts like raw disk.img writable
+// inside workload pods). Attaching an already-MOUNT_ATTR_RDONLY detached
+// mount tree propagates ro atomically to the host, and MS_PRIVATE prevents
+// nested mounts under target from propagating back into source or sibling targets.
+func bindMountReadOnly(source, target string, noDev bool) error {
+	fd, err := unix.OpenTree(unix.AT_FDCWD, source,
+		unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
+		defer func() { _ = unix.Close(fd) }()
+		attrSet := uint64(unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID)
+		if noDev {
+			attrSet |= unix.MOUNT_ATTR_NODEV
 		}
+		attr := unix.MountAttr{
+			Attr_set:    attrSet,
+			Propagation: unix.MS_PRIVATE,
+		}
+		err = unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &attr)
+		if err == nil {
+			// Omitting MOVE_MOUNT_T_SYMLINKS ensures target trailing symlinks are not followed.
+			if mErr := unix.MoveMount(fd, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH); mErr != nil {
+				if errors.Is(mErr, unix.ELOOP) {
+					return fmt.Errorf("bind target %s: %w", target, ErrSymlink)
+				}
+				return fmt.Errorf("bind %s on %s: %w", source, target, mErr)
+			}
+			return nil
+		}
+		if !errors.Is(err, unix.ENOSYS) {
+			return fmt.Errorf("configure read-only bind %s on %s: %w", source, target, err)
+		}
+	} else if !errors.Is(err, unix.ENOSYS) {
+		if errors.Is(err, unix.ELOOP) {
+			return fmt.Errorf("bind source %s: %w", source, ErrSymlink)
+		}
+		return fmt.Errorf("open mount tree %s: %w", source, err)
+	}
+
+	// Fallback for kernels older than Linux 5.12 lacking open_tree/mount_setattr.
+	if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s on %s: %w", source, target, err)
+	}
+	flags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID)
+	if noDev {
+		flags |= unix.MS_NODEV
+	}
+	if err := unix.Mount("", target, "", flags, ""); err != nil {
+		_ = unix.Unmount(target, 0)
+		return fmt.Errorf("remount %s read-only: %w", target, err)
 	}
 	return nil
 }
@@ -175,16 +230,13 @@ func (LinuxHost) BindMountFile(source, target string, readOnly bool) error {
 	if err != nil {
 		return err
 	}
+	if readOnly {
+		// Omit MOUNT_ATTR_NODEV / MS_NODEV on file/block device bind mounts so
+		// opening a read-only block device target does not fail with EACCES.
+		return bindMountReadOnly(mountSource, cleanTarget, false)
+	}
 	if err := unix.Mount(mountSource, cleanTarget, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind %s on %s: %w", mountSource, cleanTarget, err)
-	}
-	if readOnly {
-		// Omit MS_NODEV on file/block device bind mounts so opening a read-only
-		// block device target does not fail with EACCES.
-		if err := unix.Mount("", cleanTarget, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID, ""); err != nil {
-			_ = unix.Unmount(cleanTarget, 0)
-			return fmt.Errorf("remount %s read-only: %w", cleanTarget, err)
-		}
 	}
 	return nil
 }

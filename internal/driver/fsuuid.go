@@ -25,6 +25,8 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+
+	"golang.org/x/sys/unix"
 )
 
 // ext4 on-disk fields used to rewrite the UUID (fs/ext4/ext4.h).
@@ -101,21 +103,36 @@ func readFSUUID(path string) ([uuidLen]byte, FSType, error) {
 	return out, FSTypeExt4, nil
 }
 
-// openNoFollowRegularOrBlock opens a regular file or block device without
-// following symlinks.
+// openNoFollowRegularOrBlock opens a regular file or validated loop/mapper
+// block device without unsafe symlink traversal.
 func openNoFollowRegularOrBlock(path string, flags int) (*os.File, error) {
 	if f, err := openNoFollowRegular(path, flags); err == nil {
 		return f, nil
 	}
-	st, err := os.Lstat(path)
+	resolved, err := resolveBlockOrLoopDevice(path)
 	if err != nil {
+		return nil, fmt.Errorf("%s is neither a regular file nor a block device: %w", path, err)
+	}
+	f, err := os.OpenFile(resolved, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%s: %w", resolved, ErrSymlink)
+		}
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	if !isBlockDevice(st.Mode()) {
-		return nil, fmt.Errorf("%s is neither a regular file nor a block device", path)
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is neither a regular file nor a block device", resolved)
 	}
-	return os.OpenFile(path, flags, 0)
+	return f, nil
 }
+
+const maxExt4Groups = 1 << 20
 
 // regenerateExt4UUID gives an unmounted ext4 image a new random UUID in
 // process, without tune2fs. It only handles images with metadata_csum and
@@ -132,6 +149,14 @@ func regenerateExt4UUID(path string) (handled bool, err error) {
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	fileSize := st.Size()
+	if fileSize < sbOffset+sbSize {
+		return false, nil
+	}
 	le := binary.LittleEndian
 
 	sb := make([]byte, sbSize)
@@ -142,6 +167,9 @@ func regenerateExt4UUID(path string) (handled bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	if parsed.BlocksCount == 0 || parsed.BlocksCount > uint64(fileSize)/parsed.BlockSize {
+		return false, nil
+	}
 	roCompat := le.Uint32(sb[ext4OffFeatureROCompat:])
 	incompat := le.Uint32(sb[offIncompat:])
 	if roCompat&ext4ROCompatMetadataCsum == 0 || incompat&ext4IncompatCsumSeed == 0 {
@@ -150,31 +178,14 @@ func regenerateExt4UUID(path string) (handled bool, err error) {
 	if le.Uint32(sb[ext4OffChecksum:]) != ext4SuperblockCsum(sb) {
 		return false, nil
 	}
-	bs := int64(parsed.BlockSize)
 
-	// Prepare the MMP block before writing anything.
-	var mmp []byte
-	var mmpOff int64
-	if parsed.MMP {
-		blk := le.Uint64(sb[ext4OffMMPBlock:])
-		if blk == 0 || blk >= parsed.BlocksCount {
-			return false, nil
-		}
-		mmpOff = int64(blk) * bs
-		mmp = make([]byte, ext4MMPSize)
-		if _, err := f.ReadAt(mmp, mmpOff); err != nil {
-			return false, err
-		}
-		seed := le.Uint32(sb[ext4OffChecksumSeed:])
-		if le.Uint32(mmp) != ext4MMPMagic || le.Uint32(mmp[ext4MMPOffChecksum:]) != crc32cRaw(seed, mmp[:ext4MMPOffChecksum]) {
-			return false, nil
-		}
-		if le.Uint32(mmp[ext4MMPOffSeq:]) == ext4MMPSeqFsck {
-			mmp = nil // being checked: leave it alone
-		} else {
-			le.PutUint32(mmp[ext4MMPOffSeq:], ext4MMPSeqClean)
-			le.PutUint32(mmp[ext4MMPOffChecksum:], crc32cRaw(seed, mmp[:ext4MMPOffChecksum]))
-		}
+	mmp, mmpOff, ok, err := prepareExt4MMPReset(f, sb, parsed, fileSize)
+	if err != nil || !ok {
+		return false, err
+	}
+	backupOffsets, ok := ext4BackupSuperblockOffsets(sb, parsed, fileSize)
+	if !ok {
+		return false, nil
 	}
 
 	var oldUUID, newUUID [uuidLen]byte
@@ -189,7 +200,7 @@ func regenerateExt4UUID(path string) (handled bool, err error) {
 
 	// Backup superblocks first, the primary last: an interrupted rewrite
 	// leaves a primary that still verifies.
-	for _, off := range ext4BackupSuperblockOffsets(sb, parsed) {
+	for _, off := range backupOffsets {
 		bsb := make([]byte, sbSize)
 		if _, err := f.ReadAt(bsb, off); err != nil {
 			continue
@@ -216,39 +227,93 @@ func regenerateExt4UUID(path string) (handled bool, err error) {
 	return true, f.Sync()
 }
 
+func prepareExt4MMPReset(f *os.File, sb []byte, parsed Superblock, fileSize int64) ([]byte, int64, bool, error) {
+	if !parsed.MMP {
+		return nil, 0, true, nil
+	}
+	le := binary.LittleEndian
+	blk := le.Uint64(sb[ext4OffMMPBlock:])
+	if blk == 0 || blk >= parsed.BlocksCount {
+		return nil, 0, false, nil
+	}
+	mmpOff := int64(blk * parsed.BlockSize)
+	if mmpOff < 0 || mmpOff+ext4MMPSize > fileSize {
+		return nil, 0, false, nil
+	}
+	mmp := make([]byte, ext4MMPSize)
+	if _, err := f.ReadAt(mmp, mmpOff); err != nil {
+		return nil, 0, false, err
+	}
+	seed := le.Uint32(sb[ext4OffChecksumSeed:])
+	if le.Uint32(mmp) != ext4MMPMagic || le.Uint32(mmp[ext4MMPOffChecksum:]) != crc32cRaw(seed, mmp[:ext4MMPOffChecksum]) {
+		return nil, 0, false, nil
+	}
+	if le.Uint32(mmp[ext4MMPOffSeq:]) == ext4MMPSeqFsck {
+		return nil, 0, true, nil // being checked: leave it alone
+	}
+	le.PutUint32(mmp[ext4MMPOffSeq:], ext4MMPSeqClean)
+	le.PutUint32(mmp[ext4MMPOffChecksum:], crc32cRaw(seed, mmp[:ext4MMPOffChecksum]))
+	return mmp, mmpOff, true, nil
+}
+
 // ext4BackupSuperblockOffsets lists the byte offsets of the backup
 // superblocks (groups 1, and powers of 3, 5 and 7 with sparse_super; the two
-// s_backup_bgs with sparse_super2; every group otherwise).
-func ext4BackupSuperblockOffsets(sb []byte, parsed Superblock) []int64 {
+// s_backup_bgs with sparse_super2; every group otherwise). It returns ok=false
+// when the group count or computed offsets exceed sane bounds or fileSize.
+func ext4BackupSuperblockOffsets(sb []byte, parsed Superblock, fileSize int64) ([]int64, bool) {
 	le := binary.LittleEndian
 	first := uint64(le.Uint32(sb[ext4OffFirstDataBlock:]))
 	bpg := uint64(le.Uint32(sb[ext4OffBlocksPerGroup:]))
 	if bpg == 0 || parsed.BlocksCount <= first {
-		return nil
+		return nil, true
 	}
 	groups := (parsed.BlocksCount - first + bpg - 1) / bpg
-	offset := func(g uint64) int64 { return int64((first + g*bpg) * parsed.BlockSize) }
 	var out []int64
+	addGroup := func(g uint64) bool {
+		blk := first + g*bpg
+		if blk >= parsed.BlocksCount {
+			return true
+		}
+		off := int64(blk * parsed.BlockSize)
+		if off < 0 || off+sbSize > fileSize {
+			return false
+		}
+		out = append(out, off)
+		return true
+	}
 	switch {
 	case le.Uint32(sb[ext4OffFeatureCompat:])&ext4CompatSparseSuper2 != 0:
 		for i := range 2 {
 			if g := uint64(le.Uint32(sb[ext4OffBackupBGs+4*i:])); g > 0 && g < groups {
-				out = append(out, offset(g))
+				if !addGroup(g) {
+					return nil, false
+				}
 			}
 		}
 	case le.Uint32(sb[ext4OffFeatureROCompat:])&ext4ROCompatSparseSuper != 0:
-		if groups > 1 {
-			out = append(out, offset(1))
+		if groups > 1 && !addGroup(1) {
+			return nil, false
 		}
 		for _, base := range []uint64{3, 5, 7} {
-			for g := base; g < groups; g *= base {
-				out = append(out, offset(g))
+			for g := base; g < groups; {
+				if !addGroup(g) {
+					return nil, false
+				}
+				if g > (groups-1)/base {
+					break
+				}
+				g *= base
 			}
 		}
 	default:
+		if groups > maxExt4Groups {
+			return nil, false
+		}
 		for g := uint64(1); g < groups; g++ {
-			out = append(out, offset(g))
+			if !addGroup(g) {
+				return nil, false
+			}
 		}
 	}
-	return out
+	return out, true
 }

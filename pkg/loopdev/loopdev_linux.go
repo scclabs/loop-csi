@@ -59,7 +59,11 @@ func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 	wantDIO := opts.DirectIO != DirectIOOff
 	backing := file.Name()
 
-	if isGPFS, err := isGPFSFile(file); err == nil && isGPFS {
+	isGPFS, gpfsErr := isGPFSFile(file)
+	if gpfsErr != nil && wantDIO {
+		return nil, nil, fmt.Errorf("%s: inspect backing filesystem: %w", backing, gpfsErr)
+	}
+	if gpfsErr == nil && isGPFS {
 		hasODirect, flagErr := hasODirectFlag(file)
 		if flagErr != nil {
 			return nil, nil, fmt.Errorf("%s: inspect file flags: %w", backing, flagErr)
@@ -126,12 +130,30 @@ func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
 	var f *os.File
 	var err error
 	if dio {
-		if isGPFS, gpfsErr := isGPFSPath(path); gpfsErr == nil && isGPFS {
+		probe, probeErr := os.OpenFile(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if probeErr != nil {
+			return nil, fmt.Errorf("open %s: %w", path, probeErr)
+		}
+		isGPFS, gpfsErr := isGPFSFile(probe)
+		_ = probe.Close()
+		if gpfsErr != nil {
+			return nil, fmt.Errorf("statfs %s: %w", path, gpfsErr)
+		}
+		if isGPFS {
 			return nil, fmt.Errorf("%s: %w", path, ErrGPFSDirectIOUnsafe)
 		}
 		f, err = os.OpenFile(path, flags|unix.O_DIRECT, 0)
 		if err != nil && !errors.Is(err, unix.EINVAL) {
 			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+		if f != nil {
+			if gpfsAfter, afterErr := isGPFSFile(f); afterErr != nil || gpfsAfter {
+				_ = f.Close()
+				if afterErr != nil {
+					return nil, fmt.Errorf("statfs %s: %w", path, afterErr)
+				}
+				return nil, fmt.Errorf("%s: %w", path, ErrGPFSDirectIOUnsafe)
+			}
 		}
 	}
 	if f == nil {
@@ -150,14 +172,6 @@ func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
 		return nil, fmt.Errorf("backing path %s is not a regular file", path)
 	}
 	return f, nil
-}
-
-func isGPFSPath(path string) (bool, error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
-		return false, err
-	}
-	return int64(st.Type) == GPFSSuperMagic, nil //nolint:unconvert // Type width differs across Linux architectures.
 }
 
 func isGPFSFile(f *os.File) (bool, error) {

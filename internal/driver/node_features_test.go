@@ -171,6 +171,7 @@ type fakeCrypt struct {
 	opened    map[string]string // mapperName -> loopPath
 	calls     []string
 	openErr   error
+	closeErr  error
 	onEvent   func(ev string)
 }
 
@@ -263,6 +264,11 @@ func (c *fakeCrypt) Open(_ context.Context, devPath, mapperName string, passphra
 func (c *fakeCrypt) Close(_ context.Context, mapperName string) error {
 	c.record("close " + mapperName)
 	c.mu.Lock()
+	if c.closeErr != nil {
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
 	devPath := c.opened[mapperName]
 	delete(c.opened, mapperName)
 	host := c.host

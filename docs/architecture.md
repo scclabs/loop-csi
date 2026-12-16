@@ -54,7 +54,7 @@
 
 - **读写模式（`ModeReadWrite`）**：获取 `F_WRLCK` → 校验租约 → 若超级块置有 `Errors` 标志则执行 `fsck` → 绑定 loop 设备（4096 块大小，通过 `LOOP_GET_STATUS64` 回读验证 `LO_FLAGS_DIRECT_IO`，开启 `LO_FLAGS_AUTOCLEAR`）→ 若为加密卷则解锁 LUKS2 映射 → 挂载 `ext4` 或 `xfs`（附带经校验的 `mountOptions`）→ 若镜像已扩容则扩展文件系统 → 应用 cgroup v2 `io.max` QoS → bind-mount 到目标路径。
 - **只读挂载模式（`readOnlyMode: mount`，默认）**：获取 `F_RDLCK` → 校验租约 → 绑定只读 loop 设备 → 挂载 `ext4`（`ro,noload,noatime`）或 `xfs` → 只读 bind-mount 到目标路径。
-- **只读原始镜像模式（`readOnlyMode: raw`）**：获取 `F_RDLCK` → 校验租约 → 绑定不带 autoclear 的只读缓冲 loop 设备（仅用于持有内核锁，不挂载文件系统）→ 将卷目录本身只读 bind-mount 到目标路径（将 `disk.img` 作为普通文件暴露）。适用于非特权用户态镜像读取器（如 `ext4` 镜像导出或离线备份任务）。
+- **只读原始镜像模式（`readOnlyMode: raw`）**：获取 `F_RDLCK` → 校验租约 → 绑定不带 autoclear 的只读缓冲 loop 设备（仅用于持有内核锁，不挂载文件系统）→ 将节点本地私有空目录只读 bind-mount 到目标路径，并仅将 `disk.img` 单文件只读 bind-mount 到 `<target>/disk.img`（隐藏 `volume.json`、`attrs.json`、`disk.img.lease`、`.snap/*` 等同级元数据）。适用于非特权用户态镜像读取器（如 `ext4` 镜像导出或离线备份任务）。
 
 超级块仅在获取文件锁之后读取，且每次新发布前节点都会复检存储池是否仍位于共享文件系统上。节点侧对未知的 volume-context 键采取宽容忽略策略（以兼容滚动升级期间的新版控制器），而控制器仍会严格拒绝未知的 StorageClass 参数。
 
@@ -67,7 +67,7 @@
   - `CreateVolume` 仅在容量兼容时保持幂等：若已存在卷小于 `required` 或大于 `limit`，返回 `AlreadyExists`。
   - 只要存在任何锁、有效租约或 CephFS 快照，`DeleteVolume` 均会被拒绝。
   - 每次存储池操作都会复检底层文件系统，若共享存储未挂载则返回 `FailedPrecondition`。预期内的拒绝错误（`FailedPrecondition`、`Aborted`、`AlreadyExists`）以 info 级别记录日志。
-  - 存储池路径、卷/快照名称及底层镜像文件均经过路径穿越（`..`）、符号链接（`O_NOFOLLOW`）与非常规文件（FIFO/设备节点）校验；外部命令（`mkfs.ext4`、`e2fsck`、`resize2fs`、`tune2fs`、`mkfs.xfs`、`xfs_growfs`、`xfs_admin`、`cryptsetup`）仅从固定的 root 属主系统目录解析，使用最小化净空环境、白名单约束、超时控制并以 `--` 终止选项。按卷/快照分段加锁支持不同卷并发执行，避免全局互斥串行化及克隆/快照 AB-BA 死锁。
+  - 存储池路径、卷/快照名称及底层镜像文件均经过路径穿越（`..`）、符号链接（`O_NOFOLLOW`）与非常规文件（FIFO/设备节点）校验；外部命令（`mkfs.ext4`、`e2fsck`、`resize2fs`、`tune2fs`、`mkfs.xfs`、`xfs_growfs`、`xfs_admin`、`cryptsetup`、`dmsetup`）仅从固定的 root 属主系统目录解析，使用最小化净空环境、白名单约束、超时控制并以 `--` 终止选项。按卷/快照分段加锁支持不同卷并发执行，避免全局互斥串行化及克隆/快照 AB-BA 死锁。
 - **列表分页**：`ListVolumes` 与 `ListSnapshots` 基于按存储池维护的内存有序名称索引（首次使用或每 30 秒重建一次，本副本的创建/删除会原地更新）与字典序游标（`next_token` 为本页最后一个 ID）实现分页，每次翻页仅需一次二分查找加上该页的元数据读取，并发增删不会导致漏项或重复。
 
 ## 6. 节点内部机制

@@ -52,6 +52,8 @@ func resolveTrustedBinary(name string) (string, error) {
 			lastErr = err
 			continue
 		}
+		// Cache and execute p (e.g. /usr/sbin/mkfs.ext4) rather than realP
+		// (/usr/sbin/mke2fs) so multicall binaries inspect the expected argv[0].
 		trustedBinCache.Store(name, p)
 		return p, nil
 	}
@@ -62,9 +64,27 @@ func resolveTrustedBinary(name string) (string, error) {
 }
 
 func checkTrustedFile(dir, p string) error {
-	for _, target := range []string{dir, p} {
+	lfi, err := os.Lstat(p)
+	if err != nil {
+		return err
+	}
+	if st, ok := lfi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+		return fmt.Errorf("%s is not owned by root", p)
+	}
+	realP, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return err
+	}
+	realDir := filepath.Dir(realP)
+	targets := []string{dir, realP}
+	if realDir != dir {
+		targets = []string{dir, realDir, realP}
+	}
+	for _, target := range targets {
 		// Stat follows symlinks: distro layouts (usrmerge /sbin -> /usr/sbin,
-		// alternatives) are fine as long as the final object is trusted.
+		// multicall /usr/sbin/mkfs.ext4 -> mke2fs) are fine as long as every
+		// containing directory and the final binary are root-owned and not
+		// group/other writable.
 		fi, err := os.Stat(target)
 		if err != nil {
 			return err
@@ -75,7 +95,7 @@ func checkTrustedFile(dir, p string) error {
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
 			return fmt.Errorf("%s is not owned by root", target)
 		}
-		if target == p && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0) {
+		if target == realP && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0) {
 			return fmt.Errorf("%s is not an executable file", target)
 		}
 	}

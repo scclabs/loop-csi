@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -179,6 +181,14 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 	if l, err := readLease(leasePath(p, volName)); err == nil && l != nil {
 		vr.Lease = l
 		vr.LeaseFresh = leaseAlive(p.Path, l, now, leaseTTL)
+		if validNodeName(l.Node) {
+			inboxReq := inboxFreezePath(p.Path, l.Node, volName)
+			if ensurePoolPathSafe(poolRoot, inboxReq) == nil {
+				if st, sErr := os.Lstat(inboxReq); sErr == nil && st.Mode().IsRegular() {
+					vr.HasFreezeReq = true
+				}
+			}
+		}
 	}
 	if st, err := os.Lstat(freezeReqPath(volPath)); err == nil && st.Mode().IsRegular() {
 		vr.HasFreezeReq = true
@@ -217,13 +227,24 @@ func probeVolumeLockState(img string) string {
 	return inspectNone
 }
 
+func clampMulBytes(blocks uint64, blockSize uint64) int64 {
+	hi, lo := bits.Mul64(blocks, blockSize)
+	if hi != 0 || lo > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(lo)
+}
+
 func statfsCapacity(path string) (totalBytes, availableBytes int64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
 		return 0, 0, err
 	}
-	bs := int64(st.Bsize) //nolint:unconvert // Bsize width differs across platforms.
-	return int64(st.Blocks) * bs, int64(st.Bavail) * bs, nil
+	bs := uint64(st.Bsize)    //nolint:unconvert // Bsize width differs across platforms.
+	if int64(st.Bsize) <= 0 { //nolint:unconvert // Bsize is unsigned on darwin/arm64 and signed on linux.
+		bs = 0
+	}
+	return clampMulBytes(st.Blocks, bs), clampMulBytes(st.Bavail, bs), nil
 }
 
 func fsTypeName(magic int64) string {

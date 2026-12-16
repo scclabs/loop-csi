@@ -261,9 +261,27 @@ func newLogger(level string) (logr.Logger, func(), error) {
 	return zapr.NewLogger(zl), func() { _ = zl.Sync() }, nil
 }
 
-func validateRunConfig(cfg *runConfig) (int64, error) {
+func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
+	if cfg.driverName == "" || len(cfg.driverName) > 63 || strings.ContainsAny(cfg.driverName, "/\\\x00") {
+		return 0, fmt.Errorf("invalid --driver-name %q", cfg.driverName)
+	}
 	if len(cfg.pools) == 0 {
 		return 0, errors.New(poolRequiredMsg)
+	}
+	if node.LeaseInterval <= 0 {
+		return 0, fmt.Errorf("--lease-interval must be positive, got %s", node.LeaseInterval)
+	}
+	if node.LeaseTTL <= node.LeaseInterval {
+		return 0, fmt.Errorf("--lease-ttl (%s) must be greater than --lease-interval (%s)", node.LeaseTTL, node.LeaseInterval)
+	}
+	if cfg.freezeTimeout <= 0 {
+		return 0, fmt.Errorf("--freeze-timeout must be positive, got %s", cfg.freezeTimeout)
+	}
+	if cfg.freezeWait <= 0 {
+		return 0, fmt.Errorf("--freeze-wait must be positive, got %s", cfg.freezeWait)
+	}
+	if node.FreezePollInterval <= 0 {
+		return 0, fmt.Errorf("--freeze-poll-interval must be positive, got %s", node.FreezePollInterval)
 	}
 	copyBW, err := driver.ParseByteRate(cfg.copyBandwidthLimit)
 	if err != nil {
@@ -292,7 +310,7 @@ func validateRunConfig(cfg *runConfig) (int64, error) {
 
 func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	log := logr.FromContextOrDiscard(ctx)
-	copyBW, err := validateRunConfig(cfg)
+	copyBW, err := validateRunConfig(cfg, node)
 	if err != nil {
 		return err
 	}

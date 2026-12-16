@@ -14,9 +14,9 @@
 ## 存储形态与文件系统
 
 - **多文件系统与参数调优**：支持 `ext4`（默认，可配置 `bytesPerInode` 与 `reservedBlocksPercentage`）与 `xfs`（通过 `fsType` 指定），并对 `mountOptions` 进行严格的白名单校验。
-- **原始块卷（Raw Block）**：支持 `volumeMode: block` 以及 `spec.volumeMode: Block` 的 PVC，将未格式化的 `disk.img` 直接作为块设备暴露给 Pod（`volumeDevices`），同样享有单写隔离与在线扩容能力。
-- **只读发布模式（`readOnlyMode`）**：支持 `mount`（只读 loop 挂载）与 `raw`（在 `F_RDLCK` 保护下只读 bind-mount 卷目录，供非特权用户态文件系统/镜像读取器使用，如离线备份、镜像层提取或完整性扫描）。
-- **CSI 内联临时卷**：支持 `Persistent` 与 `Ephemeral` 两种 `volumeLifecycleModes`（`podInfoOnMount: true`），临时卷存放于 `<pool>/ephemeral/<h0>/<h1>`，并在节点失联后自动执行孤儿回收。
+- **原始块卷（Raw Block）**：支持 `volumeMode: block`（或在 `allowBlockMode: true` 的文件系统类上使用 `spec.volumeMode: Block` 的 PVC），将未格式化的 `disk.img` 直接作为块设备暴露给 Pod（`volumeDevices`），同样享有单写隔离与在线扩容能力。
+- **只读发布模式（`readOnlyMode`）**：支持 `mount`（只读 loop 挂载）与 `raw`（在 `F_RDLCK` 保护下通过私有隔离目录单文件只读 bind-mount `disk.img`，供非特权用户态文件系统/镜像读取器使用，如离线备份、镜像层提取或完整性扫描）。
+- **CSI 内联临时卷**：支持按需开启 `Ephemeral` `volumeLifecycleModes`（默认仅启用 `Persistent`；配合 `podInfoOnMount: true` 与 `--max-ephemeral-volume-size` 容量上限），临时卷存放于 `<pool>/ephemeral/<h0>/<h1>`，并在节点失联后自动执行孤儿回收。
 
 ## 性能、快照与资源治理
 

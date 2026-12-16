@@ -157,7 +157,11 @@ func ParsePool(raw string) (Pool, error) {
 	if path == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
 		return Pool{}, fmt.Errorf("pool %q path %q must be absolute", name, path)
 	}
-	return Pool{Name: name, Path: filepath.Clean(path)}, nil
+	clean := filepath.Clean(path)
+	if clean == "/" {
+		return Pool{}, fmt.Errorf("pool %q path must not be '/'", name)
+	}
+	return Pool{Name: name, Path: clean}, nil
 }
 
 // Pools indexes configured pools by name.
@@ -171,6 +175,14 @@ func NewPools(list []Pool) (Pools, error) {
 			return nil, fmt.Errorf("pool %q configured twice", p.Name)
 		}
 		p.Path = filepath.Clean(p.Path)
+		if p.Path == "/" {
+			return nil, fmt.Errorf("pool %q path must not be '/'", p.Name)
+		}
+		for _, prev := range out {
+			if p.Path == prev.Path || underDir(p.Path, prev.Path) || underDir(prev.Path, p.Path) {
+				return nil, fmt.Errorf("pool %q path %q overlaps with pool %q path %q", p.Name, p.Path, prev.Name, prev.Path)
+			}
+		}
 		out[p.Name] = p
 		registerAnchorRoot(p.Path)
 	}
@@ -616,12 +628,12 @@ const (
 	// its filesystem read-only (with noload/norecovery). This is the default
 	// for general-purpose workloads.
 	ReadOnlyMount ReadOnlyMode = "mount"
-	// ReadOnlyRaw bind-mounts the volume directory read-only so the workload
-	// sees disk.img as a regular file and never mounts the filesystem. Used by
-	// unprivileged userspace readers that parse the image directly (backup,
-	// export, image-layer tooling). The node
-	// still binds a read-only loop device without autoclear, only so that the
-	// kernel holds the shared lock across plugin restarts.
+	// ReadOnlyRaw exposes disk.img as a read-only file bind-mounted inside a
+	// private isolated directory (hiding sibling volume metadata) so the
+	// workload never mounts the filesystem. Used by unprivileged userspace
+	// readers that parse the image directly (backup, export, image-layer
+	// tooling). The node still binds a read-only loop device without autoclear,
+	// only so that the kernel holds the shared lock across plugin restarts.
 	ReadOnlyRaw ReadOnlyMode = "raw"
 )
 
@@ -910,6 +922,9 @@ func (p VolumeParams) Context() map[string]string {
 		ParamTrimMinLength: strconv.FormatUint(p.TrimMinLength, 10),
 		ParamReadOnlyMode:  string(roMode),
 	}
+	if !p.MMP {
+		ctx[ParamMMP] = strconv.FormatBool(false)
+	}
 	if p.FSType != "" && p.FSType != FSTypeExt4 {
 		ctx[ParamFsType] = string(p.FSType)
 	}
@@ -933,6 +948,9 @@ func (p VolumeParams) Context() map[string]string {
 	}
 	if p.VolumeMode != "" && p.VolumeMode != VolModeFilesystem {
 		ctx[ParamVolumeMode] = string(p.VolumeMode)
+	}
+	if p.AllowBlockMode {
+		ctx[ParamAllowBlockMode] = strconv.FormatBool(true)
 	}
 	if p.QoS.ReadIOPS > 0 {
 		ctx[ParamReadIOPSLimit] = strconv.FormatInt(p.QoS.ReadIOPS, 10)
