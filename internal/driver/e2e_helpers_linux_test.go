@@ -70,7 +70,7 @@ func buildLoopCSIBinary(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, "loop-csi")
-		cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "../../cmd/loop-csi")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-o", bin, "../../cmd/loop-csi")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			e2eBinaryErr = fmt.Errorf("go build cmd/loop-csi: %w\n%s", err, strings.TrimSpace(string(out)))
 			return
