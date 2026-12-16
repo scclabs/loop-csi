@@ -43,7 +43,7 @@ cd "$(dirname "$0")/.."
 POOL_NAME=${POOL_NAME:-shared}
 POOL_DIR=${POOL_DIR:-/mnt/loop-csi-bench}
 DIRECT_IO=${DIRECT_IO:-required}
-FIO_IMAGE=${FIO_IMAGE:-alpine:3.20}
+FIO_IMAGE=${FIO_IMAGE:-ubuntu:22.04}
 SIZE=${SIZE:-4G}
 RUNTIME=${RUNTIME:-30}
 FILES=${FILES:-20000}
@@ -116,9 +116,17 @@ wait_for 120 "pool directory" bash -c "[[ \$(kubectl -n $NS get pod bench-prep -
 kc delete pod bench-prep --ignore-not-found >/dev/null
 
 echo "== deploy the driver"
+IMG_TAIL="${IMAGE##*/}"
+if [[ $IMG_TAIL == *:* ]]; then
+	IMG_REPO="${IMAGE%:*}"
+	IMG_TAG="${IMAGE##*:}"
+else
+	IMG_REPO="$IMAGE"
+	IMG_TAG="latest"
+fi
 cat >"$RESULTS/values.yaml" <<EOF
 imagePullSecrets: [{name: $PULL_SECRET}]
-image: {repository: ${IMAGE%:*}, tag: ${IMAGE##*:}}
+image: {repository: $IMG_REPO, tag: $IMG_TAG}
 pools: [{name: $POOL_NAME, path: $POOL_DIR}]
 storageClasses: [{name: $SC, pool: $POOL_NAME, directIO: "$DIRECT_IO"}]
 controller: {nodeSelector: {$LABEL_KEY: "true"}}
@@ -160,6 +168,7 @@ EOF
 done
 for kind in loop native; do
 	wait_for 300 "bench-$kind" bash -c "[[ \$(kubectl -n $NS get pod bench-$kind -o jsonpath='{.status.phase}') == Running ]]"
+	kc exec "bench-$kind" -- sh -c 'command -v fio >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq --no-install-recommends fio >/dev/null)'
 done
 
 fio_run() { # fio_run <kind> <name> <fio args...>

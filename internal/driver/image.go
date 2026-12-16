@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,8 +138,14 @@ type Superblock struct {
 	MMP           bool
 }
 
-// Size is the filesystem size in bytes.
-func (s Superblock) Size() int64 { return int64(s.BlockSize * s.BlocksCount) }
+// Size is the filesystem size in bytes, clamped to math.MaxInt64 on overflow.
+func (s Superblock) Size() int64 {
+	hi, lo := bits.Mul64(s.BlockSize, s.BlocksCount)
+	if hi != 0 || lo > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(lo)
+}
 
 // errUnrecognizedFS means the file does not start with an ext4 or XFS superblock.
 var errUnrecognizedFS = errors.New("no ext4 or xfs superblock")
@@ -431,6 +439,7 @@ func createSparseTempIn(path, staging string, size int64, format func(tmp string
 	if err != nil {
 		return err
 	}
+	_ = lockFile(f, true)
 	tmp := f.Name()
 	cleanupTmp := true
 	defer func() {
@@ -599,6 +608,9 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err != nil {
 		return "", err
 	}
+	// Hold an OFD lock while writing so orphan GC never unlinks an active
+	// long-running sparse or rate-limited copy whose mtime has not moved yet.
+	_ = lockFile(out, true)
 	tmp := out.Name()
 	fail := func(cause error) (CopyMethod, error) {
 		_ = out.Close()

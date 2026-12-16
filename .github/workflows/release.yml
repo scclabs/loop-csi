@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to package and publish (e.g. v0.2.2)"
+        required: true
+        type: string
   push:
     tags:
       - "v*"
@@ -36,15 +41,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve release ref
+        id: rel
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
+          TAG="v${TAG#v}"
+          SEMVER="${TAG#v}"
+          if [[ ! "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid semver version: ${SEMVER}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/scclabs/loop-csi
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=${{ steps.rel.outputs.semver }}
+            type=semver,pattern={{version}},value=${{ steps.rel.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.rel.outputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(steps.rel.outputs.semver, '-') }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -54,7 +75,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ steps.rel.outputs.tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=loop-csi
@@ -74,12 +95,14 @@ jobs:
       - name: Package and push Helm chart
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           echo "$GHCR_TOKEN" | helm registry login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            helm package charts/loop-csi --version "${VERSION}" --app-version "${VERSION}"
-          else
-            helm package charts/loop-csi
+          RAW_VER="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
+          VERSION="${RAW_VER#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid semver version: ${VERSION}" >&2
+            exit 1
           fi
+          helm package charts/loop-csi --version "${VERSION}" --app-version "${VERSION}"
           helm push loop-csi-*.tgz "${CHART_REPOSITORY}"

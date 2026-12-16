@@ -71,12 +71,12 @@ volumeAttributesClass:
 #     fsType: ext4                   # ext4 | xfs
 #     volumeMode: filesystem         # filesystem (default) | block. block provisions raw (unformatted)
 #                                    # images and accepts only PVCs with spec.volumeMode: Block.
-#                                    # A Block PVC on a filesystem class is also served as a raw block volume.
+#     allowBlockMode: false          # Set true on a filesystem class to also allow Block PVCs.
 #     directIO: required             # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
-#     readOnlyMode: mount            # mount (default: ro loop mount) | raw (ro bind-mount of disk.img dir for unprivileged userspace image readers)
+#     readOnlyMode: mount            # mount (default: ro loop mount) | raw (isolated ro bind-mount of disk.img for unprivileged userspace image readers)
 #     trimOnUnmount: true            # FITRIM before unmount to punch holes
 #     trimMinLength: "1048576"
-#     trimInterval: ""               # Periodic background FITRIM interval (e.g. 1h)
+#     trimInterval: ""               # Periodic background FITRIM interval (>= 1m, e.g. 1h; empty or 0 disables)
 #     mmp: true                      # ext4 multi-mount protection
 #     bytesPerInode: 0               # ext4 bytes-per-inode ratio (0 = mkfs.ext4 default, or 4096..67108864)
 #     reservedBlocksPercentage: 0    # ext4 reserved blocks percentage (0..50, default 0)

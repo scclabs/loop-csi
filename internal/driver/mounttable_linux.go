@@ -37,6 +37,7 @@ type mountTableCache struct {
 	mu    sync.Mutex
 	fd    int
 	open  bool
+	dirty bool
 	buf   []byte
 	table atomic.Pointer[map[string]MountState]
 }
@@ -59,7 +60,7 @@ func (c *mountTableCache) refresh() error {
 		if err != nil {
 			return err
 		}
-		c.fd, c.open = fd, true
+		c.fd, c.open, c.dirty = fd, true, true
 		// The first poll reports the event state the open recorded; consume
 		// it before the initial read so it does not force a second one.
 		_, _ = c.poll()
@@ -69,7 +70,10 @@ func (c *mountTableCache) refresh() error {
 	if err != nil {
 		return err
 	}
-	if !changed && c.table.Load() != nil {
+	if changed {
+		c.dirty = true
+	}
+	if !c.dirty && c.table.Load() != nil {
 		return nil
 	}
 	return c.reload()
@@ -121,5 +125,6 @@ func (c *mountTableCache) reload() error {
 	}
 	table := parseMountTable(data)
 	c.table.Store(&table)
+	c.dirty = false
 	return nil
 }

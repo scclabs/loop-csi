@@ -62,9 +62,16 @@ func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec i
 		if err != nil {
 			return err
 		}
+		if data >= size {
+			break
+		}
 		hole, err := unix.Seek(int(in.Fd()), data, darwinSeekHole)
 		if err != nil {
 			return err
+		}
+		hole = min(hole, size)
+		if hole <= data {
+			return copyRangeSkippingZerosCtx(ctx, out, in, off, size, limiter)
 		}
 		if err := copyRangeSkippingZerosCtx(ctx, out, in, data, hole, limiter); err != nil {
 			return err

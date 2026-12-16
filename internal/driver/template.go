@@ -75,27 +75,37 @@ func (c *ControllerServer) createFromTemplate(ctx context.Context, img string, o
 		return err
 	}
 	tpl := filepath.Join(dir, templateKey(opts))
-	if _, err := os.Lstat(tpl); errors.Is(err, os.ErrNotExist) {
+	validTpl := func(st os.FileInfo, err error) bool {
+		return err == nil && st.Mode().IsRegular() && st.Size() == opts.Size
+	}
+	if st, err := os.Lstat(tpl); !validTpl(st, err) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		mu := c.templateLock(tpl)
 		mu.Lock()
-		_, err = os.Lstat(tpl)
-		if errors.Is(err, os.ErrNotExist) {
-			if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) >= maxTemplates {
-				mu.Unlock()
-				return errors.New("template cache is full")
+		st, err = os.Lstat(tpl)
+		if !validTpl(st, err) {
+			if err == nil {
+				_ = os.Remove(tpl)
+				err = os.ErrNotExist
 			}
-			if err := createImageWithOptions(ctx, c.runner(), tpl, opts); err != nil {
-				mu.Unlock()
-				return fmt.Errorf("format template: %w", err)
+			if errors.Is(err, os.ErrNotExist) {
+				if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) >= maxTemplates {
+					mu.Unlock()
+					return errors.New("template cache is full")
+				}
+				if err := createImageWithOptions(ctx, c.runner(), tpl, opts); err != nil {
+					mu.Unlock()
+					return fmt.Errorf("format template: %w", err)
+				}
+				err = nil
 			}
-			err = nil
 		}
 		mu.Unlock()
 		if err != nil {
 			return err
 		}
-	} else if err != nil {
-		return err
 	}
 	if _, err := copyImageWithHook(ctx, tpl, img, opts.StagingDir, StrategyAuto, 0, func(tmp string) error {
 		return regenerateFSUUID(ctx, c.runner(), tmp, fsType)

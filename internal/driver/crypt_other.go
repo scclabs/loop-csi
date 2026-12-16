@@ -20,15 +20,22 @@ package driver
 
 import "context"
 
-type unsupportedCryptManager struct{}
+type unsupportedCryptManager struct {
+	driverName string
+}
 
 // NewCryptManager returns a CryptManager reporting ErrCryptUnsupported outside Linux.
 func NewCryptManager() CryptManager {
 	return unsupportedCryptManager{}
 }
 
-func (unsupportedCryptManager) MapperName(id VolumeID) string {
-	return mapperNameForVolume(id)
+// NewCryptManagerForDriver returns a CryptManager reporting ErrCryptUnsupported outside Linux.
+func NewCryptManagerForDriver(driverName string) CryptManager {
+	return unsupportedCryptManager{driverName: driverName}
+}
+
+func (m unsupportedCryptManager) MapperName(id VolumeID) string {
+	return mapperNameForDriverVolume(m.driverName, id)
 }
 
 func (unsupportedCryptManager) DevicePath(mapperName string) string {

@@ -55,12 +55,16 @@ func (m *LinuxQoSManager) Clear(podUID, devPath string) error {
 }
 
 func statBlockDevice(devPath string) (major, minor uint32, err error) {
+	resolved, err := resolveBlockOrLoopDevice(devPath)
+	if err != nil {
+		return 0, 0, err
+	}
 	var st unix.Stat_t
-	if err := unix.Stat(devPath, &st); err != nil {
-		return 0, 0, fmt.Errorf("stat %s: %w", devPath, err)
+	if err := unix.Lstat(resolved, &st); err != nil {
+		return 0, 0, fmt.Errorf("stat %s: %w", resolved, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFBLK {
-		return 0, 0, fmt.Errorf("%s is not a block device", devPath)
+		return 0, 0, fmt.Errorf("%s is not a block device", resolved)
 	}
 	return unix.Major(st.Rdev), unix.Minor(st.Rdev), nil
 }

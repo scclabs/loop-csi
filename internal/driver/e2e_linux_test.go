@@ -1353,3 +1353,97 @@ func TestLinuxOpenBeneathRejectsSymlinkComponents(t *testing.T) {
 		t.Skip("kernel lacks openat2")
 	}
 }
+
+// TestLinuxKernfsReadAndMountRootGuard verifies that readFileNoFollow reads
+// st_size==0 virtual kernel files (/proc, cgroup2fs) and that loopdev
+// Freeze/Trim refuse non-mountpoint directories via STATX_ATTR_MOUNT_ROOT.
+func TestLinuxKernfsReadAndMountRootGuard(t *testing.T) {
+	ver, err := readFileNoFollow("/proc/version")
+	if err != nil || len(bytes.TrimSpace(ver)) == 0 {
+		t.Fatalf("readFileNoFollow(/proc/version) = %q, %v; want non-empty kernel version", ver, err)
+	}
+	if _, statErr := os.Lstat("/sys/fs/cgroup/cgroup.controllers"); statErr == nil {
+		if _, cErr := readFileNoFollow("/sys/fs/cgroup/cgroup.controllers"); cErr != nil {
+			t.Fatalf("readFileNoFollow(/sys/fs/cgroup/cgroup.controllers): %v", cErr)
+		}
+	}
+
+	plainDir := filepath.Join(t.TempDir(), "not-a-mountpoint")
+	if err := os.MkdirAll(plainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := loopdev.Freeze(plainDir); err == nil {
+		_ = loopdev.Thaw(plainDir)
+		t.Fatal("loopdev.Freeze succeeded on non-mountpoint directory")
+	}
+	if _, err := loopdev.Trim(plainDir, 0); err == nil {
+		t.Fatal("loopdev.Trim succeeded on non-mountpoint directory")
+	}
+	if err := loopdev.Thaw(plainDir); err != nil {
+		t.Fatalf("loopdev.Thaw on unmounted directory = %v; want nil", err)
+	}
+
+	mkfsBin, err := resolveTrustedBinary(cmdMkfsExt4)
+	if err != nil || filepath.Base(mkfsBin) != cmdMkfsExt4 {
+		t.Fatalf("resolveTrustedBinary(%s) = %q, %v; want basename %s", cmdMkfsExt4, mkfsBin, err, cmdMkfsExt4)
+	}
+
+	if os.Geteuid() != 0 {
+		return
+	}
+	// Verify atomic read-only bind mounts isolate stageDir from targets and
+	// reject writes on both the directory and the nested disk.img file mount.
+	base := t.TempDir()
+	stageDir := filepath.Join(base, "stage")
+	t1 := filepath.Join(base, "t1")
+	t2 := filepath.Join(base, "t2")
+	srcImg := filepath.Join(base, "src.img")
+	if err := os.WriteFile(srcImg, []byte("raw-ro-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureRawStageDir(stageDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{t1, t2} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := LinuxHost{}
+	for _, d := range []string{t1, t2} {
+		if err := host.BindMount(stageDir, d, true); err != nil {
+			t.Fatalf("BindMount(%s): %v", d, err)
+		}
+		dstImg := filepath.Join(d, ImageName)
+		t.Cleanup(func() {
+			_ = host.Unmount(dstImg)
+			_ = host.Unmount(d)
+		})
+		if err := host.BindMountFile(srcImg, dstImg, true); err != nil {
+			t.Fatalf("BindMountFile(%s): %v", dstImg, err)
+		}
+		if wErr := os.WriteFile(filepath.Join(d, "nope"), []byte("x"), 0o600); wErr == nil {
+			t.Fatalf("raw target dir %s was writable", d)
+		}
+		if f, wErr := os.OpenFile(dstImg, os.O_RDWR, 0); wErr == nil {
+			_ = f.Close()
+			t.Fatalf("raw target file %s was writable", dstImg)
+		}
+		if got, rErr := os.ReadFile(dstImg); rErr != nil || string(got) != "raw-ro-data" {
+			t.Fatalf("read %s = %q, %v", dstImg, got, rErr)
+		}
+	}
+	// Unmounting t1 must not affect t2 or leave a propagated mount on stageDir/disk.img.
+	if err := host.Unmount(filepath.Join(t1, ImageName)); err != nil {
+		t.Fatalf("unmount t1/disk.img: %v", err)
+	}
+	if err := host.Unmount(t1); err != nil {
+		t.Fatalf("unmount t1: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(t2, ImageName)); err != nil || string(got) != "raw-ro-data" {
+		t.Fatalf("t2/disk.img broken after t1 unmount: %q, %v", got, err)
+	}
+	if ms, err := host.MountState(filepath.Join(stageDir, ImageName)); err == nil && ms.Mounted {
+		t.Fatalf("stageDir/disk.img unexpectedly received propagated mount")
+	}
+}

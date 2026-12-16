@@ -141,6 +141,18 @@ func readFileNoFollow(path string) ([]byte, error) {
 	if st.Size > maxMetadataBytes {
 		return nil, fmt.Errorf("%s exceeds %d bytes (%d)", path, maxMetadataBytes, st.Size)
 	}
+	if st.Size == 0 {
+		// Virtual filesystems (kernfs/cgroup2fs/procfs) report st_size == 0 even
+		// when read(2) yields data (e.g. /sys/fs/cgroup/cgroup.controllers).
+		b, readErr := io.ReadAll(io.LimitReader(f, maxMetadataBytes+1))
+		if readErr != nil {
+			return nil, readErr
+		}
+		if int64(len(b)) > maxMetadataBytes {
+			return nil, fmt.Errorf("%s exceeds %d bytes", path, maxMetadataBytes)
+		}
+		return b, nil
+	}
 	buf := make([]byte, st.Size)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {

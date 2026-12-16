@@ -17,7 +17,6 @@ limitations under the License.
 package driver
 
 import (
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -73,7 +72,11 @@ func (ix *nameIndex) get(p Pool, now time.Time) (*poolNames, error) {
 	}
 	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
 	if pn != nil {
-		maps.Copy(next.sources, pn.sources)
+		for _, name := range names {
+			if src, ok := pn.sources[name]; ok {
+				next.sources[name] = src
+			}
+		}
 	}
 	ix.pools[p.Name] = next
 	return next, nil

@@ -257,12 +257,16 @@ func (n *NodeServer) scanInbox(p *agentPool) {
 				v.wake()
 			}
 		case strings.HasSuffix(name, inboxAttrsExt):
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if v := p.vols[strings.TrimSuffix(name, inboxAttrsExt)]; v != nil {
+			volName := strings.TrimSuffix(name, inboxAttrsExt)
+			full := filepath.Join(dir, name)
+			if v := p.vols[volName]; v != nil {
+				if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+					continue
+				}
 				v.attrsDirty.Store(true)
 				v.wake()
+			} else if fst, fErr := os.Lstat(full); fErr == nil && wall.Sub(fst.ModTime()) > time.Minute {
+				_ = os.Remove(full)
 			}
 		}
 	}

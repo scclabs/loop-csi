@@ -20,8 +20,15 @@ package driver
 
 // NewCryptManager returns a LUKS2 CryptManager backed by cryptsetup on Linux.
 func NewCryptManager() CryptManager {
+	return NewCryptManagerForDriver("")
+}
+
+// NewCryptManagerForDriver returns a LUKS2 CryptManager whose mapper names are
+// isolated per non-default CSI driver name.
+func NewCryptManagerForDriver(driverName string) CryptManager {
 	return cryptManager{
-		runner:    execCryptRunner{},
-		mapperDir: devMapperDir,
+		driverName: driverName,
+		runner:     execCryptRunner{},
+		mapperDir:  devMapperDir,
 	}
 }

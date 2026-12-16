@@ -40,16 +40,34 @@ type fstrimRange struct {
 	MinLen uint64
 }
 
-// Thaw unfreezes the filesystem mounted at mountpoint. A filesystem that is
-// not frozen is not an error: the node plugin calls Thaw defensively before
-// every unmount because a freeze helper killed with SIGKILL leaves the
-// filesystem frozen and an unmount of a frozen filesystem hangs.
-func Thaw(mountpoint string) error {
-	f, err := os.Open(mountpoint)
+func openMountRoot(mountpoint string) (*os.File, bool, error) {
+	f, err := os.OpenFile(mountpoint, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", mountpoint, err)
+		return nil, false, fmt.Errorf("open %s: %w", mountpoint, err)
+	}
+	var sx unix.Statx_t
+	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &sx); err == nil {
+		if sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 && sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+			return f, false, nil
+		}
+	}
+	return f, true, nil
+}
+
+// Thaw unfreezes the filesystem mounted at mountpoint. A filesystem that is
+// not frozen (or a directory that is no longer a mount point) is not an error:
+// the node plugin calls Thaw defensively before every unmount because a freeze
+// helper killed with SIGKILL leaves the filesystem frozen and an unmount of a
+// frozen filesystem hangs.
+func Thaw(mountpoint string) error {
+	f, isMount, err := openMountRoot(mountpoint)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = f.Close() }()
+	if !isMount {
+		return nil
+	}
 	err = unix.IoctlSetInt(int(f.Fd()), ioctlFITHAW, 0)
 	if err != nil && !errors.Is(err, unix.EINVAL) {
 		return fmt.Errorf("FITHAW %s: %w", mountpoint, err)
@@ -62,11 +80,14 @@ func Thaw(mountpoint string) error {
 // as trimmed. Backends without hole punching return an error the caller is
 // expected to log and ignore.
 func Trim(mountpoint string, minLen uint64) (uint64, error) {
-	f, err := os.Open(mountpoint)
+	f, isMount, err := openMountRoot(mountpoint)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", mountpoint, err)
+		return 0, err
 	}
 	defer func() { _ = f.Close() }()
+	if !isMount {
+		return 0, fmt.Errorf("FITRIM %s: not a mount point", mountpoint)
+	}
 	r := fstrimRange{Len: ^uint64(0), MinLen: minLen}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), ioctlFITRIM, uintptr(unsafe.Pointer(&r)))
 	if errno != 0 {
@@ -79,11 +100,14 @@ func Trim(mountpoint string, minLen uint64) (uint64, error) {
 // and pausing writes until Thaw is called). Used by the CSI node plugin during
 // live snapshot copies so workload pods never need CAP_SYS_ADMIN.
 func Freeze(mountpoint string) error {
-	f, err := os.Open(mountpoint)
+	f, isMount, err := openMountRoot(mountpoint)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", mountpoint, err)
+		return err
 	}
 	defer func() { _ = f.Close() }()
+	if !isMount {
+		return fmt.Errorf("FIFREEZE %s: not a mount point", mountpoint)
+	}
 	if err := unix.IoctlSetInt(int(f.Fd()), ioctlFIFREEZE, 0); err != nil {
 		return fmt.Errorf("FIFREEZE %s: %w", mountpoint, err)
 	}
