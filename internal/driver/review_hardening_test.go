@@ -504,3 +504,35 @@ func TestReviewMultiTargetPodUIDPruneOnUnpublish(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewExpandRejectsLimitBelowCurrentSize(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	created, err := e.ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "expand-limit-vol",
+		VolumeCapabilities: []*csi.VolumeCapability{rwCap},
+		CapacityRange:      &csi.CapacityRange{RequiredBytes: 2 * MinVolumeSize},
+		Parameters:         map[string]string{ParamPool: testPoolShared},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vid := created.GetVolume().GetVolumeId()
+
+	// LimitBytes < current size violates CSI CapacityRange contract -> OutOfRange.
+	_, err = e.ctrl.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+		VolumeId:      vid,
+		CapacityRange: &csi.CapacityRange{RequiredBytes: MinVolumeSize, LimitBytes: MinVolumeSize},
+	})
+	if status.Code(err) != codes.OutOfRange {
+		t.Fatalf("ControllerExpandVolume(limit < cur) = %v, want OutOfRange", err)
+	}
+	// LimitBytes == 0 with RequiredBytes <= current size remains idempotent OK.
+	resp, err := e.ctrl.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+		VolumeId:      vid,
+		CapacityRange: &csi.CapacityRange{RequiredBytes: MinVolumeSize},
+	})
+	if err != nil || resp.GetCapacityBytes() != 2*MinVolumeSize {
+		t.Fatalf("ControllerExpandVolume(no-op) = (%+v, %v), want %d", resp, err, 2*MinVolumeSize)
+	}
+}

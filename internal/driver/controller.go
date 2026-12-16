@@ -1163,6 +1163,9 @@ func (c *ControllerServer) ControllerExpandVolume(_ context.Context, req *csi.Co
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	if limit := req.GetCapacityRange().GetLimitBytes(); limit > 0 && cur.Size() > limit {
+		return nil, status.Errorf(codes.OutOfRange, "volume %s already has %d bytes, exceeding limit %d", id, cur.Size(), limit)
+	}
 	if vc := req.GetVolumeCapability(); vc != nil {
 		volMode, volFS := c.existingVolumeModeAndFS(pool, id.Name, img)
 		capRes, capErr := validateControllerCapabilities([]*csi.VolumeCapability{vc}, volFS, volMode)
