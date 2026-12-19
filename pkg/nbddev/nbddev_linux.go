@@ -894,6 +894,73 @@ func validNBDRange(from uint64, length uint32) bool {
 	return uint64(length) <= uint64(math.MaxInt64)-from
 }
 
+func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte, opErr error) {
+	fua := r.flags&nbdCmdFlagFUA != 0
+	switch r.cmd {
+	case nbdCmdRead:
+		if !validNBDRange(r.from, r.length) || r.length > maxNBDRequestBytes {
+			return nil, nil, unix.EINVAL
+		}
+		rbp, rdata = s.pool.get(int(r.length))
+		if s.coalescer != nil {
+			opErr = s.coalescer.read(rdata, int64(r.from))
+		} else {
+			opErr = preadFull(s.fileFD, rdata, int64(r.from))
+		}
+		return rbp, rdata, opErr
+	case nbdCmdWrite:
+		defer s.pool.put(r.bp)
+		if s.readOnly {
+			return nil, nil, unix.EROFS
+		}
+		if !validNBDRange(r.from, r.length) {
+			return nil, nil, unix.EINVAL
+		}
+		if s.coalescer != nil {
+			return nil, nil, s.coalescer.write(r.data, int64(r.from), fua)
+		}
+		if err := pwriteFull(s.fileFD, r.data, int64(r.from)); err != nil {
+			return nil, nil, err
+		}
+		if fua {
+			return nil, nil, unix.Fdatasync(s.fileFD)
+		}
+		return nil, nil, nil
+	case nbdCmdFlush:
+		if s.readOnly {
+			return nil, nil, nil
+		}
+		if s.coalescer != nil {
+			return nil, nil, s.coalescer.flush()
+		}
+		return nil, nil, unix.Fdatasync(s.fileFD)
+	case nbdCmdTrim:
+		if s.readOnly {
+			return nil, nil, unix.EROFS
+		}
+		if !validNBDRange(r.from, r.length) {
+			return nil, nil, unix.EINVAL
+		}
+		if s.coalescer != nil {
+			return nil, nil, s.coalescer.trim(int64(r.from), int64(r.length))
+		}
+		return nil, nil, rawIO.punchHole(int64(r.from), int64(r.length))
+	case nbdCmdWriteZeroes:
+		if s.readOnly {
+			return nil, nil, unix.EROFS
+		}
+		if !validNBDRange(r.from, r.length) {
+			return nil, nil, unix.EINVAL
+		}
+		if s.coalescer != nil {
+			return nil, nil, s.coalescer.writeZeroes(int64(r.from), int64(r.length), fua)
+		}
+		return nil, nil, rawIO.writeZeroes(int64(r.from), int64(r.length), fua)
+	default:
+		return nil, nil, unix.EINVAL
+	}
+}
+
 func (s *session) serveConn(sfd int) {
 	defer s.closeUserFD(sfd)
 
@@ -906,67 +973,7 @@ func (s *session) serveConn(sfd int) {
 			var repHdr [16]byte
 			binary.BigEndian.PutUint32(repHdr[0:4], nbdReplyMagic)
 			for r := range reqCh {
-				var opErr error
-				var rbp *[]byte
-				var rdata []byte
-				fua := r.flags&nbdCmdFlagFUA != 0
-				switch r.cmd {
-				case nbdCmdRead:
-					if !validNBDRange(r.from, r.length) || r.length > maxNBDRequestBytes {
-						opErr = unix.EINVAL
-					} else {
-						rbp, rdata = s.pool.get(int(r.length))
-						if s.coalescer != nil {
-							opErr = s.coalescer.read(rdata, int64(r.from))
-						} else {
-							opErr = preadFull(s.fileFD, rdata, int64(r.from))
-						}
-					}
-				case nbdCmdWrite:
-					if s.readOnly {
-						opErr = unix.EROFS
-					} else if !validNBDRange(r.from, r.length) {
-						opErr = unix.EINVAL
-					} else if s.coalescer != nil {
-						opErr = s.coalescer.write(r.data, int64(r.from), fua)
-					} else {
-						opErr = pwriteFull(s.fileFD, r.data, int64(r.from))
-						if opErr == nil && fua {
-							opErr = unix.Fdatasync(s.fileFD)
-						}
-					}
-					s.pool.put(r.bp)
-				case nbdCmdFlush:
-					if !s.readOnly {
-						if s.coalescer != nil {
-							opErr = s.coalescer.flush()
-						} else {
-							opErr = unix.Fdatasync(s.fileFD)
-						}
-					}
-				case nbdCmdTrim:
-					if s.readOnly {
-						opErr = unix.EROFS
-					} else if !validNBDRange(r.from, r.length) {
-						opErr = unix.EINVAL
-					} else if s.coalescer != nil {
-						opErr = s.coalescer.trim(int64(r.from), int64(r.length))
-					} else {
-						opErr = rawIO.punchHole(int64(r.from), int64(r.length))
-					}
-				case nbdCmdWriteZeroes:
-					if s.readOnly {
-						opErr = unix.EROFS
-					} else if !validNBDRange(r.from, r.length) {
-						opErr = unix.EINVAL
-					} else if s.coalescer != nil {
-						opErr = s.coalescer.writeZeroes(int64(r.from), int64(r.length), fua)
-					} else {
-						opErr = rawIO.writeZeroes(int64(r.from), int64(r.length), fua)
-					}
-				default:
-					opErr = unix.EINVAL
-				}
+				rbp, rdata, opErr := s.execReq(rawIO, r)
 
 				binary.BigEndian.PutUint32(repHdr[4:8], errnoToNBD(opErr))
 				binary.BigEndian.PutUint64(repHdr[8:16], r.handle)
