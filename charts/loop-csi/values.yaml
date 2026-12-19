@@ -84,7 +84,7 @@ volumeAttributesClass:
 #     allowLiveClone: false          # Allow PVC-to-PVC clone of a live RW volume via host-side freeze
 #     cloneStrategy: auto            # auto | reflink | copy
 #     encrypted: false               # LUKS2 encryption (requires nodePublishSecretName/Namespace)
-#     nodePublishSecretName: ""      # Secret containing LUKS2 passphrase (read by kubelet, never by controller)
+#     nodePublishSecretName: ""      # Secret with key "passphrase" or "encryptionKey" (read by kubelet, never by controller)
 #     nodePublishSecretNamespace: "" # Namespace of the node-publish secret
 #     iopsLimit: 0                   # Symmetric read/write IOPS cap via cgroup v2 io.max
 #     readIopsLimit: 0
@@ -228,7 +228,14 @@ node:
   # Netlink "nbd" family (enables dynamic unlimited /dev/nbdN allocation,
   # zero-downtime upgrade reconnect via NBD_ATTR_DEAD_CONN_TIMEOUT, and online
   # NBD resize). When false, NBD falls back to /dev/nbd0..15 ioctl mode.
+  # Note: hostNetwork binds the node liveness and metrics ports on the host;
+  # override node.healthPort / node.metricsPort if another hostNetwork CSI
+  # driver already uses 9808/9809, and raise node.resources.limits.memory
+  # (e.g. 512Mi-1Gi) when serving multiple concurrent NBD write streams.
   hostNetwork: false
+  # Optional node-only overrides (default to top-level healthPort / metrics.port).
+  healthPort: ""
+  metricsPort: ""
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:

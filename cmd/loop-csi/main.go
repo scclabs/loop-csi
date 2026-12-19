@@ -261,21 +261,36 @@ func newLogger(level string) (logr.Logger, func(), error) {
 	return zapr.NewLogger(zl), func() { _ = zl.Sync() }, nil
 }
 
+func validDriverName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 63 {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}
+
 func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
-	if cfg.driverName == "" || len(cfg.driverName) > 63 || strings.ContainsAny(cfg.driverName, "/\\\x00") {
+	if !validDriverName(cfg.driverName) {
 		return 0, fmt.Errorf("invalid --driver-name %q", cfg.driverName)
 	}
 	if len(cfg.pools) == 0 {
 		return 0, errors.New(poolRequiredMsg)
 	}
-	if node.LeaseInterval <= 0 {
-		return 0, fmt.Errorf("--lease-interval must be positive, got %s", node.LeaseInterval)
+	if cfg.mode == "controller" {
+		if node.LeaseTTL <= 0 {
+			return 0, fmt.Errorf("--lease-ttl must be positive, got %s", node.LeaseTTL)
+		}
+	} else {
+		if node.LeaseInterval <= 0 {
+			return 0, fmt.Errorf("--lease-interval must be positive, got %s", node.LeaseInterval)
+		}
+		if node.LeaseTTL <= node.LeaseInterval {
+			return 0, fmt.Errorf("--lease-ttl (%s) must be greater than --lease-interval (%s)",
+				node.LeaseTTL, node.LeaseInterval)
+		}
 	}
-	if node.LeaseTTL <= node.LeaseInterval {
-		return 0, fmt.Errorf("--lease-ttl (%s) must be greater than --lease-interval (%s)", node.LeaseTTL, node.LeaseInterval)
-	}
-	if cfg.freezeTimeout <= 0 {
-		return 0, fmt.Errorf("--freeze-timeout must be positive, got %s", cfg.freezeTimeout)
+	if cfg.freezeTimeout <= 0 || cfg.freezeTimeout > driver.MaxFreezeTimeout {
+		return 0, fmt.Errorf("--freeze-timeout must be positive and at most %s, got %s",
+			driver.MaxFreezeTimeout, cfg.freezeTimeout)
 	}
 	if cfg.freezeWait <= 0 {
 		return 0, fmt.Errorf("--freeze-wait must be positive, got %s", cfg.freezeWait)

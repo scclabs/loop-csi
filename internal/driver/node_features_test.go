@@ -237,11 +237,15 @@ func (c *fakeCrypt) Format(_ context.Context, devPath string, passphrase []byte)
 	return nil
 }
 
-func (c *fakeCrypt) Open(_ context.Context, devPath, mapperName string, passphrase []byte) (string, error) {
+func (c *fakeCrypt) Open(_ context.Context, devPath, mapperName string, passphrase []byte, readOnly bool) (string, error) {
 	if len(passphrase) == 0 {
 		return "", errors.New("passphrase empty")
 	}
-	c.record("open " + devPath + " " + mapperName)
+	if readOnly {
+		c.record("open-ro " + devPath + " " + mapperName)
+	} else {
+		c.record("open " + devPath + " " + mapperName)
+	}
 	c.mu.Lock()
 	if c.openErr != nil {
 		err := c.openErr

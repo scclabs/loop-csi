@@ -18,6 +18,7 @@ package nbddev
 
 import (
 	"bytes"
+	"errors"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -66,13 +67,16 @@ func TestAllocAligned(t *testing.T) {
 }
 
 type memBlockIO struct {
-	mu          sync.RWMutex
-	data        []byte
-	writeCalls  atomic.Int64
-	writeSizes  []int
-	syncCalls   atomic.Int64
-	trimCalls   atomic.Int64
-	writeSizeMu sync.Mutex
+	mu             sync.RWMutex
+	data           []byte
+	writeCalls     atomic.Int64
+	writeSizes     []int
+	syncCalls      atomic.Int64
+	trimCalls      atomic.Int64
+	zeroCalls      atomic.Int64
+	zeroFUACalls   atomic.Int64
+	writeSizeMu    sync.Mutex
+	failNextPwrite atomic.Pointer[error]
 }
 
 func newMemBlockIO(size int) *memBlockIO {
@@ -87,6 +91,9 @@ func (m *memBlockIO) pread(dst []byte, off int64) error {
 }
 
 func (m *memBlockIO) pwrite(src []byte, off int64) error {
+	if ep := m.failNextPwrite.Swap(nil); ep != nil {
+		return *ep
+	}
 	m.mu.Lock()
 	copy(m.data[off:off+int64(len(src))], src)
 	m.mu.Unlock()
@@ -107,6 +114,18 @@ func (m *memBlockIO) punchHole(off, length int64) error {
 	clear(m.data[off : off+length])
 	m.mu.Unlock()
 	m.trimCalls.Add(1)
+	return nil
+}
+
+func (m *memBlockIO) writeZeroes(off, length int64, fua bool) error {
+	m.mu.Lock()
+	clear(m.data[off : off+length])
+	m.mu.Unlock()
+	m.zeroCalls.Add(1)
+	if fua {
+		m.zeroFUACalls.Add(1)
+		m.syncCalls.Add(1)
+	}
 	return nil
 }
 
@@ -275,5 +294,69 @@ func TestWriteCoalescerConcurrentStress(t *testing.T) {
 	}
 	if c.activeCount.Load() != 0 {
 		t.Fatalf("expected activeCount=0 after flush, got %d", c.activeCount.Load())
+	}
+}
+
+func TestWriteCoalescerLatchesAsyncWritebackError(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	injected := errors.New("simulated ENOSPC")
+	mem.failNextPwrite.Store(&injected)
+
+	// Buffer a partial write; write() succeeds immediately, then bgFlushLoop
+	// fails when flushing it after coalesceIdleExpire.
+	payload := bytes.Repeat([]byte{0xEE}, 128<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for c.activeCount.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.activeCount.Load() != 0 {
+		t.Fatal("expected idle flush to attempt writeback")
+	}
+
+	// flush() MUST report the latched background writeback error instead of
+	// falsely succeeding via fdatasync().
+	err := c.flush()
+	if !errors.Is(err, injected) {
+		t.Fatalf("flush() error = %v, want %v", err, injected)
+	}
+	// Once reported, a subsequent flush with no new failures succeeds.
+	if err := c.flush(); err != nil {
+		t.Fatalf("second flush() = %v, want nil", err)
+	}
+}
+
+func TestWriteCoalescerWriteZeroesEvictsAndHonorsFUA(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	payload := bytes.Repeat([]byte{0xAA}, 256<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.writeZeroes(0, 128<<10, true); err != nil {
+		t.Fatalf("writeZeroes: %v", err)
+	}
+	if mem.zeroCalls.Load() != 1 || mem.zeroFUACalls.Load() != 1 {
+		t.Fatalf("zeroCalls=%d zeroFUACalls=%d want 1,1", mem.zeroCalls.Load(), mem.zeroFUACalls.Load())
+	}
+	got := make([]byte, 256<<10)
+	if err := c.read(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:128<<10], make([]byte, 128<<10)) {
+		t.Fatal("zeroed range not zero")
+	}
+	if !bytes.Equal(got[128<<10:], bytes.Repeat([]byte{0xAA}, 128<<10)) {
+		t.Fatal("unzeroed tail corrupted")
 	}
 }

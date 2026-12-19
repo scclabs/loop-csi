@@ -38,9 +38,11 @@ LOOP_CSI_E2E_NBD=1 go test -v -run TestE2ENBD ./pkg/nbddev
 # 3. 百万卷控制面与节点规模微基准
 go test -run=^$ -bench='Benchmark(VolLock|ValidateAndParseIDs|ParseMountInfo|ReadSuperblock|SparseCopy|NodePublishStatsUnpublish|ControllerCreateDelete|Scale)' -benchmem ./internal/driver
 
-# 4. 真实双节点集群端到端验证与同节点性能基准
-bash hack/loop-csi-cluster-verify.sh
-bash hack/loop-csi-bench.sh
+# 4. 真实双节点集群端到端验证与同节点性能基准（按实际集群节点与镜像设置环境变量）
+IMAGE=ghcr.io/scclabs/loop-csi:<tag> NODE_A=<node1> NODE_B=<node2> POOL_DIR=<shared-path> \
+  bash hack/loop-csi-cluster-verify.sh
+IMAGE=ghcr.io/scclabs/loop-csi:<tag> NODE=<node1> NATIVE_SC=<native-sc> POOL_DIR=<shared-path> \
+  bash hack/loop-csi-bench.sh
 ```
 
 ---
@@ -138,7 +140,7 @@ bash hack/loop-csi-bench.sh
 
 | 验证层级 | 测试套件 / 命令 | 实测结果 | 覆盖范围与说明 |
 | :--- | :--- | :--- | :--- |
-| **单元测试与模糊测试** | `make test`（`go test -race -count=1 ./...`） | **4/4 包全通过（0 警告 / `golangci-lint` 0 issues）** | 模拟宿主机、Loop 与 NBD 设备测试三层隔离、幂等性、插件重启与 NBD 重连、读写冲突、拓扑/容量、QoS、LUKS2、指标、分片布局与游标分页、节点租约/信箱、GC 选主、模板镜像、ext4 进程内 UUID/MMP 重写、4 MiB 写合并器并发竞态；模糊测试：`FuzzParseVolumeID`、`FuzzParseMountInfo`、`FuzzReadFSUUID`、`FuzzBuildResizedDMTable` |
+| **单元测试与模糊测试** | `make test`（`go test -race ./...`） | **4/4 包全通过（0 警告 / `golangci-lint` 0 issues）** | 模拟宿主机、Loop 与 NBD 设备测试三层隔离、幂等性、插件重启与 NBD 重连、读写冲突、拓扑/容量、QoS、LUKS2、指标、分片布局与游标分页、节点租约/信箱、GC 选主、模板镜像、ext4 进程内 UUID/MMP 重写、4 MiB 写合并器并发竞态；模糊测试：`FuzzParseVolumeID`、`FuzzParseMountInfo`、`FuzzReadFSUUID`、`FuzzBuildResizedDMTable` |
 | **Linux 内核 Loop E2E** | `make test-e2e-linux` | **全通过** | 特权容器真实 Linux loop 设备、`ext4`/`xfs`、`metadata_csum_seed`+MMP、`FIFREEZE`/`FITRIM`、OFD 锁、Raw Block（`KeepBound`）、LUKS2（`cryptsetup`+`dmsetup` 扩容）、挂载选项白名单、在线快照 UUID 重置（`e2fsck -fn` 校验 & XFS `uuid.pending`）、模板卷唯一 UUID、事件驱动挂载表缓存、`openat2` 符号链接拦截与 `inspect --clean-temp` |
 | **Linux 内核 NBD E2E** | `LOOP_CSI_E2E_NBD=1 go test -v -run TestE2ENBD ./pkg/nbddev` | **PASS（6.93s，真机 GPFS + Linux 5.15）** | 真实 Generic Netlink `AttachFile`（`O_DIRECT` + 4 MiB 合并器）→ `ext4` 挂载读写 → 在线 `Resize` + `resize2fs`（不中断 socket）→ `Close()` 暂停与新 `Manager.Reconnect()` 无损重连 → SHA-256 校验与干净 `Detach` |
 | **K8s NBD 生命周期 E2E** | `bz1-dev1` 隔离驱动实例（`perf.loop.csi.scclabs.dev` + GPFS） | **全通过（0 重启、0 数据误差）** | ① **FS + Raw Block 在线扩容**（`2Gi → 3Gi`，扩容后写入与 SHA-256 全匹配）；② **持续写入下强删节点插件 Pod**，新 Pod 在 3–4 ms 内无损重连 `/dev/nbd0` 与 `/dev/nbd1`，30/30 写入零错误；③ **卸载 `FITRIM` 回收**将 `disk.img` GPFS 实际占用从 `184 MiB` 回收至 `56 MiB`，`/dev/nbd*` 全部释放 |

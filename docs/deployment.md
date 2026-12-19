@@ -133,7 +133,7 @@ metrics:
 | `volumeLifecycleModes` | `[Persistent]` | `CSIDriver.spec.volumeLifecycleModes`；默认仅启用 PVC 持久卷（防非特权 Pod 绕过 `ResourceQuota`），如需内联临时卷可设为 `[Persistent, Ephemeral]` |
 | `maxEphemeralVolumeSize` | `"10Gi"` | 节点 `--max-ephemeral-volume-size`；开启 `Ephemeral` 时单卷允许的最大内联临时卷容量 |
 | `enableTopology` | `true` | 传入 `--enable-topology`；声明 `VOLUME_ACCESSIBILITY_CONSTRAINTS` 与 `<driverName>/pool-<pool>` 拓扑 |
-| `volumeAttributesClass.enabled` | `false` | 向 `csi-resizer` 传入 `--feature-gates=VolumeAttributesClass=true`（默认 `false` 兼容广泛集群版本） |
+| `volumeAttributesClass.enabled` | `false` | 向 `csi-resizer` 传入 `--feature-gates=VolumeAttributesClass=true`（仅作用于建卷后的在线属性修改，支持 9 个可变参数：`trimOnUnmount`、`trimMinLength`、`trimInterval`、`iopsLimit`、`readIopsLimit`、`writeIopsLimit`、`bpsLimit`、`readBpsLimit`、`writeBpsLimit`） |
 | `poolReservePercent` | `0` | 控制器与节点 `--pool-reserve-percent`；从上报可用容量扣除的预留百分比，同时作为建卷/扩容/临时卷水位保护 |
 | `overprovisionRatio` | `1.0` | 控制器 `--overprovision-ratio`；向调度器与容量追踪上报的容量超售系数 |
 
@@ -148,7 +148,7 @@ metrics:
 | `allowBlockMode` | `false` | 在 `volumeMode: filesystem` 类上是否允许同时供应 `spec.volumeMode: Block` 的 PVC |
 | `ioBackend` | `loop` | 块设备数据面后端：`loop`（内核 loop）、`nbd`（多连接用户态 NBD + `O_DIRECT` + GPFS 4 MiB 写合并器）或 `auto`（GPFS 自动选 `nbd`，其余用 `loop`） |
 | `directIO` | `required` | `required \| preferred \| "off"`（GPFS 上 `ioBackend: loop` 会拦截 `required` 防崩溃；`ioBackend: nbd` 可安全启用 `required`） |
-| `readOnlyMode` | `mount` | `mount`（`ro,noload,noatime` 挂载）或 `raw`（`F_RDLCK` 下经私有隔离目录单文件只读 bind-mount `disk.img`） |
+| `readOnlyMode` | `mount` | `mount`（`ext4`: `ro,noload,noatime`；`xfs`: `ro,norecovery,nouuid,noatime`）或 `raw`（`F_RDLCK` 下经私有隔离目录单文件只读 bind-mount `disk.img`） |
 | `trimOnUnmount` | `true` | 卸载前执行分批 `FITRIM` 打洞返还底层空闲块 |
 | `trimMinLength` | `"1048576"` | 传递给 `FITRIM` 的最小连续空闲块长度（字节） |
 | `trimInterval` | `""` | 后台周期性 `FITRIM` 间隔（非零时至少 `1m`，如 `6h`；为空或 `0` 关闭） |
@@ -158,7 +158,7 @@ metrics:
 | `allowLiveClone` | `false` | 允许经控制器协调 `FIFREEZE`/`FITHAW` 对正在读写挂载的卷执行 PVC 克隆 |
 | `cloneStrategy` | `auto` | 克隆拷贝策略：`auto`、`reflink` 或 `copy` |
 | `encrypted` | `false` | 通过 `cryptsetup` 将 `disk.img` 格式化并解锁为 LUKS2 加密卷 |
-| `nodePublishSecretName` / `Namespace` | `""` | 渲染为 `csi.storage.k8s.io/node-publish-secret-*`，由 kubelet 直接向节点下发 LUKS2 口令 |
+| `nodePublishSecretName` / `Namespace` | `""` | 渲染为 `csi.storage.k8s.io/node-publish-secret-*`，由 kubelet 直接向节点下发 LUKS2 口令（Secret 须包含 `passphrase` 或 `encryptionKey` 键） |
 | `iopsLimit` / `readIopsLimit` / `writeIopsLimit` | `0` | cgroup v2 `io.max` IOPS 上限（未单独覆盖时 `iopsLimit` 同时作用于读写） |
 | `bpsLimit` / `readBpsLimit` / `writeBpsLimit` | `"0"` | cgroup v2 `io.max` 带宽上限（支持纯数字字节或 `K`/`M`/`G`/`Ki`/`Mi`/`Gi` 后缀） |
 | `reclaimPolicy` / `isDefaultClass` | `Delete` / `false` | Kubernetes StorageClass 回收策略与默认类标记 |
@@ -182,7 +182,8 @@ metrics:
 | `controller.replicas` | `2` | 控制器 Deployment 副本数（`> 1` 默认 `RollingUpdate`，`1` 默认 `Recreate`） |
 | `controller.strategy` / `controller.affinity` | `{}` | 可选策略与亲和性覆盖（`affinity` 为空时默认按 `kubernetes.io/hostname` 软性 `podAntiAffinity`） |
 | `controller.pdb` | `{enabled: true, minAvailable: 1}` | 当 `enabled` 且 `controller.replicas > 1` 时渲染 `PodDisruptionBudget` |
-| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式 |
+| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；多卷 NBD 并发写场景建议提高 `node.resources.limits.memory`（如 `512Mi`–`1Gi`） |
+| `node.healthPort` / `node.metricsPort` | `""`（继承顶层） | 节点 DaemonSet 独立的健康检查与指标端口覆盖，避免 `node.hostNetwork: true` 下与宿主机 9808/9809 端口冲突 |
 | `node.updateStrategy` / `node.affinity` | `RollingUpdate (maxUnavailable: 1)` / `{}` | 节点 DaemonSet 更新策略与可选亲和性 |
 | `sidecars.resources.defaults` / `<container>` | `{requests: {cpu: 10m, memory: 32Mi}}` | 所有 CSI sidecar 默认资源配额，支持按容器名深度合并覆盖（`csi-provisioner`、`csi-resizer`、`csi-snapshotter`、`liveness-probe`、`node-driver-registrar`） |
 | `leaseInterval` / `leaseTTL` | `10s` / `45s` | 节点聚合租约续期间隔（每节点每池一次小写入）与失效判定 TTL |
@@ -231,11 +232,11 @@ volumes:
 ### 4.2 日常巡检与维护（`loop-csi inspect`）
 
 ```bash
-# 查看存储池容量、卷/快照/临时卷列表、锁与节点租约健康状态（支持 JSON 输出）
+# 查看存储池容量、卷列表、OFD 锁与节点租约健康状态（支持 --json、--lease-ttl、--allow-unshared-pools）
 kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
   loop-csi inspect --pool gpfs=/fs1/loop-csi --json
 
-# 全量扫描并清理所有遗留孤儿临时文件
+# 深度扫描卷/快照/临时卷目录并清理超过 --min-age（默认 1h）的孤儿临时文件
 kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
   loop-csi inspect --pool gpfs=/fs1/loop-csi --clean-temp
 ```
@@ -302,3 +303,7 @@ kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
 | `controller.sidecarResources.*` / `sidecarResources.*` | `sidecars.resources.defaults` 与 `sidecars.resources.<container-name>` |
 | `maxVolumesPerNode: 128`（旧默认值） | 默认改为 `0`（不限制）；如需限制请显式设置 |
 | 文档旧标 `reservedBlocksPercentage` 默认为 `5` | 实际默认为 `0` |
+
+> **Kubernetes 不可变字段升级提示**：
+> * `CSIDriver.spec.volumeLifecycleModes` 在 Kubernetes 中为不可变字段。若旧版发布已安装 `[Persistent, Ephemeral]`，直接 `helm upgrade` 到新默认值 `[Persistent]` 会因字段不可变失败；请保持 `volumeLifecycleModes: [Persistent, Ephemeral]` 或在业务窗口先删除旧 `CSIDriver` 对象再升级。
+> * `StorageClass.parameters` 同样不可变：为既有集群切换 `ioBackend: nbd` 或修改其他存储类参数时，应新增独立的 StorageClass 名称而非原地修改已有类。

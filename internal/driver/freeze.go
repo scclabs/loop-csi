@@ -44,6 +44,10 @@ const (
 	// DefaultFreezeTimeout bounds how long a node will keep a filesystem frozen
 	// even if the controller crashes mid-snapshot.
 	DefaultFreezeTimeout = 30 * time.Second
+	// MaxFreezeTimeout is the upper bound enforced by both controller CLI
+	// validation and node freeze watchers so a misconfigured controller cannot
+	// freeze a host filesystem indefinitely or mismatch the node safety timer.
+	MaxFreezeTimeout = 5 * time.Minute
 	// DefaultFreezeWait bounds how long CreateSnapshot waits for the node
 	// holding the volume to acknowledge a freeze request.
 	DefaultFreezeWait = 5 * time.Second
@@ -84,7 +88,7 @@ func freezeLockPath(volDir string) string { return filepath.Join(volDir, freezeL
 // <volDir>/.freeze.lock.
 func acquireFreezeLock(ctx context.Context, volDir string) (*os.File, error) {
 	lockPath := freezeLockPath(volDir)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open freeze lock %s: %w", lockPath, err)
 	}
@@ -355,14 +359,16 @@ func waitForThawAck(ctx context.Context, ackPath string) {
 }
 
 // freezeWatcher tracks one active freeze handled by the node heartbeat loop.
-// State is guarded by opMu (serializing Freeze/Thaw syscalls and request/ack
-// file removals across pollFreeze, forceThawTimeout, and thawActive) and mu
-// (guarding id for non-blocking isFrozen checks).
+// State is guarded by opMu (serializing local kernel Freeze/Thaw ioctls and
+// state transitions across pollFreeze, forceThawTimeout, and thawActive; NEVER
+// held across shared-filesystem I/O so stalled storage cannot deadlock the
+// local safety-timer thaw) and mu (guarding id for non-blocking isFrozen).
 type freezeWatcher struct {
 	opMu       sync.Mutex
 	mu         sync.Mutex
 	id         string
 	stopped    bool
+	disabled   bool
 	frozenAt   time.Time
 	maxHold    time.Duration
 	lastSeenID string
@@ -376,7 +382,6 @@ type freezeWatcher struct {
 	activePath string
 	ackPath    string
 	thawTimer  *time.Timer
-	buf        [512]byte
 }
 
 func (w *freezeWatcher) isFrozen() bool {
@@ -386,25 +391,33 @@ func (w *freezeWatcher) isFrozen() bool {
 	return frozen
 }
 
-func (w *freezeWatcher) legacyActive(now time.Time) bool {
-	return w.reqPath != "" && (w.legacyUntil.IsZero() || now.Before(w.legacyUntil))
+func (w *freezeWatcher) isFrozenID(id string) bool {
+	w.mu.Lock()
+	match := !w.stopped && w.id == id
+	w.mu.Unlock()
+	return match
 }
 
-// readRequest returns the pending request and the file it came from.
-func (w *freezeWatcher) readRequest(activeID, activePath string) (*freezeRequest, string, error) {
+func (w *freezeWatcher) legacyActive(now time.Time) bool {
+	return !w.disabled && w.reqPath != "" && (w.legacyUntil.IsZero() || now.Before(w.legacyUntil))
+}
+
+// readFreezeRequest reads the pending request without holding any watcher lock.
+func readFreezeRequest(activeID, activePath, inboxPath, reqPath string, legacyActive bool) (*freezeRequest, string, error) {
+	var buf [512]byte
 	if activeID != "" {
-		req, err := readFreezeReqBuf(activePath, w.buf[:])
+		req, err := readFreezeReqBuf(activePath, buf[:])
 		return req, activePath, err
 	}
-	if w.inboxPath != "" {
-		req, err := readFreezeReqBuf(w.inboxPath, w.buf[:])
+	if inboxPath != "" {
+		req, err := readFreezeReqBuf(inboxPath, buf[:])
 		if err != nil || req != nil {
-			return req, w.inboxPath, err
+			return req, inboxPath, err
 		}
 	}
-	if w.legacyActive(time.Now()) {
-		req, err := readFreezeReqBuf(w.reqPath, w.buf[:])
-		return req, w.reqPath, err
+	if legacyActive && reqPath != "" {
+		req, err := readFreezeReqBuf(reqPath, buf[:])
+		return req, reqPath, err
 	}
 	return nil, "", nil
 }
@@ -413,11 +426,10 @@ func (w *freezeWatcher) readRequest(activeID, activePath string) (*freezeRequest
 // timer if the freeze has not been thawed before maxHold elapses.
 func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID string) {
 	w.opMu.Lock()
-	defer w.opMu.Unlock()
-
 	w.mu.Lock()
 	if w.stopped || w.id != freezeID {
 		w.mu.Unlock()
+		w.opMu.Unlock()
 		return
 	}
 	reqPath := w.activePath
@@ -430,6 +442,8 @@ func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID 
 	if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
 		n.Log.Error(thawErr, "Failed to thaw volume on safety timer", "volumeID", v.VolumeID, "freezeID", freezeID)
 	}
+	w.opMu.Unlock()
+
 	if reqPath != "" {
 		_ = os.Remove(reqPath)
 	}
@@ -441,13 +455,14 @@ func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID 
 // pollFreeze runs on each freeze-poll tick of a read-write volume's heartbeat
 // goroutine. It freezes v.Mount when a new freeze.req appears and always thaws
 // once the request disappears, changes ID, or reaches its safety timeout.
+// Shared-filesystem I/O always runs outside w.opMu so stalled storage cannot
+// block forceThawTimeout or thawActive.
 func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 	w.opMu.Lock()
-	defer w.opMu.Unlock()
-
 	w.mu.Lock()
-	if w.stopped {
+	if w.stopped || w.disabled {
 		w.mu.Unlock()
+		w.opMu.Unlock()
 		return
 	}
 	if w.reqPath == "" && w.inboxPath == "" {
@@ -458,12 +473,17 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 	ackPath := w.ackPath
 	activeID := w.id
 	activePath := w.activePath
+	inboxPath := w.inboxPath
+	reqPathCfg := w.reqPath
+	legacyNow := w.legacyActive(time.Now())
 	timedOut := activeID != "" && time.Since(w.frozenAt) >= w.maxHold
+	var timedOutPath string
 	if timedOut {
 		if w.thawTimer != nil {
 			w.thawTimer.Stop()
 			w.thawTimer = nil
 		}
+		timedOutPath = w.activePath
 		w.id = ""
 		w.activePath = ""
 	}
@@ -475,56 +495,82 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 		if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
 			n.Log.Error(thawErr, "Failed to thaw volume after freeze timeout", "volumeID", v.VolumeID, "freezeID", activeID)
 		}
-		if activePath != "" {
-			_ = os.Remove(activePath)
-		}
-		_ = os.Remove(ackPath)
 		activeID = ""
 		activePath = ""
 	}
+	w.opMu.Unlock()
 
-	req, reqPath, err := w.readRequest(activeID, activePath)
+	if timedOut {
+		if timedOutPath != "" {
+			_ = os.Remove(timedOutPath)
+		}
+		_ = os.Remove(ackPath)
+	}
+
+	req, reqPath, err := readFreezeRequest(activeID, activePath, inboxPath, reqPathCfg, legacyNow)
 	if err != nil {
 		return
 	}
 
 	if activeID != "" {
-		// Currently frozen: thaw as soon as request is cleared or replaced.
-		if req == nil || req.ID != activeID {
-			w.mu.Lock()
-			stillActive := w.id == activeID
-			if stillActive {
-				if w.thawTimer != nil {
-					w.thawTimer.Stop()
-					w.thawTimer = nil
-				}
-				w.id = ""
-				w.activePath = ""
-			}
-			w.mu.Unlock()
-			if stillActive {
-				if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
-					n.Log.Error(thawErr, "Failed to thaw volume after snapshot", "volumeID", v.VolumeID, "freezeID", activeID)
-				}
-				_ = os.Remove(ackPath)
-			}
-		} else {
+		if req != nil && req.ID == activeID {
 			return
 		}
+		n.thawIfActive(v, w, activeID, ackPath)
 	}
 
-	if req == nil || req.ID == w.lastSeenID {
+	if req == nil {
+		return
+	}
+	n.applyFreezeRequest(v, w, req, reqPath, ackPath)
+}
+
+func (n *NodeServer) thawIfActive(v *nodeVolume, w *freezeWatcher, activeID, ackPath string) {
+	w.opMu.Lock()
+	w.mu.Lock()
+	stillActive := !w.stopped && w.id == activeID
+	if stillActive {
+		if w.thawTimer != nil {
+			w.thawTimer.Stop()
+			w.thawTimer = nil
+		}
+		w.id = ""
+		w.activePath = ""
+	}
+	w.mu.Unlock()
+	if stillActive {
+		if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
+			n.Log.Error(thawErr, "Failed to thaw volume after snapshot", "volumeID", v.VolumeID, "freezeID", activeID)
+		}
+	}
+	w.opMu.Unlock()
+	if stillActive {
+		_ = os.Remove(ackPath)
+	}
+}
+
+func (n *NodeServer) applyFreezeRequest(v *nodeVolume, w *freezeWatcher, req *freezeRequest, reqPath, ackPath string) {
+	w.opMu.Lock()
+	w.mu.Lock()
+	if w.stopped || w.id != "" || req.ID == w.lastSeenID {
+		w.mu.Unlock()
+		w.opMu.Unlock()
 		return
 	}
 	w.lastSeenID = req.ID
+	w.mu.Unlock()
 
 	maxHold := time.Duration(req.DurationMs) * time.Millisecond
-	if maxHold <= 0 || maxHold > 5*time.Minute {
+	switch {
+	case maxHold <= 0:
 		maxHold = DefaultFreezeTimeout
+	case maxHold > MaxFreezeTimeout:
+		maxHold = MaxFreezeTimeout
 	}
 
 	ack := freezeAck{ID: req.ID, Node: n.NodeID}
-	if freezeErr := n.Host.Freeze(v.Mount); freezeErr != nil {
+	freezeErr := n.Host.Freeze(v.Mount)
+	if freezeErr != nil {
 		// EBUSY means another agent already holds FIFREEZE; it may thaw at
 		// any moment, so report failure instead of borrowing its freeze.
 		ack.Error = freezeErr.Error()
@@ -547,6 +593,11 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 		})
 		w.mu.Unlock()
 	}
+	w.opMu.Unlock()
+
+	if freezeErr == nil && !w.isFrozenID(req.ID) {
+		return
+	}
 	if b, mErr := json.Marshal(ack); mErr == nil {
 		_ = writeFileAtomic(ackPath, b)
 	}
@@ -556,11 +607,11 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 // the heartbeat stops (e.g. during volume unpublish).
 func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
 	w.opMu.Lock()
-	defer w.opMu.Unlock()
-
 	w.mu.Lock()
 	w.stopped = true
 	activeID := w.id
+	activePath := w.activePath
+	inboxPath := w.inboxPath
 	if w.thawTimer != nil {
 		w.thawTimer.Stop()
 		w.thawTimer = nil
@@ -570,14 +621,21 @@ func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
 	w.activePath = ""
 	w.mu.Unlock()
 
+	if activeID != "" {
+		if err := n.Host.Thaw(v.Mount); err != nil {
+			n.Log.Error(err, "Failed to thaw volume on shutdown", "volumeID", v.VolumeID, "freezeID", activeID)
+		}
+	}
+	w.opMu.Unlock()
+
 	if activeID == "" {
 		return
-	}
-	if err := n.Host.Thaw(v.Mount); err != nil {
-		n.Log.Error(err, "Failed to thaw volume on shutdown", "volumeID", v.VolumeID, "freezeID", activeID)
 	}
 	if ackPath == "" {
 		ackPath = freezeAckPath(filepath.Dir(v.Lease))
 	}
 	_ = os.Remove(ackPath)
+	if activePath != "" && activePath == inboxPath {
+		_ = os.Remove(activePath)
+	}
 }

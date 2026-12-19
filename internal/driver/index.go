@@ -43,15 +43,18 @@ type nameIndex struct {
 }
 
 type indexRefresh struct {
-	done chan struct{}
-	pn   *poolNames
-	err  error
+	done    chan struct{}
+	pn      *poolNames
+	err     error
+	added   map[string]struct{}
+	removed map[string]struct{}
 }
 
 type poolNames struct {
 	names  []string // sorted, unique
 	loaded time.Time
-	// sources caches the immutable source volume of file snapshots.
+	// sources caches the source volume of file snapshots for the current TTL
+	// window (cleared on refresh so HA name reuse never poisons the cache).
 	sources map[string]string
 }
 
@@ -69,19 +72,23 @@ func newNameIndex(kind string, ttl time.Duration) *nameIndex {
 
 // ensureFresh ensures the pool's entry is loaded and within TTL without
 // holding ix.mu across remote filesystem enumeration (singleflight per pool).
-func (ix *nameIndex) ensureFresh(p Pool, now time.Time) (*poolNames, error) {
+func (ix *nameIndex) ensureFresh(p Pool, now time.Time) error {
 	ix.mu.Lock()
 	pn := ix.pools[p.Name]
 	if pn != nil && now.Sub(pn.loaded) < ix.ttl {
 		ix.mu.Unlock()
-		return pn, nil
+		return nil
 	}
 	if call := ix.inflight[p.Name]; call != nil {
 		ix.mu.Unlock()
 		<-call.done
-		return call.pn, call.err
+		return call.err
 	}
-	call := &indexRefresh{done: make(chan struct{})}
+	call := &indexRefresh{
+		done:    make(chan struct{}),
+		added:   make(map[string]struct{}),
+		removed: make(map[string]struct{}),
+	}
 	ix.inflight[p.Name] = call
 	ix.mu.Unlock()
 
@@ -93,31 +100,40 @@ func (ix *nameIndex) ensureFresh(p Pool, now time.Time) (*poolNames, error) {
 		call.err = err
 		close(call.done)
 		ix.mu.Unlock()
-		return nil, err
+		return err
 	}
 	names := make([]string, len(entries))
 	for i, e := range entries {
 		names[i] = e.Name
 	}
-	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
-	if prev := ix.pools[p.Name]; prev != nil {
-		for _, name := range names {
-			if src, ok := prev.sources[name]; ok {
-				next.sources[name] = src
-			}
+	// Replay any add/remove mutations recorded on this replica while
+	// enumerateLayout was scanning the pool unlocked.
+	for name := range call.removed {
+		if i, found := slices.BinarySearch(names, name); found {
+			names = slices.Delete(names, i, i+1)
 		}
 	}
+	for name := range call.added {
+		if i, found := slices.BinarySearch(names, name); !found {
+			names = slices.Insert(names, i, name)
+		}
+	}
+	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
 	ix.pools[p.Name] = next
 	call.pn = next
 	close(call.done)
 	ix.mu.Unlock()
-	return next, nil
+	return nil
 }
 
 // add records name after this replica created it.
 func (ix *nameIndex) add(pool, name string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if call := ix.inflight[pool]; call != nil {
+		call.added[name] = struct{}{}
+		delete(call.removed, name)
+	}
 	pn := ix.pools[pool]
 	if pn == nil {
 		return // loaded on first List
@@ -131,6 +147,10 @@ func (ix *nameIndex) add(pool, name string) {
 func (ix *nameIndex) remove(pool, name string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if call := ix.inflight[pool]; call != nil {
+		call.removed[name] = struct{}{}
+		delete(call.added, name)
+	}
 	pn := ix.pools[pool]
 	if pn == nil {
 		return
@@ -155,6 +175,8 @@ type idPrefixFunc func(pool string) string
 // ID order, plus whether more objects follow. pools must be ordered by
 // prefix(pool) so that concatenating the per-pool slices is globally sorted:
 // pool names contain no '/', so no pool prefix is a prefix of another.
+// When keep is non-nil, candidates are snapshotted under ix.mu and keep runs
+// unlocked so remote filesystem metadata reads never block concurrent writes.
 func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit int, now time.Time, keep func(Pool, string) bool) ([]pageRef, bool, error) {
 	var out []pageRef
 	for _, p := range pools {
@@ -162,7 +184,7 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 		if token != "" && !strings.HasPrefix(token, pfx) && token > pfx {
 			continue // every ID of this pool sorts before token
 		}
-		if _, err := ix.ensureFresh(p, now); err != nil {
+		if err := ix.ensureFresh(p, now); err != nil {
 			return nil, false, err
 		}
 		ix.mu.Lock()
@@ -179,34 +201,53 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 				start++
 			}
 		}
-		for _, name := range pn.names[start:] {
-			if keep != nil && !keep(p, name) {
+		if keep == nil {
+			for _, name := range pn.names[start:] {
+				if limit > 0 && len(out) == limit {
+					ix.mu.Unlock()
+					return out, true, nil
+				}
+				out = append(out, pageRef{Pool: p, Name: name})
+			}
+			ix.mu.Unlock()
+			continue
+		}
+		candidates := slices.Clone(pn.names[start:])
+		ix.mu.Unlock()
+
+		for _, name := range candidates {
+			if !keep(p, name) {
 				continue
 			}
 			if limit > 0 && len(out) == limit {
-				ix.mu.Unlock()
 				return out, true, nil
 			}
 			out = append(out, pageRef{Pool: p, Name: name})
 		}
-		ix.mu.Unlock()
 	}
 	return out, false, nil
 }
 
-// sourceLocked returns the cached source volume of a file snapshot, loading
-// it with load on a miss. It is meant for page's keep callback, which runs
-// with ix.mu held.
-func (ix *nameIndex) sourceLocked(pool, name string, load func() (string, bool)) (string, bool) {
+// source returns the cached source volume of a file snapshot, invoking load
+// outside ix.mu on a miss so remote filesystem reads never stall other callers.
+func (ix *nameIndex) source(pool, name string, load func() (string, bool)) (string, bool) {
+	ix.mu.Lock()
 	pn := ix.pools[pool]
 	if pn != nil {
 		if s, ok := pn.sources[name]; ok {
+			ix.mu.Unlock()
 			return s, true
 		}
 	}
+	ix.mu.Unlock()
+
 	s, ok := load()
-	if ok && pn != nil {
-		pn.sources[name] = s
+	if ok {
+		ix.mu.Lock()
+		if cur := ix.pools[pool]; cur != nil {
+			cur.sources[name] = s
+		}
+		ix.mu.Unlock()
 	}
 	return s, ok
 }

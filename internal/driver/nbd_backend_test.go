@@ -146,6 +146,18 @@ func (h *fakeNBDHost) DetachNBD(devPath string) error {
 	return nil
 }
 
+func (h *fakeNBDHost) DetachNBDMatching(devPath, image, _ string) error {
+	h.nbdMu.Lock()
+	defer h.nbdMu.Unlock()
+	if e := h.nbdDevs[devPath]; e != nil && e.image == image {
+		if e.file != nil {
+			_ = e.file.Close()
+		}
+		delete(h.nbdDevs, devPath)
+	}
+	return nil
+}
+
 func (h *fakeNBDHost) NBDMatches(devPath, image string) (bool, error) {
 	h.nbdMu.Lock()
 	defer h.nbdMu.Unlock()

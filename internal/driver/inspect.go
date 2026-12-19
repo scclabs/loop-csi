@@ -165,6 +165,9 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 		VolumeID:  VolumeID{Pool: p.Name, Name: volName}.String(),
 		LockState: inspectNone,
 	}
+	if ensurePoolPathSafe(poolRoot, volPath) != nil {
+		return vr
+	}
 
 	img := vp.Image
 	if ensurePoolPathSafe(poolRoot, img) == nil {

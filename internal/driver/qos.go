@@ -361,6 +361,9 @@ func walkPodCgroupSubtree(cleanRoot, startDir, uidDash, uidUnder string, maxDept
 	var matched string
 	err = filepath.WalkDir(startDir, func(cur string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) || errors.Is(walkErr, os.ErrPermission) {
+				return nil
+			}
 			return walkErr
 		}
 		if cur == startDir {

@@ -65,7 +65,7 @@ func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec i
 	}
 	limiter := newCopyRateLimiter(rateLimitBytesPerSec)
 	firstHole, err := unix.Seek(int(in.Fd()), 0, unix.SEEK_HOLE)
-	holesReal := err == nil && (firstHole < size || st.Blocks*512 >= size*9/10)
+	holesReal := err == nil && (firstHole < size || st.Blocks*512 >= size/10*9)
 	if !holesReal {
 		return copyRangeSkippingZerosCtx(ctx, out, in, 0, size, limiter)
 	}

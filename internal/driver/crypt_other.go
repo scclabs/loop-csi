@@ -50,7 +50,7 @@ func (unsupportedCryptManager) Format(context.Context, string, []byte) error {
 	return ErrCryptUnsupported
 }
 
-func (unsupportedCryptManager) Open(context.Context, string, string, []byte) (string, error) {
+func (unsupportedCryptManager) Open(context.Context, string, string, []byte, bool) (string, error) {
 	return "", ErrCryptUnsupported
 }
 
@@ -64,4 +64,8 @@ func (unsupportedCryptManager) Resize(context.Context, string) error {
 
 func (unsupportedCryptManager) IsOpen(string) bool {
 	return false
+}
+
+func readBlockSectorsByMajMin(_, _ uint32) (uint64, bool) {
+	return 0, false
 }

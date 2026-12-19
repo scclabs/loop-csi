@@ -126,7 +126,7 @@ sequenceDiagram
 ### 4.3 四种 CSI 发布模式
 
 * **读写文件系统模式（`ModeReadWrite`）**：取 `F_WRLCK` → 校验租约 → 超级块置 `Errors` 时先执行 `fsck` → 绑定 `loop`/`nbd` →（可选解锁 LUKS2）→ 挂载 `ext4`/`xfs`（白名单 `mountOptions`）→ 若镜像已扩容则在线扩展文件系统 → 应用 cgroup v2 `io.max` QoS → bind-mount 到目标路径。
-* **只读挂载模式（`readOnlyMode: mount`，默认）**：取 `F_RDLCK` → 校验租约 → 绑定只读设备 → 挂载 `ext4`（`ro,noload,noatime`）或 `xfs` → 只读 bind-mount 到目标路径。
+* **只读挂载模式（`readOnlyMode: mount`，默认）**：取 `F_RDLCK` → 校验租约 → 绑定只读设备 → 挂载 `ext4`（`ro,noload,noatime`）或 `xfs`（`ro,norecovery,nouuid,noatime`）→ 只读 bind-mount 到目标路径。
 * **原始块模式（`ModeBlock`）**：未格式化 `disk.img` 经 `loop`/`nbd`（可选 LUKS2）直接作为块设备单文件 bind-mount 至 Pod `volumeDevices`，完整支持单写隔离、在线扩容与 QoS。
 * **只读原始镜像模式（`readOnlyMode: raw`）**：取 `F_RDLCK` → 校验租约 → 绑定无 autoclear 只读缓冲 loop 设备持有内核锁 → 将节点私有空目录只读 bind-mount 至目标路径，并仅将 `disk.img` 单文件只读 bind-mount 至 `<target>/disk.img`（完全隐藏 `volume.json`、`attrs.json`、`disk.img.lease`、`.snap/*`），供非特权备份/巡检读取器使用。
 
@@ -158,10 +158,10 @@ sequenceDiagram
     participant AGENT as 持锁节点代理 (node_agent)
     participant FS as 挂载点文件系统 (ext4 / xfs)
 
-    CTRL->>POOL: 1. 投递 vol.freeze 请求 (携带 deadline 与 freezeTimeout)
+    CTRL->>POOL: 1. 投递 vol.freeze 请求 (携带 {id, durationMs})
     AGENT->>POOL: 2. 按 freezePollInterval (100ms) stat 信箱目录，检测变更后读取请求
     AGENT->>FS: 3. 执行 ioctl(FIFREEZE) 冻结文件系统并落盘脏页
-    AGENT->>POOL: 4. 写入 freeze.ack (含冻结到期时间)
+    AGENT->>POOL: 4. 写入 <volDir>/freeze.ack (携带 {id, node, error?})
     CTRL->>POOL: 5. 在剩余冻结截止时间内执行稀疏拷贝 (受 --copy-bandwidth-limit 限速)
     CTRL->>POOL: 6. 拷贝完成校验 freeze.ack 未过期 (防 ErrFreezeExpired 撕裂)，删除 vol.freeze
     AGENT->>FS: 7. 检测到请求移除 (或到期前)，执行 ioctl(FITHAW) 恢复业务写入

@@ -39,11 +39,32 @@ docker-push: ## Push the loop-csi container image.
 	$(CONTAINER_TOOL) push $(IMG)
 
 .PHONY: helm-lint
-helm-lint: ## Lint and render charts/loop-csi.
+helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 	helm lint charts/loop-csi --set pools[0].name=shared --set pools[0].path=/mnt/shared/loop-csi
 	helm template loop-csi charts/loop-csi \
 		--set pools[0].name=shared --set pools[0].path=/mnt/shared/loop-csi \
 		--set storageClasses[0].name=shared-loop --set storageClasses[0].pool=shared >/dev/null
+	helm template loop-csi charts/loop-csi \
+		--set pools[0].name=gpfs --set pools[0].path=/fs1/loop-csi \
+		--set controller.replicas=1 \
+		--set storageCapacity=false --set enableTopology=false \
+		--set volumeAttributesClass.enabled=true \
+		--set orphanCleanupInterval=0 --set orphanMinAge=0 \
+		--set copyBandwidthLimit=104857600 --set maxVolumesPerNode=1000000 \
+		--set node.hostNetwork=true --set node.healthPort=19808 --set node.metricsPort=19809 \
+		--set metrics.serviceMonitor.enabled=true \
+		--set sidecars.resources.csi-provisioner.limits.memory=256Mi \
+		--set storageClasses[0].name=gpfs-nbd --set storageClasses[0].pool=gpfs \
+		--set storageClasses[0].ioBackend=nbd --set storageClasses[0].directIO=required \
+		--set storageClasses[0].volumeBindingMode=WaitForFirstConsumer \
+		--set storageClasses[0].mountOptions[0]=noatime --set storageClasses[0].fsType=xfs \
+		--set storageClasses[0].encrypted=true --set storageClasses[0].bytesPerInode=1048576 \
+		--set storageClasses[0].trimMinLength=1048576 --set storageClasses[0].iopsLimit=1000000 \
+		--set storageClasses[0].bpsLimit=104857600 \
+		--set storageClasses[1].name=gpfs-blk --set storageClasses[1].pool=gpfs \
+		--set storageClasses[1].volumeMode=block \
+		--set snapshotClasses[0].name=gpfs-snap --set snapshotClasses[0].allowLiveCopy=true \
+		| { ! grep -E 'e\+0[0-9]' ; }
 
 .PHONY: test-e2e-linux
 test-e2e-linux: ## Run privileged Linux kernel loop E2E tests in Docker.

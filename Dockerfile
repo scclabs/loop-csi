@@ -13,7 +13,7 @@ RUN go mod download
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-	go build -a -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o loop-csi ./cmd/loop-csi
+	go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o loop-csi ./cmd/loop-csi
 
 # The driver uses userland tools from e2fsprogs (mkfs.ext4, e2fsck, resize2fs,
 # tune2fs), xfsprogs (mkfs.xfs, xfs_growfs, xfs_admin; XFS recovers by log
@@ -22,7 +22,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 # ships e2fsprogs 1.47, which supports disabling orphan_file for older host kernels.
 FROM debian:bookworm-slim
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends e2fsprogs xfsprogs cryptsetup-bin \
+	&& apt-get install -y --no-install-recommends e2fsprogs xfsprogs cryptsetup-bin dmsetup \
 	&& rm -rf /var/lib/apt/lists/*
-COPY --from=builder /workspace/loop-csi /loop-csi
+COPY --from=builder /workspace/loop-csi /usr/local/bin/loop-csi
+RUN ln -s /usr/local/bin/loop-csi /loop-csi
 ENTRYPOINT ["/loop-csi"]

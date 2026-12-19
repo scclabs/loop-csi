@@ -171,7 +171,7 @@ func TestCryptManagerFormatAndOpen(t *testing.T) {
 		}
 	}
 
-	devPath, err := mgr.Open(ctx, testCryptLoopDev, mapperName, pass)
+	devPath, err := mgr.Open(ctx, testCryptLoopDev, mapperName, pass, false)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -189,6 +189,15 @@ func TestCryptManagerFormatAndOpen(t *testing.T) {
 		if strings.Contains(arg, testCryptPassphrase) {
 			t.Fatalf("passphrase leaked into Open CLI args: %q", arg)
 		}
+	}
+
+	// Read-only open passes --readonly to cryptsetup.
+	if _, err := mgr.Open(ctx, testCryptLoopDev, mapperName, pass, true); err != nil {
+		t.Fatalf("Open readOnly: %v", err)
+	}
+	wantROArgs := []string{"open", cryptTypeFlag, cryptLuks2, cryptDisableKeyring, "--readonly", cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, testCryptLoopDev, mapperName}
+	if !slices.Equal(runner.calls[2].args, wantROArgs) {
+		t.Fatalf("Open readOnly args = %v, want %v", runner.calls[2].args, wantROArgs)
 	}
 }
 
@@ -263,17 +272,17 @@ func TestCryptManagerRejectsInvalidInputs(t *testing.T) {
 		if err := mgr.Format(ctx, badDev, pass); err == nil {
 			t.Errorf("Format accepted %q", badDev)
 		}
-		if _, err := mgr.Open(ctx, badDev, mapperName, pass); err == nil {
+		if _, err := mgr.Open(ctx, badDev, mapperName, pass, false); err == nil {
 			t.Errorf("Open accepted %q", badDev)
 		}
 	}
 	if err := mgr.Format(ctx, testCryptLoopDev, nil); err == nil {
 		t.Error("Format accepted empty passphrase")
 	}
-	if _, err := mgr.Open(ctx, testCryptLoopDev, mapperName, []byte{}); err == nil {
+	if _, err := mgr.Open(ctx, testCryptLoopDev, mapperName, []byte{}, false); err == nil {
 		t.Error("Open accepted empty passphrase")
 	}
-	if _, err := mgr.Open(ctx, testCryptLoopDev, testCryptBadMapper, pass); err == nil {
+	if _, err := mgr.Open(ctx, testCryptLoopDev, testCryptBadMapper, pass, false); err == nil {
 		t.Error("Open accepted bad mapperName")
 	}
 	if err := mgr.Close(ctx, testCryptBadMapper); err == nil {
@@ -411,7 +420,7 @@ func TestExecCryptRunnerBuildAndRedaction(t *testing.T) {
 		if err := m.Format(ctx, testCryptLoopDev, pass); !errors.Is(err, ErrCryptUnsupported) {
 			t.Errorf("non-Linux Format = %v", err)
 		}
-		if _, err := m.Open(ctx, testCryptLoopDev, sampleMapper, pass); !errors.Is(err, ErrCryptUnsupported) {
+		if _, err := m.Open(ctx, testCryptLoopDev, sampleMapper, pass, false); !errors.Is(err, ErrCryptUnsupported) {
 			t.Errorf("non-Linux Open = %v", err)
 		}
 		if err := m.Close(ctx, sampleMapper); !errors.Is(err, ErrCryptUnsupported) {
