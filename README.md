@@ -1,39 +1,184 @@
 # loop-csi
 
-`loop-csi`（CSI 驱动名称 `loop.csi.scclabs.dev`）是基于共享文件系统（**IBM Storage Scale / GPFS**、**VAST Data NFS**、**CephFS**）中稀疏磁盘镜像（`disk.img`）的 Kubernetes **ReadWriteOnce** CSI 存储驱动，支持 `ext4`、`xfs` 文件系统卷以及原始块（`Block`）卷。
+**loop-csi** 是一款**纯 Kubernetes 原生、零外部数据库（Zero-DB）的高性能共享文件系统转 RWO 块/文件系统 CSI 驱动（`loop.csi.scclabs.dev`）**。
 
-## 概述
+当 Kubernetes 集群已经拥有大容量共享并行文件系统（**IBM Storage Scale / GPFS**、**VAST Data NFS**、**CephFS**、**Lustre**），但缺少独立分布式块存储（或受限于单节点块设备挂载数上限）时，`loop-csi` 将共享目录上的稀疏磁盘镜像（`disk.img`）封装为标准的 Kubernetes `ReadWriteOnce` 文件系统（`ext4` / `xfs`）与原始块（`Block`）卷。在保持业务 Pod 完全非特权运行的同时，提供 **6–80× 小文件元数据加速**、完整的本地 POSIX / `overlayfs` 语义、硬容量与 Inode 隔离、三层单写隔离、在线扩容与快照克隆、LUKS2 加密、cgroup v2 QoS，以及面向 GPFS 的**多连接用户态 NBD + `O_DIRECT` + 4 MiB 写合并器**加速引擎。
 
-在配备了共享并行文件系统但缺少分布式块存储（或受限于单节点块设备挂载数量上限）的集群中，容器沙箱（overlayfs `upperdir`）、CI/CD 构建缓存、嵌入式数据库等有状态工作负载往往会受到远程元数据服务（MDS）小文件开销的影响，或缺失完整的 POSIX、`RENAME_WHITEOUT` 及 `trusted.*` xattr 语义。
+---
 
-`loop-csi` 通过运行在宿主机上的特权节点 DaemonSet，使用 Linux loop 设备挂载每个 `disk.img`，在保持业务 Pod 非特权运行的同时，提供本地 `ext4`/`xfs` 语义、硬容量与 inode 隔离、在线扩容、快照与克隆、可选 LUKS2 加密、单卷 cgroup v2 QoS 以及 O(1) 快速删除能力。
+## 为什么选择 loop-csi？
 
-详细特性清单请参见 [docs/features.md](docs/features.md)。
+| 维度 | 直接使用共享并行文件系统 CSI | 独立部署分布式块存储（Ceph RBD 等） | `loop-csi` (`loop.csi.scclabs.dev`) |
+| :--- | :--- | :--- | :--- |
+| **小文件元数据性能** | 每次 `create / stat / unlink` 往返远程 MDS，构建缓存、容器沙箱与依赖安装瓶颈显著 | 本地 `ext4`/`xfs` 元数据性能优异，但需要额外存储硬件与运维 | **本地 `ext4`/`xfs` 零 MDS 往返**：2 万小文件创建快 **11–12×**、删除快 **23–79×**，整卷删除 O(1) |
+| **POSIX 与容器语义** | 常缺失 `RENAME_WHITEOUT`、`trusted.*` xattr 等语义，无法直接充当 `overlayfs upperdir` 或嵌入式数据库盘 | 完整块设备 + 本地文件系统语义 | **100% 原生 `ext4`/`xfs` 与 Raw Block 语义**，同时业务 Pod 零特权、不可见宿主机块设备 |
+| **GPFS 并发随机读与吞吐** | 原生并发高，但 1M 首次稀疏写受 4 MiB 块 RMW 惩罚（仅 ~151 MiB/s） | 全闪 NVMe 集群随机 IOPS 高，但需独立采购与扩容 | **`ioBackend: nbd` 多连接 NBD + `O_DIRECT` + 4 MiB 写合并器**：4K 并发随机读达原生 GPFS **98%**（50k IOPS，42× 缓冲 loop），顺序覆写达原生 **1.57×** |
+| **容量、Inode 与安全隔离** | 缺乏独立文件系统级硬配额与 Inode 隔离，单目录易打爆集群 MDS | 独立块设备隔离，但受限于外部存储集群与单节点挂载上限 | **每卷独立镜像文件**：硬容量与 Inode 配额、LUKS2 卷级加密（控制器零 Secret RBAC）、cgroup v2 `io.max` QoS |
+| **部署架构与资源开销** | 依赖外部并行存储服务 | 需部署并运维完整 OSD / Mon / Mgr 集群，硬件与运维成本高 | **零外部数据库、零新增硬件**：单一轻量 Go 二进制（Controller HA + Node DaemonSet），256×256 分片目录支撑百万卷 |
 
-## 快速开始
+---
+
+## 总体架构概览
+
+`loop-csi` 编译为单一轻量 Go 二进制（`--mode=controller` 与 `--mode=node`），直接复用已在控制器与所有节点挂载到相同路径的共享文件系统存储池（`--pool=<name>=<path>`）：
+
+```mermaid
+flowchart TB
+    subgraph BizNS["业务 Namespace (非特权 Pod)"]
+        POD1["业务 Pod A (Filesystem PVC: ext4 / xfs)\n硬容量与 Inode 隔离 · cgroup v2 io.max QoS"]
+        POD2["业务 Pod B (Raw Block / LUKS2 / ReadOnly Raw)\n原始块设备 · 卷级加密 · 只读隔离镜像读取"]
+    end
+
+    subgraph SysNS["loop-csi-system Namespace (单一轻量二进制 loop-csi)"]
+        CTRL["loop-csi-controller (Deployment, 2 副本 HA + PDB)\n零 Secret RBAC · 16 并发分片扫描 + 无锁 Singleflight 索引\n模板镜像快速建卷 · 信箱协调 FIFREEZE 在线快照 · OFD 选主 GC"]
+        NODE["loop-csi-node (DaemonSet, 特权节点插件)\n双数据面后端: 内核 loop / 多连接用户态 NBD (O_DIRECT + 4MiB 合并器)\n单节点聚合租约 + 信箱轮询 · 事件驱动挂载表缓存 · 卸载/周期 FITRIM"]
+    end
+
+    subgraph Pool["现有共享并行文件系统存储池 (GPFS / VAST NFS / CephFS / Lustre)"]
+        IMG["256x256 分片目录 (volumes / snapshots / ephemeral / .templates)\ndisk.img (F_OFD_SETLK 锁) · disk.img.lease · volume.json · attrs.json\n.nodes/node.lease (每节点每池单一心跳) · .nodes/node/inbox/"]
+    end
+
+    POD1 & POD2 <==>|"bind-mount / 块设备直通 (业务 Pod 零特权)"| NODE
+    CTRL <-.->|"通过 .nodes/node/inbox/ 协调 freeze 与 attrs"| NODE
+    CTRL & NODE <==>|"openat2 防符号链接穿越 + 标准 POSIX / O_DIRECT"| IMG
+```
+
+---
+
+## 核心特性一览
+
+* **双数据面后端（内核 `loop` + 多连接用户态 `nbd`）**：
+  * **内核 `loop`（默认）**：强制 4 KiB 逻辑块大小并回读校验 `LO_FLAGS_DIRECT_IO`，通过 `statfs(0x47504653)` 保护拦截 GPFS 内核 `loop` `O_DIRECT` 防 `mmfs26 dioRdWr` 崩溃，并对读写 loop 自动应用块队列调优（`nomerges=0`、`wbt_lat_usec=0`、`nr_requests=256`）；
+  * **多连接用户态 `nbd`（`ioBackend: nbd` / `auto`，GPFS 强烈推荐）**：在用户态进程内以 **8 条 `AF_UNIX` socket × 16 workers** 安全执行 `O_DIRECT` I/O，内置 **4 MiB GPFS 对齐顺序写合并器**（单卷上限 32 MiB、随机 I/O 无锁旁路）；配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件重启 3–4 ms 零中断重连**。
+* **三层单写隔离（Fencing）**：
+  1. 绑定到设备 fd 的内核分布式 **`F_OFD_SETLK`** 锁（跨 DaemonSet 重启持续生效）；
+  2. 静态卷声明 `disk.img.lease` + **每节点每池唯一聚合租约**（`.nodes/<node>.lease`，空闲共享存储 I/O 从每卷降为每节点一次小写入）；
+  3. `ext4` 多挂载保护（`mmp`）。
+* **全形态卷能力与安全加固**：
+  * 支持 `ext4`（`bytesPerInode` / `reservedBlocksPercentage` / 进程内 ~1ms UUID+MMP 重写）、`xfs`、原始 `Block` 卷、`readOnlyMode: mount | raw`（单文件隔离只读 `disk.img` 供离线备份/巡检）与可选 CSI 内联临时卷；
+  * 支持 **LUKS2 卷级加密**（口令由 kubelet `node-publish-secret-*` 直传节点，控制器 `ClusterRole` **零 `secrets` RBAC**）、`mountOptions` 严格白名单与 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 路径安全防护。
+* **在线运维、快照克隆与空间回收**：
+  * 支持 `auto`（优先 `FICLONE` reflink，回退 16 MiB 分块稀疏拷贝）/ `reflink` / `copy` / `cephfs-snapdir` 快照与克隆；开启 `allowLiveCopy` / `allowLiveClone` 时由控制器经节点信箱自动协调 `FIFREEZE` / `FITHAW`；
+  * 支持卸载时及按 `trimInterval` 周期执行受控并发 `FITRIM`（`FALLOC_FL_PUNCH_HOLE` 归还后端稀疏块）、模板镜像池快速建卷、cgroup v2 `io.max` QoS 及 `VolumeAttributesClass` 动态调参。
+* **百万卷规模架构与高可用可观测性**：
+  * 256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历 + 无锁 Singleflight 内存索引（百万卷翻页约 `1.26 µs`）、事件驱动零分配挂载表缓存与 `MountState` 快路径；
+  * 默认 2 副本高可用控制器 + `PodDisruptionBudget` + 拓扑/容量调度（`CSIStorageCapacity`），内置 Prometheus `/metrics` 与 `ServiceMonitor`。
+
+---
+
+## 快速上手预览
+
+### 1. 部署 `loop-csi`
+
+官方正式制品发布至 GitHub Container Registry（`ghcr.io`）：
+
+* **Helm Chart (OCI)**：`oci://ghcr.io/scclabs/charts/loop-csi`
+* **容器镜像**：`ghcr.io/scclabs/loop-csi:<version>`
 
 ```bash
+# 场景 A：部署在 IBM Storage Scale (GPFS) 集群（推荐开启 node.hostNetwork + ioBackend: nbd）
+helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
+  --namespace loop-csi-system --create-namespace \
+  --set pools[0].name=gpfs \
+  --set pools[0].path=/fs1/loop-csi \
+  --set node.hostNetwork=true \
+  --set storageClasses[0].name=shared-loop-gpfs-nbd \
+  --set storageClasses[0].pool=gpfs \
+  --set storageClasses[0].ioBackend=nbd \
+  --set storageClasses[0].directIO=required
+
+# 场景 B：部署在 VAST Data NFS / CephFS 集群（默认内核 loop + O_DIRECT）
 helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
   --namespace loop-csi-system --create-namespace \
   --set pools[0].name=vast \
   --set pools[0].path=/mnt/vast/loop-csi \
   --set storageClasses[0].name=shared-loop-vast \
-  --set storageClasses[0].pool=vast
+  --set storageClasses[0].pool=vast \
+  --set storageClasses[0].directIO=required
 ```
 
-完整的 `values.yaml` 配置示例、StorageClass/SnapshotClass 参数说明以及 IBM Storage Scale（GPFS）注意事项，请参见 [docs/deployment.md](docs/deployment.md)。
+> 完整的 `values.yaml` 示例（含原始块卷、LUKS2 加密、`readOnlyMode: raw`、在线快照类、QoS 与 `ServiceMonitor`）及参数说明请参见 [docs/deployment.md](docs/deployment.md)。
 
-## 文档导航
+### 2. 创建 StorageClass 与业务 PVC
 
-| 文档 | 内容说明 |
-| --- | --- |
-| [docs/features.md](docs/features.md) | 核心能力与特性说明：三层单写隔离、多文件系统、Direct I/O、只读模式、临时卷、LUKS2 加密、QoS、高可用与可观测性 |
-| [docs/architecture.md](docs/architecture.md) | 存储池目录布局、三层单写隔离、文件系统与加密、发布模式、控制器高可用/拓扑/容量/在线冻结、节点内部实现与后端兼容性矩阵 |
-| [docs/deployment.md](docs/deployment.md) | Helm 安装、`values.yaml` 示例、配置参数、原始块卷、RBAC 权限、安全说明与旧版升级指南 |
-| [docs/testing.md](docs/testing.md) | 单元测试、内核 E2E、多节点集群验证（`hack/loop-csi-cluster-verify.sh`）与性能基准测试结果 |
-| [docs/development.md](docs/development.md) | 本地 `make` 命令、运行时与内核 E2E 依赖、CI 检查与发布流程 |
-| [docs/implementation-plan.md](docs/implementation-plan.md) | 架构重构与性能优化实施方案：外部解耦、架构简化、契约对齐、规模/性能优化、安全加固与缺陷修复清单 |
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: shared-loop-gpfs-nbd
+provisioner: loop.csi.scclabs.dev
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  pool: gpfs
+  ioBackend: nbd             # 多连接用户态 NBD + O_DIRECT + GPFS 4 MiB 写合并器
+  directIO: required         # 用户态 NBD 在 GPFS 上可安全启用 O_DIRECT
+  fsType: ext4
+  trimOnUnmount: "true"      # 卸载时 FITRIM 打洞返还 GPFS 空间
+  mmp: "true"                # ext4 多挂载保护
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: build-cache-pvc
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: shared-loop-gpfs-nbd
+  resources:
+    requests:
+      storage: 100Gi
+```
 
-## 许可证
+### 3. 常用运维与在线操作
 
-Apache License 2.0
+```bash
+# 在线扩容 PVC（支持 Filesystem 与 Raw Block 卷；NBD 模式在线扩容不中断活跃 socket）
+kubectl patch pvc build-cache-pvc -p '{"spec":{"resources":{"requests":{"storage":"200Gi"}}}}'
+
+# 巡检存储池健康状态、卷列表、锁/租约与孤儿临时文件清理
+kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
+  loop-csi inspect --pool gpfs=/fs1/loop-csi --json
+
+kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
+  loop-csi inspect --pool gpfs=/fs1/loop-csi --clean-temp
+```
+
+---
+
+## 实测性能对比（原生 GPFS vs loop-csi 优化前后 vs Ceph RBD 全闪 vs VAST Block）
+
+在 `bz1-dev1` 集群同节点（`gn-10-243-145-106`，Kubernetes `1.32.5`，Linux `5.15.0-94-generic`，128 vCPU）上，对 10 块 20 GiB 卷进行**全预填充**（消除稀疏空洞读失真）对照压测（完整测试方法、QD1/p99 尾延迟、优化前 Loop 队列调优对照、VAST NFSv3 数据及 Go 控制面微基准详见 [docs/testing.md](docs/testing.md)）：
+
+| 场景 / 指标 | 原生 GPFS (`shared-gpfs`) | loop-csi 基线 (`loop`, `directIO: off`) | **loop-csi 优化 NBD (`ioBackend: nbd`)** | Ceph RBD 全闪 (`block-nvme`) | VAST Block (`block-vast-cs`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **FS 4K 随机读** (`4×QD32`) | 51,213 IOPS *(p99 9.8ms)* | 4,304 IOPS *(p99 71.8ms)* | **50,179 IOPS *(p99 7.4ms)*** *(11.7× 基线 · 98% 原生)* | 73,802 IOPS *(p99 3.5ms)* | 155,828 IOPS *(p99 2.4ms)* |
+| **FS 4K 混合 70R/30W** (`4×QD32`) | 38,298 IOPS | 7,414 IOPS | **30,366 IOPS** *(4.10× 基线 · 79% 原生)* | 62,866 IOPS | 49,920 IOPS |
+| **FS 4K 随机写** (`4×QD32`) | 36,693 IOPS *(p99 27.1ms)* | 6,062 IOPS *(p99 223.3ms)* | **12,496 IOPS *(p99 70.8ms)*** *(2.06× 基线)* | 63,671 IOPS *(p99 4.4ms)* | 36,351 IOPS *(p99 11.9ms)* |
+| **FS 1M 顺序覆写** (已分配 2G, QD16) | 870.7 MiB/s | 685.6 MiB/s | **1,363.5 MiB/s** *(1.99× 基线 · 1.57× 原生 · 超 RBD)* | 1,205.4 MiB/s | 2,039.8 MiB/s |
+| **FS 1M 首次稀疏写** (4G, QD16) | 150.8 MiB/s | 488.5 MiB/s | **466.1 MiB/s** *(3.09× 原生 GPFS)* | 1,319.2 MiB/s | 2,022.7 MiB/s |
+| **2 万小文件创建 / 删除** (含 `sync`) | 637 / 1,556 /s | 7,151 / 43,831 /s | **7,265 / 35,528 /s** *(11.4× / 22.8× 原生 · 领先 VAST)* | 8,186 / 51,698 /s | 4,859 / 31,247 /s |
+| **Raw Block 4K 随机读** (`4×QD32`) | — | 1,084 IOPS *(p99 164.6ms)* | **45,497 IOPS *(p99 11.3ms)*** *(**42.0× 基线**)* | 78,783 IOPS *(p99 3.4ms)* | 144,599 IOPS *(p99 4.0ms)* |
+| **Raw Block 4K 混合 70R/30W** (`4×QD32`) | — | 780 IOPS | **19,955 IOPS** *(**25.6× 基线**)* | 70,904 IOPS | 45,664 IOPS |
+| **Raw Block 1M 顺序写** (已分配 4G, QD16) | — | 1,628.6 MiB/s | **1,635.8 MiB/s** *(1.26× RBD · 1.81× VAST)* | 1,295.8 MiB/s | 903.0 MiB/s |
+
+> 对比结论：`ioBackend: nbd` 彻底消除了 GPFS 上缓冲 `loop` 的单线程随机读瓶颈（Raw Block 4K 随机读 **42.0×**、混合读写 **25.6×**，Filesystem 4K 随机读达原生 GPFS **98.0%** 且 p99 延迟更低），同时通过 4 MiB 对齐顺序写合并器将 2 GiB 缓冲写回 + `umount` 耗时由 `273s` 缩短至 `5.38s`（**51×**），已分配 1M 顺序覆写超越原生 GPFS 与 Ceph RBD `block-nvme`，并完整保留对原生 GPFS **11–23×** 的小文件元数据优势。
+
+---
+
+## 文档索引
+
+| 文档 | 内容摘要 |
+| :--- | :--- |
+| [docs/features.md](docs/features.md) | **核心能力与特性概览**：双数据面后端（Loop / 多连接 NBD）、三层单写隔离、多文件系统与原始块卷、LUKS2 加密、只读模式、在线快照/克隆/QoS 与高可用可观测性 |
+| [docs/architecture.md](docs/architecture.md) | **核心引擎与存储后端架构设计**：设计公理、256×256 分片存储池布局、三层单写隔离、双数据面 `ioBackend`（Loop / NBD + 4 MiB 写合并器）、在线冻结与 NBD 零中断升级时序、控制/节点内部优化与后端兼容性矩阵 |
+| [docs/deployment.md](docs/deployment.md) | **部署、配置、监控指标与运维指南**：Helm OCI 安装、`values.yaml` 全场景模板、StorageClass / SnapshotClass / 运行时参数表、原始块卷、最小 RBAC、Prometheus 指标字典、`inspect` 巡检与旧版升级迁移 |
+| [docs/testing.md](docs/testing.md) | **测试验证与多存储性能基准报告**：测试分层矩阵、多存储后端同节点全预填充对比（GPFS / `loop-csi` 优化前后 / Ceph RBD 全闪 / VAST Block）、瓶颈根因与优化总结、NBD 真实集群生命周期 E2E 与控制面微基准 |
+| [docs/development.md](docs/development.md) | **开发、构建与发布指南**：本地 `make` 命令、运行时镜像与内核 E2E 依赖、CI 门禁与多架构镜像/Chart 发布流程 |
+| [docs/implementation-plan.md](docs/implementation-plan.md) | **架构重构与规模演进方案**：历史架构解耦、百万卷规模性能演进、安全加固与缺陷修复实施清单 |
+
+---
+
+## License
+
+Apache License 2.0，详见 [LICENSE](LICENSE)。

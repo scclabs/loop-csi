@@ -158,7 +158,10 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 		if hb == nil || hb.stopped() || v.Lease == "" {
 			continue
 		}
-		root := n.poolRootOf(v.Image)
+		root := v.poolRoot
+		if root == "" {
+			root = n.poolRootOf(v.Image)
+		}
 		if root == "" {
 			continue
 		}
@@ -222,8 +225,10 @@ func (n *NodeServer) markRenewed(root string, now time.Time) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	for _, v := range n.vols {
-		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" && underDir(v.Image, root) {
-			hb.renewed.Store(now.UnixNano())
+		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" {
+			if v.poolRoot == root || (v.poolRoot == "" && underDir(v.Image, root)) {
+				hb.renewed.Store(now.UnixNano())
+			}
 		}
 	}
 }

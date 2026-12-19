@@ -107,6 +107,7 @@ const (
 	ParamEncrypted         = "encrypted"
 	ParamVolumeMode        = "volumeMode"
 	ParamAllowBlockMode    = "allowBlockMode"
+	ParamIOBackend         = "ioBackend"
 	ParamIOPSLimit         = "iopsLimit"
 	ParamReadIOPSLimit     = "readIopsLimit"
 	ParamWriteIOPSLimit    = "writeIopsLimit"
@@ -407,6 +408,35 @@ func ParseVolMode(raw string) (VolMode, error) {
 	return "", fmt.Errorf("volumeMode %q must be %q or %q", raw, VolModeFilesystem, VolModeBlock)
 }
 
+// IOBackend selects the Linux block device driver used to attach disk.img on
+// nodes.
+type IOBackend string
+
+const (
+	// IOBackendLoop uses Linux kernel loop devices (default).
+	IOBackendLoop IOBackend = "loop"
+	// IOBackendNBD serves disk.img via multi-connection in-process Linux NBD
+	// with userspace O_DIRECT and GPFS-aligned write coalescing.
+	IOBackendNBD IOBackend = "nbd"
+	// IOBackendAuto selects NBD on GPFS pools (when the nbd kernel backend is
+	// available) and loop on all other backends.
+	IOBackendAuto IOBackend = "auto"
+)
+
+// ParseIOBackend validates an ioBackend StorageClass parameter value. Empty
+// defaults to loop.
+func ParseIOBackend(raw string) (IOBackend, error) {
+	switch IOBackend(strings.ToLower(raw)) {
+	case "", IOBackendLoop:
+		return IOBackendLoop, nil
+	case IOBackendNBD:
+		return IOBackendNBD, nil
+	case IOBackendAuto:
+		return IOBackendAuto, nil
+	}
+	return "", fmt.Errorf("ioBackend %q must be %q, %q or %q", raw, IOBackendLoop, IOBackendNBD, IOBackendAuto)
+}
+
 var byteRateSuffixes = []struct {
 	suffix string
 	mult   int64
@@ -666,6 +696,7 @@ type VolumeParams struct {
 	Encrypted         bool
 	VolumeMode        VolMode
 	AllowBlockMode    bool
+	IOBackend         IOBackend
 	QoS               QoSLimits
 }
 
@@ -735,6 +766,7 @@ func parseVolumeParams(in map[string]string, strict bool) (VolumeParams, error) 
 		FSType:        FSTypeExt4,
 		CloneStrategy: StrategyAuto,
 		VolumeMode:    VolModeFilesystem,
+		IOBackend:     IOBackendLoop,
 	}
 	for k, v := range in {
 		if isQoSParam(k) || k == ParamFsType || k == csiParamFsType {
@@ -805,6 +837,8 @@ func applyVolumeParam(out *VolumeParams, k, v string, strict bool) error {
 		out.VolumeMode, err = ParseVolMode(v)
 	case ParamAllowBlockMode:
 		out.AllowBlockMode, err = strconv.ParseBool(v)
+	case ParamIOBackend:
+		out.IOBackend, err = ParseIOBackend(v)
 	default:
 		if strict && !isInjectedParam(k) {
 			err = fmt.Errorf("unknown parameter")
@@ -951,6 +985,9 @@ func (p VolumeParams) Context() map[string]string {
 	}
 	if p.AllowBlockMode {
 		ctx[ParamAllowBlockMode] = strconv.FormatBool(true)
+	}
+	if p.IOBackend != "" && p.IOBackend != IOBackendLoop {
+		ctx[ParamIOBackend] = string(p.IOBackend)
 	}
 	if p.QoS.ReadIOPS > 0 {
 		ctx[ParamReadIOPSLimit] = strconv.FormatInt(p.QoS.ReadIOPS, 10)

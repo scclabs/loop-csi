@@ -502,6 +502,10 @@ spec:
     spec:
       serviceAccountName: {{ $name }}-node
       automountServiceAccountToken: false
+      {{- if .Values.node.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       {{- with .Values.node.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -769,6 +773,9 @@ parameters:
   {{- end }}
   {{- end }}
   directIO: {{ $dio | quote }}
+  {{- with .ioBackend }}
+  ioBackend: {{ toString . | lower | quote }}
+  {{- end }}
   readOnlyMode: {{ .readOnlyMode | default "mount" | quote }}
   trimOnUnmount: {{ ternary "true" "false" (ne (toString .trimOnUnmount) "false") | quote }}
   {{- if hasKey . "trimMinLength" }}

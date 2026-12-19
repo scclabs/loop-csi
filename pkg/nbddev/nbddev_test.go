@@ -1,0 +1,279 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nbddev
+
+import (
+	"bytes"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestIsNBDDevicePath(t *testing.T) {
+	valid := []struct {
+		p   string
+		idx int
+	}{
+		{"/dev/nbd0", 0},
+		{"/dev/nbd1", 1},
+		{"/dev/nbd25", 25},
+		{"/dev/nbd128", 128},
+	}
+	for _, tc := range valid {
+		if !IsNBDDevicePath(tc.p) {
+			t.Errorf("IsNBDDevicePath(%q) = false, want true", tc.p)
+		}
+		if idx, ok := ParseNBDIndex(tc.p); !ok || idx != tc.idx {
+			t.Errorf("ParseNBDIndex(%q) = (%d, %v), want (%d, true)", tc.p, idx, ok, tc.idx)
+		}
+	}
+	invalid := []string{"", "/dev/nbd", "/dev/nbd0p1", "/dev/nbd-1", "/dev/loop0", "/tmp/nbd0", "/dev/nbd0/foo"}
+	for _, p := range invalid {
+		if IsNBDDevicePath(p) {
+			t.Errorf("IsNBDDevicePath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestAllocAligned(t *testing.T) {
+	for _, sz := range []int{4096, 65536, 1 << 20, 4 << 20} {
+		b := allocAligned(sz)
+		if len(b) != sz {
+			t.Fatalf("len=%d want %d", len(b), sz)
+		}
+		addr := uintptr(unsafe.Pointer(&b[0]))
+		if addr%pageAlign != 0 {
+			t.Fatalf("buffer for size %d not page-aligned: %#x", sz, addr)
+		}
+	}
+}
+
+type memBlockIO struct {
+	mu          sync.RWMutex
+	data        []byte
+	writeCalls  atomic.Int64
+	writeSizes  []int
+	syncCalls   atomic.Int64
+	trimCalls   atomic.Int64
+	writeSizeMu sync.Mutex
+}
+
+func newMemBlockIO(size int) *memBlockIO {
+	return &memBlockIO{data: make([]byte, size)}
+}
+
+func (m *memBlockIO) pread(dst []byte, off int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	copy(dst, m.data[off:off+int64(len(dst))])
+	return nil
+}
+
+func (m *memBlockIO) pwrite(src []byte, off int64) error {
+	m.mu.Lock()
+	copy(m.data[off:off+int64(len(src))], src)
+	m.mu.Unlock()
+	m.writeCalls.Add(1)
+	m.writeSizeMu.Lock()
+	m.writeSizes = append(m.writeSizes, len(src))
+	m.writeSizeMu.Unlock()
+	return nil
+}
+
+func (m *memBlockIO) fdatasync() error {
+	m.syncCalls.Add(1)
+	return nil
+}
+
+func (m *memBlockIO) punchHole(off, length int64) error {
+	m.mu.Lock()
+	clear(m.data[off : off+length])
+	m.mu.Unlock()
+	m.trimCalls.Add(1)
+	return nil
+}
+
+func TestWriteCoalescerMergesFullStripe(t *testing.T) {
+	const stripe = 1 << 20 // 1 MiB stripe for fast test
+	mem := newMemBlockIO(4 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	// Write 4 x 256 KiB contiguous chunks covering one full 1 MiB stripe.
+	chunk := make([]byte, 256<<10)
+	for i := range 4 {
+		for j := range chunk {
+			chunk[j] = byte(i + 1)
+		}
+		if err := c.write(chunk, int64(i)*int64(len(chunk)), false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+
+	// All 4 chunks should have coalesced into a SINGLE 1 MiB pwrite!
+	if got := mem.writeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced pwrite, got %d (sizes=%v)", got, mem.writeSizes)
+	}
+	if mem.writeSizes[0] != stripe {
+		t.Fatalf("expected single write of %d bytes, got %d", stripe, mem.writeSizes[0])
+	}
+
+	// Verify data integrity via read.
+	got := make([]byte, stripe)
+	if err := c.read(got, 0); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	for i := range 4 {
+		seg := got[i*len(chunk) : (i+1)*len(chunk)]
+		if seg[0] != byte(i+1) || seg[len(seg)-1] != byte(i+1) {
+			t.Fatalf("corrupted data in segment %d", i)
+		}
+	}
+}
+
+func TestWriteCoalescerReadAfterWriteFlushAndTrim(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	// Partial write (256 KiB) stays buffered until read/flush/trim/idle.
+	payload := bytes.Repeat([]byte{0xAB}, 256<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if mem.writeCalls.Load() != 0 {
+		t.Fatalf("expected partial write buffered, got %d pwrites", mem.writeCalls.Load())
+	}
+
+	// Read overlapping dirty stripe must flush and return written bytes.
+	out := make([]byte, 4096)
+	if err := c.read(out, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, bytes.Repeat([]byte{0xAB}, 4096)) {
+		t.Fatal("read-after-write coherence violated")
+	}
+
+	// Partial write followed by trim must evict then zero the trimmed range.
+	if err := c.write(payload, stripe, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.trim(stripe, 256<<10); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.read(out, stripe); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, make([]byte, 4096)) {
+		t.Fatal("trim did not zero buffered range")
+	}
+
+	// FUA write must bypass buffer and call fdatasync immediately.
+	fuaData := bytes.Repeat([]byte{0xCD}, 128<<10)
+	syncBefore := mem.syncCalls.Load()
+	if err := c.write(fuaData, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if mem.syncCalls.Load() != syncBefore+1 {
+		t.Fatal("FUA write did not call fdatasync")
+	}
+
+	// Idle flush drains partial stripes automatically.
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for c.activeCount.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.activeCount.Load() != 0 {
+		t.Fatal("idle timer did not flush partial stripe")
+	}
+}
+
+func TestWriteCoalescerSmallRandomBypass(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(4 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	buf := bytes.Repeat([]byte{0x5A}, 4096)
+	for i := range 10 {
+		off := int64(i) * 128 * 1024
+		if err := c.write(buf, off, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Small random writes bypass coalescer completely (activeCount == 0).
+	if c.activeCount.Load() != 0 {
+		t.Fatalf("expected activeCount=0 for small random writes, got %d", c.activeCount.Load())
+	}
+	if mem.writeCalls.Load() != 10 {
+		t.Fatalf("expected 10 direct pwrites, got %d", mem.writeCalls.Load())
+	}
+}
+
+func TestWriteCoalescerConcurrentStress(t *testing.T) {
+	const stripe = 256 << 10
+	const total = 4 * stripe
+	mem := newMemBlockIO(total)
+	c := newWriteCoalescer(mem, stripe, 2, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(id + 1)))
+			buf := make([]byte, 128<<10)
+			for range 100 {
+				off := int64(rng.Intn(total/4096-32)) * 4096
+				sz := (rng.Intn(32) + 1) * 4096
+				switch rng.Intn(5) {
+				case 0, 1:
+					if err := c.write(buf[:sz], off, false); err != nil {
+						t.Errorf("write: %v", err)
+					}
+				case 2:
+					if err := c.read(buf[:sz], off); err != nil {
+						t.Errorf("read: %v", err)
+					}
+				case 3:
+					if err := c.flush(); err != nil {
+						t.Errorf("flush: %v", err)
+					}
+				case 4:
+					if err := c.trim(off, int64(sz)); err != nil {
+						t.Errorf("trim: %v", err)
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := c.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if c.activeCount.Load() != 0 {
+		t.Fatalf("expected activeCount=0 after flush, got %d", c.activeCount.Load())
+	}
+}

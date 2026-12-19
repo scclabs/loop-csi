@@ -72,7 +72,8 @@ volumeAttributesClass:
 #     volumeMode: filesystem         # filesystem (default) | block. block provisions raw (unformatted)
 #                                    # images and accepts only PVCs with spec.volumeMode: Block.
 #     allowBlockMode: false          # Set true on a filesystem class to also allow Block PVCs.
-#     directIO: required             # required | preferred | "off" (required is refused on GPFS due to mmfs26 dioRdWr panic)
+#     directIO: required             # required | preferred | "off" (required is refused on GPFS loop due to mmfs26 dioRdWr panic; safe with ioBackend: nbd)
+#     ioBackend: loop                # loop (default) | nbd (multi-connection userspace NBD with O_DIRECT + GPFS 4 MiB write coalescing) | auto (nbd on GPFS, loop elsewhere)
 #     readOnlyMode: mount            # mount (default: ro loop mount) | raw (isolated ro bind-mount of disk.img for unprivileged userspace image readers)
 #     trimOnUnmount: true            # FITRIM before unmount to punch holes
 #     trimMinLength: "1048576"
@@ -223,6 +224,11 @@ controller:
 
 node:
   priorityClassName: system-node-critical
+  # Set true when using ioBackend: nbd / auto to reach the host Linux Generic
+  # Netlink "nbd" family (enables dynamic unlimited /dev/nbdN allocation,
+  # zero-downtime upgrade reconnect via NBD_ATTR_DEAD_CONN_TIMEOUT, and online
+  # NBD resize). When false, NBD falls back to /dev/nbd0..15 ioctl mode.
+  hostNetwork: false
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:

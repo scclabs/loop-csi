@@ -37,8 +37,15 @@ type nameIndex struct {
 	kind string // VolumesDir or ShardSnapshotsDir
 	ttl  time.Duration
 
-	mu    sync.Mutex
-	pools map[string]*poolNames
+	mu       sync.Mutex
+	pools    map[string]*poolNames
+	inflight map[string]*indexRefresh
+}
+
+type indexRefresh struct {
+	done chan struct{}
+	pn   *poolNames
+	err  error
 }
 
 type poolNames struct {
@@ -52,18 +59,40 @@ func newNameIndex(kind string, ttl time.Duration) *nameIndex {
 	if ttl <= 0 {
 		ttl = DefaultIndexTTL
 	}
-	return &nameIndex{kind: kind, ttl: ttl, pools: make(map[string]*poolNames)}
+	return &nameIndex{
+		kind:     kind,
+		ttl:      ttl,
+		pools:    make(map[string]*poolNames),
+		inflight: make(map[string]*indexRefresh),
+	}
 }
 
-// get returns the pool's entry, rescanning it when it is missing or stale.
-// Callers hold ix.mu.
-func (ix *nameIndex) get(p Pool, now time.Time) (*poolNames, error) {
+// ensureFresh ensures the pool's entry is loaded and within TTL without
+// holding ix.mu across remote filesystem enumeration (singleflight per pool).
+func (ix *nameIndex) ensureFresh(p Pool, now time.Time) (*poolNames, error) {
+	ix.mu.Lock()
 	pn := ix.pools[p.Name]
 	if pn != nil && now.Sub(pn.loaded) < ix.ttl {
+		ix.mu.Unlock()
 		return pn, nil
 	}
+	if call := ix.inflight[p.Name]; call != nil {
+		ix.mu.Unlock()
+		<-call.done
+		return call.pn, call.err
+	}
+	call := &indexRefresh{done: make(chan struct{})}
+	ix.inflight[p.Name] = call
+	ix.mu.Unlock()
+
 	entries, err := enumerateLayout(p.Path, ix.kind)
+
+	ix.mu.Lock()
+	delete(ix.inflight, p.Name)
 	if err != nil {
+		call.err = err
+		close(call.done)
+		ix.mu.Unlock()
 		return nil, err
 	}
 	names := make([]string, len(entries))
@@ -71,14 +100,17 @@ func (ix *nameIndex) get(p Pool, now time.Time) (*poolNames, error) {
 		names[i] = e.Name
 	}
 	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
-	if pn != nil {
+	if prev := ix.pools[p.Name]; prev != nil {
 		for _, name := range names {
-			if src, ok := pn.sources[name]; ok {
+			if src, ok := prev.sources[name]; ok {
 				next.sources[name] = src
 			}
 		}
 	}
 	ix.pools[p.Name] = next
+	call.pn = next
+	close(call.done)
+	ix.mu.Unlock()
 	return next, nil
 }
 
@@ -124,41 +156,40 @@ type idPrefixFunc func(pool string) string
 // prefix(pool) so that concatenating the per-pool slices is globally sorted:
 // pool names contain no '/', so no pool prefix is a prefix of another.
 func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit int, now time.Time, keep func(Pool, string) bool) ([]pageRef, bool, error) {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
 	var out []pageRef
 	for _, p := range pools {
 		pfx := prefix(p.Name)
-		start := 0
-		if token != "" {
-			switch {
-			case strings.HasPrefix(token, pfx):
-				rest := token[len(pfx):]
-				pn, err := ix.get(p, now)
-				if err != nil {
-					return nil, false, err
-				}
-				var found bool
-				if start, found = slices.BinarySearch(pn.names, rest); found {
-					start++
-				}
-			case token > pfx:
-				continue // every ID of this pool sorts before token
-			}
+		if token != "" && !strings.HasPrefix(token, pfx) && token > pfx {
+			continue // every ID of this pool sorts before token
 		}
-		pn, err := ix.get(p, now)
-		if err != nil {
+		if _, err := ix.ensureFresh(p, now); err != nil {
 			return nil, false, err
+		}
+		ix.mu.Lock()
+		pn := ix.pools[p.Name]
+		if pn == nil {
+			ix.mu.Unlock()
+			continue
+		}
+		start := 0
+		if token != "" && strings.HasPrefix(token, pfx) {
+			rest := token[len(pfx):]
+			var found bool
+			if start, found = slices.BinarySearch(pn.names, rest); found {
+				start++
+			}
 		}
 		for _, name := range pn.names[start:] {
 			if keep != nil && !keep(p, name) {
 				continue
 			}
 			if limit > 0 && len(out) == limit {
+				ix.mu.Unlock()
 				return out, true, nil
 			}
 			out = append(out, pageRef{Pool: p, Name: name})
 		}
+		ix.mu.Unlock()
 	}
 	return out, false, nil
 }

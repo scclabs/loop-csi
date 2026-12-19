@@ -29,15 +29,68 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 // LinuxHost is the production Host.
-type LinuxHost struct{}
+type LinuxHost struct {
+	nbd *nbddev.Manager
+}
 
-var _ Host = LinuxHost{}
+var (
+	_ Host    = (*LinuxHost)(nil)
+	_ NBDHost = (*LinuxHost)(nil)
+)
 
 // NewHost returns the production Host.
-func NewHost() (Host, error) { return LinuxHost{}, nil }
+func NewHost() (Host, error) { return &LinuxHost{nbd: nbddev.NewManager()}, nil }
+
+func (h *LinuxHost) nbdManager() *nbddev.Manager {
+	if h.nbd == nil {
+		h.nbd = nbddev.NewManager()
+	}
+	return h.nbd
+}
+
+// NBDAvailable reports whether Linux NBD devices can be attached on this node.
+func (LinuxHost) NBDAvailable() error { return nbddev.Available() }
+
+// OpenNBDBacking opens an image file for serving via NBD.
+func (LinuxHost) OpenNBDBacking(path string, readOnly, directIO bool) (*os.File, error) {
+	return nbddev.OpenBacking(path, readOnly, directIO)
+}
+
+// AttachNBD attaches an open image file to a multi-connection NBD block device.
+func (h *LinuxHost) AttachNBD(f *os.File, opts nbddev.Options) (*nbddev.Device, error) {
+	return h.nbdManager().AttachFile(f, opts)
+}
+
+// ReconnectNBD reconnects an existing paused netlink NBD device after restart.
+func (h *LinuxHost) ReconnectNBD(devPath string, f *os.File, opts nbddev.Options) (*nbddev.Device, error) {
+	return h.nbdManager().Reconnect(devPath, f, opts)
+}
+
+// ResizeNBD updates an attached NBD block device's size online.
+func (h *LinuxHost) ResizeNBD(devPath string, newSize int64) error {
+	return h.nbdManager().Resize(devPath, newSize)
+}
+
+// DetachNBD disconnects and releases an attached NBD block device.
+func (h *LinuxHost) DetachNBD(devPath string) error {
+	return h.nbdManager().Detach(devPath)
+}
+
+// NBDMatches reports whether devPath is currently served for image.
+func (h *LinuxHost) NBDMatches(devPath, image string) (bool, error) {
+	return h.nbdManager().IsBackingFile(devPath, image)
+}
+
+// CloseNBD stops all in-process NBD servers on plugin shutdown.
+func (h *LinuxHost) CloseNBD() {
+	if h.nbd != nil {
+		h.nbd.Close()
+	}
+}
 
 // OpenBacking opens an image for attaching.
 func (LinuxHost) OpenBacking(path string, readOnly, directIO bool) (*os.File, error) {
@@ -313,14 +366,28 @@ func (LinuxHost) Unmount(target string) error {
 	return fmt.Errorf("unmount %s: %w", target, err)
 }
 
-// MountState looks path up in the cached /proc/self/mountinfo table.
+// MountState looks path up in the cached /proc/self/mountinfo table. It checks
+// the cleaned path directly before falling back to filepath.EvalSymlinks so
+// steady-state lookups on canonical kubelet/state paths avoid walking every
+// ancestor component with Lstat.
 func (LinuxHost) MountState(path string) (MountState, error) {
-	resolved, err := filepath.EvalSymlinks(path)
+	clean := filepath.Clean(path)
+	st, err := procMountTable.lookup(clean)
+	if err != nil {
+		return MountState{}, err
+	}
+	if st.Mounted {
+		return st, nil
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
 	if errors.Is(err, os.ErrNotExist) {
 		return MountState{}, nil
 	}
 	if err != nil {
 		return MountState{}, err
+	}
+	if resolved == clean {
+		return MountState{}, nil
 	}
 	return procMountTable.lookup(resolved)
 }

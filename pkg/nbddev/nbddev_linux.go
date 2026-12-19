@@ -1,0 +1,1210 @@
+//go:build linux
+
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nbddev
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	nbdMajor = 43
+
+	nbdRequestMagic = 0x25609513
+	nbdReplyMagic   = 0x67446698
+
+	nbdCmdRead        = 0
+	nbdCmdWrite       = 1
+	nbdCmdDisc        = 2
+	nbdCmdFlush       = 3
+	nbdCmdTrim        = 4
+	nbdCmdWriteZeroes = 6
+
+	nbdCmdFlagFUA = 1 << 0
+
+	nbdFlagHasFlags        = 1 << 0
+	nbdFlagReadOnly        = 1 << 1
+	nbdFlagSendFlush       = 1 << 2
+	nbdFlagSendFUA         = 1 << 3
+	nbdFlagSendTrim        = 1 << 5
+	nbdFlagSendWriteZeroes = 1 << 6
+	nbdFlagCanMultiConn    = 1 << 8
+
+	// NBD ioctls (include/uapi/linux/nbd.h).
+	nbdIoctlSetSock       = 0xab00
+	nbdIoctlSetBlksize    = 0xab01
+	nbdIoctlDoIt          = 0xab03
+	nbdIoctlClearSock     = 0xab04
+	nbdIoctlClearQue      = 0xab05
+	nbdIoctlSetSizeBlocks = 0xab07
+	nbdIoctlDisconnect    = 0xab08
+	nbdIoctlSetTimeout    = 0xab09
+	nbdIoctlSetFlags      = 0xab0a
+
+	// NBD generic netlink commands (include/uapi/linux/nbd-netlink.h).
+	nbdNLCmdConnect     = 1
+	nbdNLCmdDisconnect  = 2
+	nbdNLCmdReconfigure = 3
+
+	// NBD generic netlink attributes.
+	nbdAttrIndex           = 1
+	nbdAttrSizeBytes       = 2
+	nbdAttrBlockSizeBytes  = 3
+	nbdAttrTimeout         = 4
+	nbdAttrServerFlags     = 5
+	nbdAttrClientFlags     = 6
+	nbdAttrSockets         = 7
+	nbdAttrDeadConnTimeout = 8
+	nbdAttrBackendID       = 10
+
+	nbdSockItem = 1
+	nbdSockFD   = 1
+
+	genlIDCtrl         = 0x10
+	ctrlCmdGetFamily   = 3
+	ctrlAttrFamilyID   = 1
+	ctrlAttrFamilyName = 2
+
+	nlaFNested = 1 << 15
+
+	nbdSockBufBytes = 16 << 20
+)
+
+// Available reports whether the Linux nbd backend can be used on this host
+// (either Generic Netlink "nbd" family is reachable or /dev/nbd* nodes exist).
+func Available() error {
+	if _, err := resolveNBDFamily(); err == nil {
+		return nil
+	}
+	if idxs, err := devNBDIndices("/dev"); err == nil && len(idxs) > 0 {
+		return nil
+	}
+	return ErrNBDUnavailable
+}
+
+// OpenBacking opens an image file for serving over NBD. Unlike Linux kernel
+// loop devices, NBD serves I/O from userspace (current->mm != NULL), so
+// O_DIRECT is safe on IBM Storage Scale (GPFS). Filesystems that reject
+// O_DIRECT with EINVAL (e.g. tmpfs) fall back to buffered I/O.
+func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	if readOnly {
+		flags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	}
+	var f *os.File
+	var err error
+	if dio {
+		f, err = os.OpenFile(path, flags|unix.O_DIRECT, 0)
+		if err != nil && !errors.Is(err, unix.EINVAL) {
+			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+	}
+	if f == nil {
+		f, err = os.OpenFile(path, flags, 0)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+	}
+	st, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat %s: %w", path, statErr)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("backing path %s is not a regular file", path)
+	}
+	return f, nil
+}
+
+// Manager tracks all active in-process NBD device servers in a node plugin.
+type Manager struct {
+	mu       sync.Mutex
+	sessions map[string]*session // devPath (/dev/nbdN) -> session
+	pool     *alignedBufPool
+}
+
+// NewManager returns a new NBD device manager.
+func NewManager() *Manager {
+	return &Manager{
+		sessions: make(map[string]*session),
+		pool:     newAlignedBufPool(),
+	}
+}
+
+type fdBlockIO struct {
+	fd int
+}
+
+func (f fdBlockIO) pread(dst []byte, off int64) error  { return preadFull(f.fd, dst, off) }
+func (f fdBlockIO) pwrite(src []byte, off int64) error { return pwriteFull(f.fd, src, off) }
+func (f fdBlockIO) fdatasync() error                   { return unix.Fdatasync(f.fd) }
+func (f fdBlockIO) punchHole(off, length int64) error {
+	err := unix.Fallocate(f.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+		return nil
+	}
+	return err
+}
+
+type session struct {
+	devPath     string
+	index       int
+	backingPath string
+	backingDev  uint64
+	backingIno  uint64
+	backendID   string
+	directIO    bool
+	readOnly    bool
+	blockSize   uint32
+	conns       int
+	workers     int
+	deadTimeout uint64
+	netlink     bool
+	nlFamily    uint16
+
+	fileFD    int // dup'd OFD-locked backing file fd
+	devFD     int // ioctl mode only (-1 in netlink mode)
+	coalescer *writeCoalescer
+	pool      *alignedBufPool
+
+	mu        sync.Mutex
+	userFDs   []int
+	kernelFDs []int // ioctl mode only
+	wg        sync.WaitGroup
+	doItDone  chan error
+	closed    bool
+}
+
+func normalizeOpts(file *os.File, opts Options) Options {
+	if opts.BlockSize == 0 {
+		opts.BlockSize = DefaultBlockSize
+	}
+	if opts.Connections <= 0 {
+		opts.Connections = DefaultConnections
+	}
+	if opts.WorkersPerConn <= 0 {
+		opts.WorkersPerConn = DefaultWorkersPerConn
+	}
+	if opts.DeadConnTimeoutSeconds == 0 {
+		opts.DeadConnTimeoutSeconds = DefaultDeadConnTimeoutSeconds
+	}
+	if opts.CoalesceMaxSlots <= 0 {
+		opts.CoalesceMaxSlots = DefaultCoalesceMaxSlots
+	}
+	if opts.BackendID == "" {
+		opts.BackendID = file.Name()
+	}
+	return opts
+}
+
+func resolveCoalesceStripe(fd int, dio, readOnly bool, reqStripe int64) int64 {
+	if readOnly || reqStripe < 0 {
+		return 0
+	}
+	if reqStripe > 0 {
+		if reqStripe%pageAlign != 0 {
+			reqStripe = (reqStripe + pageAlign - 1) / pageAlign * pageAlign
+		}
+		return min(reqStripe, MaxCoalesceStripeSize)
+	}
+	if !dio {
+		return 0
+	}
+	var stfs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &stfs); err != nil {
+		return 0
+	}
+	bs := stfs.Bsize
+	if bs >= MinAutoCoalesceBlockSize {
+		return min(bs, MaxCoalesceStripeSize)
+	}
+	return 0
+}
+
+func hasODirect(fd int) bool {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	return err == nil && flags&unix.O_DIRECT != 0
+}
+
+// AttachFile exposes file as an NBD block device, duplicating file's fd so any
+// OFD lock on file remains held for as long as the NBD device stays attached.
+func (m *Manager) AttachFile(file *os.File, opts Options) (*Device, error) {
+	return m.attach(file, -1, false, opts)
+}
+
+// Reconnect re-attaches a running node plugin to an existing netlink NBD
+// device paused in dead-connection grace period (e.g. after DaemonSet restart).
+func (m *Manager) Reconnect(devPath string, file *os.File, opts Options) (*Device, error) {
+	idx, ok := ParseNBDIndex(devPath)
+	if !ok {
+		return nil, fmt.Errorf("invalid NBD device path %q", devPath)
+	}
+	return m.attach(file, idx, true, opts)
+}
+
+func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Options) (*Device, error) {
+	opts = normalizeOpts(file, opts)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+		return nil, fmt.Errorf("fstat %s: %w", file.Name(), err)
+	}
+	if st.Size <= 0 {
+		return nil, fmt.Errorf("backing file %s is empty", file.Name())
+	}
+
+	dupFD, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("dup %s: %w", file.Name(), err)
+	}
+	actualDIO := hasODirect(dupFD)
+	stripe := resolveCoalesceStripe(dupFD, actualDIO, opts.ReadOnly, opts.CoalesceStripeBytes)
+	var coalescer *writeCoalescer
+	if stripe > 0 {
+		coalescer = newWriteCoalescer(fdBlockIO{fd: dupFD}, stripe, opts.CoalesceMaxSlots, m.pool)
+	}
+
+	s := &session{
+		backingPath: file.Name(),
+		backingDev:  st.Dev,
+		backingIno:  st.Ino,
+		backendID:   opts.BackendID,
+		directIO:    actualDIO,
+		readOnly:    opts.ReadOnly,
+		blockSize:   opts.BlockSize,
+		conns:       opts.Connections,
+		workers:     opts.WorkersPerConn,
+		deadTimeout: opts.DeadConnTimeoutSeconds,
+		fileFD:      dupFD,
+		devFD:       -1,
+		coalescer:   coalescer,
+		pool:        m.pool,
+	}
+
+	cleanupSession := func() {
+		if s.coalescer != nil {
+			_ = s.coalescer.close()
+		}
+		_ = unix.Close(s.fileFD)
+	}
+
+	// Prefer Generic Netlink (supports dynamic device indices > nbds_max,
+	// dead-connection pause across plugin restarts, and online resize).
+	if fam, nlErr := resolveNBDFamily(); nlErr == nil {
+		s.netlink = true
+		s.nlFamily = fam
+		if err := m.attachNetlink(s, uint64(st.Size), reqIndex, reconnect); err != nil {
+			cleanupSession()
+			return nil, err
+		}
+	} else {
+		if reconnect {
+			cleanupSession()
+			return nil, fmt.Errorf("reconnect %s requires NBD netlink: %w", fmt.Sprintf("/dev/nbd%d", reqIndex), nlErr)
+		}
+		if err := m.attachIoctl(s, uint64(st.Size)); err != nil {
+			cleanupSession()
+			return nil, err
+		}
+	}
+
+	tuneNBDQueue(s.index)
+
+	m.mu.Lock()
+	m.sessions[s.devPath] = s
+	m.mu.Unlock()
+
+	return &Device{
+		Path:        s.devPath,
+		Number:      s.index,
+		DirectIO:    s.directIO,
+		BackingFile: s.backingPath,
+		Netlink:     s.netlink,
+	}, nil
+}
+
+func makeSocketPairs(n int) (kernelFDs, userFDs []int, err error) {
+	kernelFDs = make([]int, 0, n)
+	userFDs = make([]int, 0, n)
+	for range n {
+		pair, pErr := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if pErr != nil {
+			closeFDs(kernelFDs)
+			closeFDs(userFDs)
+			return nil, nil, fmt.Errorf("socketpair: %w", pErr)
+		}
+		for _, sfd := range pair {
+			if err := unix.SetsockoptInt(sfd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, nbdSockBufBytes); err != nil {
+				_ = unix.SetsockoptInt(sfd, unix.SOL_SOCKET, unix.SO_SNDBUF, nbdSockBufBytes)
+			}
+			if err := unix.SetsockoptInt(sfd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, nbdSockBufBytes); err != nil {
+				_ = unix.SetsockoptInt(sfd, unix.SOL_SOCKET, unix.SO_RCVBUF, nbdSockBufBytes)
+			}
+		}
+		kernelFDs = append(kernelFDs, pair[0])
+		userFDs = append(userFDs, pair[1])
+	}
+	return kernelFDs, userFDs, nil
+}
+
+func closeFDs(fds []int) {
+	for _, fd := range fds {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	}
+}
+
+func serverFlags(readOnly bool) uint64 {
+	flags := uint64(nbdFlagHasFlags | nbdFlagSendFlush | nbdFlagSendFUA | nbdFlagSendTrim | nbdFlagSendWriteZeroes | nbdFlagCanMultiConn)
+	if readOnly {
+		flags |= nbdFlagReadOnly
+	}
+	return flags
+}
+
+func (m *Manager) attachNetlink(s *session, size uint64, reqIndex int, reconnect bool) error {
+	kernelFDs, userFDs, err := makeSocketPairs(s.conns)
+	if err != nil {
+		return err
+	}
+	s.startServers(userFDs)
+
+	var ab nlBuf
+	if reqIndex >= 0 {
+		ab.putU32(nbdAttrIndex, uint32(reqIndex))
+	}
+	ab.putU64(nbdAttrSizeBytes, size)
+	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
+	ab.putU64(nbdAttrTimeout, DefaultRequestTimeoutSeconds)
+	if s.deadTimeout > 0 {
+		ab.putU64(nbdAttrDeadConnTimeout, s.deadTimeout)
+	}
+	ab.putU64(nbdAttrServerFlags, serverFlags(s.readOnly))
+	ab.putU64(nbdAttrClientFlags, 0)
+	ab.putString(nbdAttrBackendID, s.backendID)
+	sockList := ab.beginNested(nbdAttrSockets)
+	for _, kfd := range kernelFDs {
+		item := ab.beginNested(nbdSockItem)
+		ab.putU32(nbdSockFD, uint32(kfd))
+		ab.endNested(item)
+	}
+	ab.endNested(sockList)
+
+	cmd := uint8(nbdNLCmdConnect)
+	if reconnect {
+		cmd = nbdNLCmdReconfigure
+	}
+	resp, nlErr := nlCall(s.nlFamily, cmd, ab.b)
+	closeFDs(kernelFDs)
+	if nlErr != nil {
+		s.stopUserSockets()
+		s.wg.Wait()
+		return fmt.Errorf("NBD netlink cmd=%d: %w", cmd, nlErr)
+	}
+	assigned := reqIndex
+	if attrs := parseNLAttrs(resp); len(attrs[nbdAttrIndex]) >= 4 {
+		assigned = int(binary.LittleEndian.Uint32(attrs[nbdAttrIndex][:4]))
+	}
+	if assigned < 0 {
+		s.stopUserSockets()
+		s.wg.Wait()
+		return errors.New("NBD_CMD_CONNECT did not return a device index")
+	}
+	s.index = assigned
+	s.devPath = fmt.Sprintf("/dev/nbd%d", assigned)
+	return nil
+}
+
+func (m *Manager) attachIoctl(s *session, size uint64) error {
+	idxs, err := devNBDIndices("/dev")
+	if err != nil || len(idxs) == 0 {
+		return fmt.Errorf("%w: no /dev/nbd* devices found", ErrNBDUnavailable)
+	}
+	var lastErr error
+	for _, idx := range idxs {
+		devPath := fmt.Sprintf("/dev/nbd%d", idx)
+		m.mu.Lock()
+		_, inUse := m.sessions[devPath]
+		m.mu.Unlock()
+		if inUse || isNBDInUseSysfs(idx) {
+			continue
+		}
+		devFD, oErr := openNBDDevice(devPath)
+		if oErr != nil {
+			lastErr = oErr
+			continue
+		}
+		if err := configureIoctlDevice(devFD, s, idx, devPath, size); err != nil {
+			_ = unix.Close(devFD)
+			lastErr = err
+			continue
+		}
+		s.index = idx
+		s.devPath = devPath
+		s.devFD = devFD
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = unix.EBUSY
+	}
+	return fmt.Errorf("no free /dev/nbd* device available: %w", lastErr)
+}
+
+func configureIoctlDevice(devFD int, s *session, idx int, devPath string, size uint64) error {
+	blocks := int(size / uint64(s.blockSize))
+	if err := unix.IoctlSetInt(devFD, nbdIoctlSetBlksize, int(s.blockSize)); err != nil {
+		return fmt.Errorf("NBD_SET_BLKSIZE %s: %w", devPath, err)
+	}
+	if err := unix.IoctlSetInt(devFD, nbdIoctlSetSizeBlocks, blocks); err != nil {
+		return fmt.Errorf("NBD_SET_SIZE_BLOCKS %s: %w", devPath, err)
+	}
+	if err := unix.IoctlSetInt(devFD, nbdIoctlSetFlags, int(serverFlags(s.readOnly))); err != nil {
+		return fmt.Errorf("NBD_SET_FLAGS %s: %w", devPath, err)
+	}
+	_ = unix.IoctlSetInt(devFD, nbdIoctlSetTimeout, DefaultRequestTimeoutSeconds)
+
+	kernelFDs, userFDs, err := makeSocketPairs(s.conns)
+	if err != nil {
+		return err
+	}
+	for i, kfd := range kernelFDs {
+		if err := unix.IoctlSetInt(devFD, nbdIoctlSetSock, kfd); err != nil {
+			_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+			closeFDs(kernelFDs)
+			closeFDs(userFDs)
+			return fmt.Errorf("NBD_SET_SOCK[%d] %s: %w", i, devPath, err)
+		}
+	}
+
+	s.kernelFDs = kernelFDs
+	s.startServers(userFDs)
+	s.doItDone = make(chan error, 1)
+	go func() {
+		s.doItDone <- unix.IoctlSetInt(devFD, nbdIoctlDoIt, 0)
+	}()
+
+	// Wait briefly for kernel to mark device active (pid file appears) or fail.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case dErr := <-s.doItDone:
+			_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+			s.stopUserSockets()
+			closeFDs(kernelFDs)
+			s.wg.Wait()
+			if dErr == nil {
+				dErr = errors.New("NBD_DO_IT exited prematurely")
+			}
+			return fmt.Errorf("NBD_DO_IT %s: %w", devPath, dErr)
+		default:
+		}
+		if isNBDInUseSysfs(idx) {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return nil
+}
+
+// Resize updates the exposed block device capacity online after the backing
+// file has been grown.
+func (m *Manager) Resize(devPath string, newSize int64) error {
+	if newSize <= 0 {
+		return fmt.Errorf("invalid NBD size %d", newSize)
+	}
+	m.mu.Lock()
+	s := m.sessions[devPath]
+	m.mu.Unlock()
+	if s == nil {
+		return fmt.Errorf("NBD device %s is not managed by this node", devPath)
+	}
+	if s.coalescer != nil {
+		if err := s.coalescer.flush(); err != nil {
+			return err
+		}
+	}
+	if !s.netlink {
+		blocks := int(newSize / int64(s.blockSize))
+		if err := unix.IoctlSetInt(s.devFD, nbdIoctlSetSizeBlocks, blocks); err != nil {
+			return fmt.Errorf("NBD_SET_SIZE_BLOCKS %s (online resize in ioctl mode requires netlink / hostNetwork): %w", devPath, err)
+		}
+		return nil
+	}
+
+	// Netlink online resize: update NBD_ATTR_SIZE_BYTES in place via
+	// NBD_CMD_RECONFIGURE without touching the live sockets. (Linux's
+	// nbd_genl_reconfigure only replaces sockets marked dead; passing fresh
+	// sockets while existing ones are alive and then closing the old sockets
+	// would drop all live connections.)
+	var ab nlBuf
+	ab.putU32(nbdAttrIndex, uint32(s.index))
+	ab.putU64(nbdAttrSizeBytes, uint64(newSize))
+	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
+	ab.putU64(nbdAttrTimeout, DefaultRequestTimeoutSeconds)
+	if s.deadTimeout > 0 {
+		ab.putU64(nbdAttrDeadConnTimeout, s.deadTimeout)
+	}
+	ab.putU64(nbdAttrServerFlags, serverFlags(s.readOnly))
+	ab.putU64(nbdAttrClientFlags, 0)
+	ab.putString(nbdAttrBackendID, s.backendID)
+
+	if _, nlErr := nlCall(s.nlFamily, nbdNLCmdReconfigure, ab.b); nlErr != nil {
+		return fmt.Errorf("NBD_CMD_RECONFIGURE resize %s: %w", devPath, nlErr)
+	}
+	return nil
+}
+
+// Detach disconnects devPath, flushes pending writes, stops its server
+// goroutines, and releases the backing file descriptor (and OFD lock).
+func (m *Manager) Detach(devPath string) error {
+	idx, ok := ParseNBDIndex(devPath)
+	if !ok {
+		return fmt.Errorf("invalid NBD device path %q", devPath)
+	}
+	m.mu.Lock()
+	s := m.sessions[devPath]
+	delete(m.sessions, devPath)
+	m.mu.Unlock()
+
+	if s == nil {
+		// Device may belong to a crashed process before reconnect: disconnect
+		// cleanly via netlink or ioctl if still active.
+		if fam, err := resolveNBDFamily(); err == nil {
+			var ab nlBuf
+			ab.putU32(nbdAttrIndex, uint32(idx))
+			_ = nlCallIgnoreMissing(fam, nbdNLCmdDisconnect, ab.b)
+			return nil
+		}
+		if devFD, err := openNBDDevice(devPath); err == nil {
+			_ = unix.IoctlSetInt(devFD, nbdIoctlDisconnect, 0)
+			_ = unix.IoctlSetInt(devFD, nbdIoctlClearQue, 0)
+			_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+			_ = unix.Close(devFD)
+		}
+		return nil
+	}
+
+	return s.detach(true)
+}
+
+// Close stops all in-process NBD servers during node plugin shutdown. Netlink
+// devices configured with DeadConnTimeout > 0 are left paused (not
+// disconnected) so mounted volumes survive plugin restarts and are reconnected
+// by the replacement process.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	for k, s := range m.sessions {
+		list = append(list, s)
+		delete(m.sessions, k)
+	}
+	m.mu.Unlock()
+	for _, s := range list {
+		disconnect := !s.netlink || s.deadTimeout == 0
+		_ = s.detach(disconnect)
+	}
+}
+
+// IsBackingFile reports whether devPath is currently served by this manager
+// for imagePath (matched by inode).
+func (m *Manager) IsBackingFile(devPath, imagePath string) (bool, error) {
+	var imgSt unix.Stat_t
+	if err := unix.Lstat(imagePath, &imgSt); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	s := m.sessions[devPath]
+	m.mu.Unlock()
+	if s != nil {
+		return s.backingDev == imgSt.Dev && s.backingIno == imgSt.Ino, nil
+	}
+	return false, nil
+}
+
+// FindByBackingFile lists active NBD devices managed for imagePath.
+func (m *Manager) FindByBackingFile(imagePath string) ([]Device, error) {
+	var imgSt unix.Stat_t
+	if err := unix.Lstat(imagePath, &imgSt); err != nil {
+		return nil, fmt.Errorf("stat %s: %w", imagePath, err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Device
+	for _, s := range m.sessions {
+		if s.backingDev == imgSt.Dev && s.backingIno == imgSt.Ino {
+			out = append(out, Device{
+				Path:        s.devPath,
+				Number:      s.index,
+				DirectIO:    s.directIO,
+				BackingFile: s.backingPath,
+				Netlink:     s.netlink,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *session) startServers(userFDs []int) {
+	s.mu.Lock()
+	s.userFDs = userFDs
+	s.mu.Unlock()
+	for _, ufd := range userFDs {
+		s.wg.Add(1)
+		go func(fd int) {
+			defer s.wg.Done()
+			s.serveConn(fd)
+		}(ufd)
+	}
+}
+
+func (s *session) stopUserSockets() {
+	s.mu.Lock()
+	fds := s.userFDs
+	s.userFDs = nil
+	s.mu.Unlock()
+	for _, fd := range fds {
+		_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+	}
+}
+
+func (s *session) detach(disconnect bool) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	if s.coalescer != nil {
+		_ = s.coalescer.close()
+	}
+	if !s.readOnly {
+		_ = unix.Fdatasync(s.fileFD)
+	}
+	if disconnect {
+		if s.netlink {
+			var ab nlBuf
+			ab.putU32(nbdAttrIndex, uint32(s.index))
+			_ = nlCallIgnoreMissing(s.nlFamily, nbdNLCmdDisconnect, ab.b)
+		} else if s.devFD >= 0 {
+			_ = unix.IoctlSetInt(s.devFD, nbdIoctlDisconnect, 0)
+			_ = unix.IoctlSetInt(s.devFD, nbdIoctlClearQue, 0)
+			_ = unix.IoctlSetInt(s.devFD, nbdIoctlClearSock, 0)
+		}
+	}
+	s.stopUserSockets()
+	if s.doItDone != nil {
+		select {
+		case <-s.doItDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	closeFDs(s.kernelFDs)
+	s.kernelFDs = nil
+	s.wg.Wait()
+	if s.devFD >= 0 {
+		_ = unix.Close(s.devFD)
+		s.devFD = -1
+	}
+	return unix.Close(s.fileFD)
+}
+
+type nbdReq struct {
+	flags  uint16
+	cmd    uint16
+	handle uint64
+	from   uint64
+	length uint32
+	bp     *[]byte
+	data   []byte
+}
+
+func (s *session) serveConn(sfd int) {
+	defer func() { _ = unix.Close(sfd) }()
+
+	var writeMu sync.Mutex
+	reqCh := make(chan nbdReq, 256)
+	var workersWG sync.WaitGroup
+	for range s.workers {
+		workersWG.Go(func() {
+			var repHdr [16]byte
+			binary.BigEndian.PutUint32(repHdr[0:4], nbdReplyMagic)
+			for r := range reqCh {
+				var opErr error
+				var rbp *[]byte
+				var rdata []byte
+				switch r.cmd {
+				case nbdCmdRead:
+					rbp, rdata = s.pool.get(int(r.length))
+					if s.coalescer != nil {
+						opErr = s.coalescer.read(rdata, int64(r.from))
+					} else {
+						opErr = preadFull(s.fileFD, rdata, int64(r.from))
+					}
+				case nbdCmdWrite:
+					if s.readOnly {
+						opErr = unix.EROFS
+					} else if s.coalescer != nil {
+						opErr = s.coalescer.write(r.data, int64(r.from), r.flags&nbdCmdFlagFUA != 0)
+					} else {
+						opErr = pwriteFull(s.fileFD, r.data, int64(r.from))
+						if opErr == nil && r.flags&nbdCmdFlagFUA != 0 {
+							opErr = unix.Fdatasync(s.fileFD)
+						}
+					}
+					s.pool.put(r.bp)
+				case nbdCmdFlush:
+					if !s.readOnly {
+						if s.coalescer != nil {
+							opErr = s.coalescer.flush()
+						} else {
+							opErr = unix.Fdatasync(s.fileFD)
+						}
+					}
+				case nbdCmdTrim, nbdCmdWriteZeroes:
+					if s.readOnly {
+						opErr = unix.EROFS
+					} else if s.coalescer != nil {
+						opErr = s.coalescer.trim(int64(r.from), int64(r.length))
+					} else {
+						opErr = fdBlockIO{fd: s.fileFD}.punchHole(int64(r.from), int64(r.length))
+					}
+				default:
+					opErr = unix.EINVAL
+				}
+
+				binary.BigEndian.PutUint32(repHdr[4:8], errnoToNBD(opErr))
+				binary.BigEndian.PutUint64(repHdr[8:16], r.handle)
+				writeMu.Lock()
+				var werr error
+				if r.cmd == nbdCmdRead && opErr == nil {
+					werr = writevFull(sfd, repHdr[:], rdata)
+				} else {
+					werr = writeFull(sfd, repHdr[:])
+				}
+				writeMu.Unlock()
+				if rbp != nil {
+					s.pool.put(rbp)
+				}
+				if werr != nil {
+					// Drain remaining queued write buffers if socket broke.
+					continue
+				}
+			}
+		})
+	}
+
+	var hdr [28]byte
+	for {
+		if err := readFull(sfd, hdr[:]); err != nil {
+			break
+		}
+		if binary.BigEndian.Uint32(hdr[0:4]) != nbdRequestMagic {
+			break
+		}
+		flags := binary.BigEndian.Uint16(hdr[4:6])
+		cmd := binary.BigEndian.Uint16(hdr[6:8])
+		handle := binary.BigEndian.Uint64(hdr[8:16])
+		from := binary.BigEndian.Uint64(hdr[16:24])
+		length := binary.BigEndian.Uint32(hdr[24:28])
+		if cmd == nbdCmdDisc {
+			break
+		}
+		req := nbdReq{flags: flags, cmd: cmd, handle: handle, from: from, length: length}
+		if cmd == nbdCmdWrite {
+			req.bp, req.data = s.pool.get(int(length))
+			if err := readFull(sfd, req.data); err != nil {
+				s.pool.put(req.bp)
+				break
+			}
+		}
+		reqCh <- req
+	}
+	close(reqCh)
+	workersWG.Wait()
+}
+
+func tuneNBDQueue(idx int) {
+	base := fmt.Sprintf("/sys/block/nbd%d/queue", idx)
+	settings := []struct {
+		file  string
+		value string
+	}{
+		{"scheduler", "none"},
+		{"max_sectors_kb", "4096"},
+		{"read_ahead_kb", "4096"},
+		{"wbt_lat_usec", "0"},
+		{"nomerges", "0"},
+	}
+	for _, s := range settings {
+		_ = os.WriteFile(filepath.Join(base, s.file), []byte(s.value), 0)
+	}
+}
+
+func openNBDDevice(devPath string) (int, error) {
+	if !IsNBDDevicePath(devPath) {
+		return -1, fmt.Errorf("invalid NBD device path %q", devPath)
+	}
+	fd, err := unix.Open(devPath, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK || unix.Major(st.Rdev) != nbdMajor {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("%s is not an NBD block device", devPath)
+	}
+	return fd, nil
+}
+
+func isNBDInUseSysfs(idx int) bool {
+	if _, err := os.Stat(fmt.Sprintf("/sys/block/nbd%d/pid", idx)); err == nil {
+		return true
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/sys/block/nbd%d/size", idx)); err == nil {
+		if n, pErr := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); pErr == nil && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func devNBDIndices(devDir string) ([]int, error) {
+	dir, err := os.Open(devDir)
+	if err != nil {
+		return nil, err
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, name := range names {
+		if !strings.HasPrefix(name, "nbd") {
+			continue
+		}
+		numStr := strings.TrimPrefix(name, "nbd")
+		if numStr == "" {
+			continue
+		}
+		valid := true
+		for i := range len(numStr) {
+			if numStr[i] < '0' || numStr[i] > '9' {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		if n, err := strconv.Atoi(numStr); err == nil && n >= 0 {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// --- Low-level I/O & Generic Netlink helpers ---
+
+func writevFull(fd int, hdr, payload []byte) error {
+	if len(payload) == 0 {
+		return writeFull(fd, hdr)
+	}
+	var iovs [2][]byte
+	for len(hdr) > 0 || len(payload) > 0 {
+		var slice [][]byte
+		switch {
+		case len(hdr) > 0 && len(payload) > 0:
+			iovs[0], iovs[1] = hdr, payload
+			slice = iovs[:2]
+		case len(hdr) > 0:
+			iovs[0] = hdr
+			slice = iovs[:1]
+		default:
+			iovs[0] = payload
+			slice = iovs[:1]
+		}
+		n, err := unix.Writev(fd, slice)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(hdr) > 0 {
+			if n >= len(hdr) {
+				n -= len(hdr)
+				hdr = nil
+			} else {
+				hdr = hdr[n:]
+				n = 0
+			}
+		}
+		if n > 0 {
+			payload = payload[n:]
+		}
+	}
+	return nil
+}
+
+func writeFull(fd int, b []byte) error {
+	for len(b) > 0 {
+		n, err := unix.Write(fd, b)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func readFull(fd int, b []byte) error {
+	for len(b) > 0 {
+		n, err := unix.Read(fd, b)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func preadFull(fd int, b []byte, off int64) error {
+	for len(b) > 0 {
+		n, err := unix.Pread(fd, b, off)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			clear(b)
+			return nil
+		}
+		b = b[n:]
+		off += int64(n)
+	}
+	return nil
+}
+
+func pwriteFull(fd int, b []byte, off int64) error {
+	for len(b) > 0 {
+		n, err := unix.Pwrite(fd, b, off)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+		off += int64(n)
+	}
+	return nil
+}
+
+func errnoToNBD(err error) uint32 {
+	if err == nil {
+		return 0
+	}
+	if e, ok := errors.AsType[syscall.Errno](err); ok {
+		return uint32(e)
+	}
+	return uint32(unix.EIO)
+}
+
+type nlBuf struct {
+	b []byte
+}
+
+func (n *nlBuf) pad4() {
+	for len(n.b)%4 != 0 {
+		n.b = append(n.b, 0)
+	}
+}
+
+func (n *nlBuf) putAttr(typ uint16, payload []byte) {
+	start := len(n.b)
+	n.b = append(n.b, 0, 0, 0, 0)
+	n.b = append(n.b, payload...)
+	binary.LittleEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
+	binary.LittleEndian.PutUint16(n.b[start+2:start+4], typ)
+	n.pad4()
+}
+
+//nolint:unparam // distinct netlink attribute constants (NBD_ATTR_INDEX, NBD_SOCK_FD) share value 1
+func (n *nlBuf) putU32(typ uint16, v uint32) {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	n.putAttr(typ, b[:])
+}
+
+func (n *nlBuf) putU64(typ uint16, v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	n.putAttr(typ, b[:])
+}
+
+func (n *nlBuf) putString(typ uint16, s string) {
+	n.putAttr(typ, append([]byte(s), 0))
+}
+
+func (n *nlBuf) beginNested(typ uint16) int {
+	start := len(n.b)
+	n.b = append(n.b, 0, 0, 0, 0)
+	binary.LittleEndian.PutUint16(n.b[start+2:start+4], typ|nlaFNested)
+	return start
+}
+
+func (n *nlBuf) endNested(start int) {
+	binary.LittleEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
+	n.pad4()
+}
+
+func nlCall(family uint16, cmd uint8, attrs []byte) ([]byte, error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_GENERIC)
+	if err != nil {
+		return nil, fmt.Errorf("netlink socket: %w", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return nil, fmt.Errorf("netlink bind: %w", err)
+	}
+	totalLen := uint32(unix.NLMSG_HDRLEN + 4 + len(attrs))
+	msg := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(msg[0:4], totalLen)
+	binary.LittleEndian.PutUint16(msg[4:6], family)
+	binary.LittleEndian.PutUint16(msg[6:8], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
+	binary.LittleEndian.PutUint32(msg[8:12], 1)
+	msg[16] = cmd
+	msg[17] = 1
+	copy(msg[20:], attrs)
+	if err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return nil, fmt.Errorf("netlink send: %w", err)
+	}
+
+	buf := make([]byte, 16384)
+	var dataPayload []byte
+	for {
+		n, _, err := unix.Recvfrom(fd, buf, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("netlink recv: %w", err)
+		}
+		p := buf[:n]
+		for len(p) >= unix.NLMSG_HDRLEN {
+			mlen := int(binary.LittleEndian.Uint32(p[0:4]))
+			mtype := binary.LittleEndian.Uint16(p[4:6])
+			if mlen < unix.NLMSG_HDRLEN || mlen > len(p) {
+				break
+			}
+			if mtype == unix.NLMSG_ERROR {
+				if mlen < unix.NLMSG_HDRLEN+4 {
+					return nil, errors.New("short NLMSG_ERROR")
+				}
+				code := int32(binary.LittleEndian.Uint32(p[unix.NLMSG_HDRLEN : unix.NLMSG_HDRLEN+4]))
+				if code != 0 {
+					return nil, syscall.Errno(-code)
+				}
+				return dataPayload, nil
+			}
+			if mlen >= unix.NLMSG_HDRLEN+4 {
+				dataPayload = append([]byte(nil), p[unix.NLMSG_HDRLEN+4:mlen]...)
+			}
+			aligned := (mlen + 3) &^ 3
+			if aligned >= len(p) {
+				break
+			}
+			p = p[aligned:]
+		}
+	}
+}
+
+func nlCallIgnoreMissing(family uint16, cmd uint8, attrs []byte) error {
+	_, err := nlCall(family, cmd, attrs)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENODEV) {
+		return nil
+	}
+	return err
+}
+
+func parseNLAttrs(b []byte) map[uint16][]byte {
+	out := make(map[uint16][]byte)
+	for len(b) >= 4 {
+		alen := int(binary.LittleEndian.Uint16(b[0:2]))
+		atyp := binary.LittleEndian.Uint16(b[2:4]) &^ nlaFNested
+		if alen < 4 || alen > len(b) {
+			break
+		}
+		out[atyp] = b[4:alen]
+		aligned := (alen + 3) &^ 3
+		if aligned > len(b) {
+			break
+		}
+		b = b[aligned:]
+	}
+	return out
+}
+
+func resolveNBDFamily() (uint16, error) {
+	var ab nlBuf
+	ab.putString(ctrlAttrFamilyName, "nbd")
+	resp, err := nlCall(genlIDCtrl, ctrlCmdGetFamily, ab.b)
+	if err != nil {
+		return 0, fmt.Errorf("resolve nbd genl family: %w", err)
+	}
+	attrs := parseNLAttrs(resp)
+	idB, ok := attrs[ctrlAttrFamilyID]
+	if !ok || len(idB) < 2 {
+		return 0, ErrNBDUnavailable
+	}
+	return binary.LittleEndian.Uint16(idB[:2]), nil
+}
