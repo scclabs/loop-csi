@@ -164,6 +164,16 @@ func readFileNoFollow(path string) ([]byte, error) {
 // ensurePoolPathSafe verifies that every existing component from poolRoot down
 // to targetPath is inside poolRoot and is not a symlink.
 func ensurePoolPathSafe(poolRoot, targetPath string) error {
+	if poolRoot == "" || targetPath == "" || strings.ContainsRune(poolRoot, 0) || strings.ContainsRune(targetPath, 0) {
+		return fmt.Errorf("invalid path %q for pool root %q", targetPath, poolRoot)
+	}
+	for part := range strings.SplitSeq(targetPath, string(filepath.Separator)) {
+		if part == ".." {
+			return fmt.Errorf("path %q must not contain '..'", targetPath)
+		}
+	}
+	poolRoot = filepath.Clean(poolRoot)
+	targetPath = filepath.Clean(targetPath)
 	var rel string
 	if poolRoot == "/" {
 		if !strings.HasPrefix(targetPath, "/") || len(targetPath) <= 1 {

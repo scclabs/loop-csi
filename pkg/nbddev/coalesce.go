@@ -40,6 +40,7 @@ type blockIO interface {
 	pwrite(src []byte, off int64) error
 	fdatasync() error
 	punchHole(off, length int64) error
+	writeZeroes(off, length int64, fua bool) error
 }
 
 // allocAligned allocates a 4096-byte aligned slice for O_DIRECT I/O.
@@ -128,10 +129,15 @@ type writeCoalescer struct {
 	// activeCount == len(slots) + len(flushing). When 0, reads and small
 	// random writes bypass mu completely.
 	activeCount atomic.Int32
+	// hasWriteErr tracks whether an asynchronous writeback failed since the
+	// last flush(), so NBD_CMD_FLUSH never falsely reports durability after a
+	// background or evicted stripe write fails.
+	hasWriteErr atomic.Bool
 
 	mu       sync.Mutex
 	slots    map[int64]*coalesceSlot
 	flushing map[int64]chan struct{}
+	writeErr error
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -204,11 +210,27 @@ func (c *writeCoalescer) writeSlot(sl *coalesceSlot) error {
 	err := c.io.pwrite(sl.buf[sl.start:sl.end], base+sl.start)
 	c.pool.put(sl.bp)
 	c.mu.Lock()
+	if err != nil && c.writeErr == nil {
+		c.writeErr = err
+		c.hasWriteErr.Store(true)
+	}
 	if ch, ok := c.flushing[sl.blkIdx]; ok {
 		delete(c.flushing, sl.blkIdx)
 		close(ch)
 	}
 	c.updateActiveLocked()
+	c.mu.Unlock()
+	return err
+}
+
+func (c *writeCoalescer) takeWriteErr() error {
+	if !c.hasWriteErr.Load() {
+		return nil
+	}
+	c.mu.Lock()
+	err := c.writeErr
+	c.writeErr = nil
+	c.hasWriteErr.Store(false)
 	c.mu.Unlock()
 	return err
 }
@@ -405,7 +427,7 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 
 func (c *writeCoalescer) flushAll() error {
 	if c.activeCount.Load() == 0 {
-		return nil
+		return c.takeWriteErr()
 	}
 	for {
 		var toFlush []*coalesceSlot
@@ -439,6 +461,7 @@ func (c *writeCoalescer) flushAll() error {
 			}
 			wg.Wait()
 			if ep := firstErr.Load(); ep != nil {
+				_ = c.takeWriteErr()
 				return *ep
 			}
 			continue
@@ -447,7 +470,7 @@ func (c *writeCoalescer) flushAll() error {
 			<-waitCh
 			continue
 		}
-		return nil
+		return c.takeWriteErr()
 	}
 }
 
@@ -468,4 +491,16 @@ func (c *writeCoalescer) trim(off, length int64) error {
 		return err
 	}
 	return c.io.punchHole(off, length)
+}
+
+func (c *writeCoalescer) writeZeroes(off, length int64, fua bool) error {
+	if length <= 0 {
+		return nil
+	}
+	firstBlk := off / c.stripeSize
+	lastBlk := (off + length - 1) / c.stripeSize
+	if err := c.waitAndEvict(firstBlk, lastBlk); err != nil {
+		return err
+	}
+	return c.io.writeZeroes(off, length, fua)
 }

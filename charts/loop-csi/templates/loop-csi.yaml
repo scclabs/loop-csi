@@ -3,6 +3,10 @@
 {{- $driver := .Values.driverName | default "loop.csi.scclabs.dev" }}
 {{- $kubelet := .Values.kubeletDir | default "/var/lib/kubelet" }}
 {{- $healthPort := .Values.healthPort | default 9808 }}
+{{- $nodeHealthPort := $healthPort }}
+{{- if and .Values.node (hasKey .Values.node "healthPort") (ne (toString .Values.node.healthPort) "") }}
+{{- $nodeHealthPort = int .Values.node.healthPort }}
+{{- end }}
 {{- $leaseInterval := .Values.leaseInterval | default "10s" }}
 {{- $leaseTTL := .Values.leaseTTL | default "45s" }}
 {{- $logLevel := .Values.logLevel | default "info" }}
@@ -10,6 +14,10 @@
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- if not .Values.pools }}
 {{- fail "pools must list at least one pool (name and path)" }}
+{{- end }}
+{{- range .Values.pools }}
+{{- $_ := required "pools[].name is required" .name }}
+{{- $_ := required "pools[].path is required" .path }}
 {{- end }}
 {{- $podInfoOnMount := true }}
 {{- if hasKey .Values "podInfoOnMount" }}
@@ -43,11 +51,23 @@
 {{- end }}
 {{- $copyBandwidthLimit := "0" }}
 {{- if and (hasKey .Values "copyBandwidthLimit") (ne (toString .Values.copyBandwidthLimit) "") }}
-{{- $copyBandwidthLimit = toString .Values.copyBandwidthLimit }}
+{{- $copyBandwidthLimit = include "loop-csi.numOrStr" .Values.copyBandwidthLimit }}
 {{- end }}
-{{- $maxVolumesPerNode := 0 }}
-{{- if hasKey .Values "maxVolumesPerNode" }}
-{{- $maxVolumesPerNode = .Values.maxVolumesPerNode }}
+{{- $maxVolumesPerNode := "0" }}
+{{- if and (hasKey .Values "maxVolumesPerNode") (ne (toString .Values.maxVolumesPerNode) "") }}
+{{- $maxVolumesPerNode = include "loop-csi.numOrStr" .Values.maxVolumesPerNode }}
+{{- end }}
+{{- $orphanCleanupInterval := "1h" }}
+{{- if and (hasKey .Values "orphanCleanupInterval") (ne (toString .Values.orphanCleanupInterval) "") }}
+{{- $orphanCleanupInterval = include "loop-csi.numOrStr" .Values.orphanCleanupInterval }}
+{{- end }}
+{{- $orphanMinAge := "1h" }}
+{{- if and (hasKey .Values "orphanMinAge") (ne (toString .Values.orphanMinAge) "") }}
+{{- $orphanMinAge = include "loop-csi.numOrStr" .Values.orphanMinAge }}
+{{- end }}
+{{- $orphanEphemeralGrace := "1h" }}
+{{- if and (hasKey .Values "orphanEphemeralGrace") (ne (toString .Values.orphanEphemeralGrace) "") }}
+{{- $orphanEphemeralGrace = include "loop-csi.numOrStr" .Values.orphanEphemeralGrace }}
 {{- end }}
 {{- $maxConcurrentTrims := 2 }}
 {{- if hasKey .Values "maxConcurrentTrims" }}
@@ -55,6 +75,7 @@
 {{- end }}
 {{- $metricsEnabled := false }}
 {{- $metricsPort := 9809 }}
+{{- $nodeMetricsPort := 9809 }}
 {{- $smEnabled := false }}
 {{- if .Values.metrics }}
 {{- if hasKey .Values.metrics "enabled" }}
@@ -64,10 +85,14 @@
 {{- end }}
 {{- with .Values.metrics.port }}
 {{- $metricsPort = int . }}
+{{- $nodeMetricsPort = int . }}
 {{- end }}
 {{- if .Values.metrics.serviceMonitor }}
 {{- $smEnabled = .Values.metrics.serviceMonitor.enabled }}
 {{- end }}
+{{- end }}
+{{- if and .Values.node (hasKey .Values.node "metricsPort") (ne (toString .Values.node.metricsPort) "") }}
+{{- $nodeMetricsPort = int .Values.node.metricsPort }}
 {{- end }}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
@@ -84,7 +109,7 @@ spec:
   storageCapacity: {{ $storageCapacity }}
   fsGroupPolicy: {{ .Values.fsGroupPolicy | default "File" }}
   volumeLifecycleModes:
-    {{- range (.Values.volumeLifecycleModes | default (list "Persistent" "Ephemeral")) }}
+    {{- range (.Values.volumeLifecycleModes | default (list "Persistent")) }}
     - {{ . }}
     {{- end }}
 ---
@@ -135,14 +160,19 @@ rules:
     verbs: ["get", "list", "watch"]
   {{- end }}
   - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses", "csinodes", "volumeattributesclasses"]
+    resources:
+      - "storageclasses"
+      - "csinodes"
+      {{- if $vacEnabled }}
+      - "volumeattributesclasses"
+      {{- end }}
     verbs: ["get", "list", "watch"]
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots", "volumesnapshotclasses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshotcontents"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshotcontents/status"]
     verbs: ["update", "patch"]
@@ -253,6 +283,7 @@ spec:
             - --mode=controller
             - --driver-name={{ $driver }}
             - --endpoint=unix:///csi/csi.sock
+            - --lease-interval={{ $leaseInterval }}
             - --lease-ttl={{ $leaseTTL }}
             - --log-level={{ $logLevel }}
             {{- if $metricsEnabled }}
@@ -264,9 +295,9 @@ spec:
             - --copy-bandwidth-limit={{ $copyBandwidthLimit }}
             - --pool-reserve-percent={{ $poolReservePercent }}
             - --overprovision-ratio={{ $overprovisionRatio }}
-            - --orphan-cleanup-interval={{ .Values.orphanCleanupInterval | default "1h" }}
-            - --orphan-min-age={{ .Values.orphanMinAge | default "1h" }}
-            - --orphan-ephemeral-grace={{ .Values.orphanEphemeralGrace | default "1h" }}
+            - --orphan-cleanup-interval={{ $orphanCleanupInterval }}
+            - --orphan-min-age={{ $orphanMinAge }}
+            - --orphan-ephemeral-grace={{ $orphanEphemeralGrace }}
             - --image-templates={{ ne .Values.imageTemplates false }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ .path }}
@@ -526,7 +557,7 @@ spec:
             - --lease-ttl={{ $leaseTTL }}
             - --log-level={{ $logLevel }}
             {{- if $metricsEnabled }}
-            - --metrics-addr=:{{ $metricsPort }}
+            - --metrics-addr=:{{ $nodeMetricsPort }}
             {{- end }}
             - --enable-topology={{ $enableTopology }}
             - --max-volumes-per-node={{ $maxVolumesPerNode }}
@@ -549,10 +580,10 @@ spec:
                   fieldPath: spec.nodeName
           ports:
             - name: healthz
-              containerPort: {{ $healthPort }}
+              containerPort: {{ $nodeHealthPort }}
             {{- if $metricsEnabled }}
             - name: metrics
-              containerPort: {{ $metricsPort }}
+              containerPort: {{ $nodeMetricsPort }}
               protocol: TCP
             {{- end }}
           livenessProbe:
@@ -592,7 +623,7 @@ spec:
           image: {{ .Values.sidecars.livenessProbe }}
           args:
             - --csi-address=/csi/csi.sock
-            - --http-endpoint=:{{ $healthPort }}
+            - --http-endpoint=:{{ $nodeHealthPort }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -707,7 +738,7 @@ spec:
   type: ClusterIP
   ports:
     - name: metrics
-      port: {{ $metricsPort }}
+      port: {{ $nodeMetricsPort }}
       targetPort: metrics
       protocol: TCP
   selector:
@@ -744,7 +775,7 @@ spec:
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: {{ .name }}
+  name: {{ required "storageClasses[].name is required" .name }}
   labels:
     {{- include "loop-csi.labels" $ | nindent 4 }}
   {{- if .isDefaultClass }}
@@ -763,7 +794,9 @@ mountOptions:
 {{- end }}
 parameters:
   {{- $sc := . }}
-  pool: {{ .pool | quote }}
+  {{- with .pool }}
+  pool: {{ toString . | quote }}
+  {{- end }}
   {{- $dio := "required" }}
   {{- if hasKey . "directIO" }}
   {{- if eq (kindOf .directIO) "bool" }}
@@ -777,14 +810,20 @@ parameters:
   ioBackend: {{ toString . | lower | quote }}
   {{- end }}
   readOnlyMode: {{ .readOnlyMode | default "mount" | quote }}
-  trimOnUnmount: {{ ternary "true" "false" (ne (toString .trimOnUnmount) "false") | quote }}
+  {{- if and (hasKey . "trimOnUnmount") (ne (kindOf .trimOnUnmount) "invalid") (ne (toString .trimOnUnmount) "") }}
+  trimOnUnmount: {{ include "loop-csi.boolParam" .trimOnUnmount | quote }}
+  {{- else }}
+  trimOnUnmount: "true"
+  {{- end }}
   {{- if hasKey . "trimMinLength" }}
   {{- if and (ne (kindOf .trimMinLength) "invalid") (ne (toString .trimMinLength) "") }}
-  trimMinLength: {{ toString .trimMinLength | quote }}
+  trimMinLength: {{ include "loop-csi.numOrStr" .trimMinLength | quote }}
   {{- end }}
   {{- end }}
-  {{- if eq (toString .mmp) "false" }}
+  {{- if and (hasKey . "mmp") (ne (kindOf .mmp) "invalid") (ne (toString .mmp) "") }}
+  {{- if eq (include "loop-csi.boolParam" .mmp) "false" }}
   mmp: "false"
+  {{- end }}
   {{- end }}
   {{- with .fsType }}
   fsType: {{ toString . | quote }}
@@ -794,17 +833,17 @@ parameters:
   {{- end }}
   {{- if hasKey . "allowBlockMode" }}
   {{- if and (ne (kindOf .allowBlockMode) "invalid") (ne (toString .allowBlockMode) "") }}
-  allowBlockMode: {{ ternary "true" "false" (eq (toString .allowBlockMode) "true") | quote }}
+  allowBlockMode: {{ include "loop-csi.boolParam" .allowBlockMode | quote }}
   {{- end }}
   {{- end }}
   {{- if hasKey . "bytesPerInode" }}
   {{- if and (ne (kindOf .bytesPerInode) "invalid") (ne (toString .bytesPerInode) "") }}
-  bytesPerInode: {{ toString .bytesPerInode | quote }}
+  bytesPerInode: {{ include "loop-csi.numOrStr" .bytesPerInode | quote }}
   {{- end }}
   {{- end }}
   {{- if hasKey . "reservedBlocksPercentage" }}
   {{- if and (ne (kindOf .reservedBlocksPercentage) "invalid") (ne (toString .reservedBlocksPercentage) "") }}
-  reservedBlocksPercentage: {{ toString .reservedBlocksPercentage | quote }}
+  reservedBlocksPercentage: {{ include "loop-csi.numOrStr" .reservedBlocksPercentage | quote }}
   {{- end }}
   {{- end }}
   {{- with .trimInterval }}
@@ -812,7 +851,7 @@ parameters:
   {{- end }}
   {{- if hasKey . "allowLiveClone" }}
   {{- if and (ne (kindOf .allowLiveClone) "invalid") (ne (toString .allowLiveClone) "") }}
-  allowLiveClone: {{ ternary "true" "false" (eq (toString .allowLiveClone) "true") | quote }}
+  allowLiveClone: {{ include "loop-csi.boolParam" .allowLiveClone | quote }}
   {{- end }}
   {{- end }}
   {{- with .cloneStrategy }}
@@ -820,14 +859,14 @@ parameters:
   {{- end }}
   {{- if hasKey . "encrypted" }}
   {{- if and (ne (kindOf .encrypted) "invalid") (ne (toString .encrypted) "") }}
-  encrypted: {{ ternary "true" "false" (eq (toString .encrypted) "true") | quote }}
+  encrypted: {{ include "loop-csi.boolParam" .encrypted | quote }}
   {{- end }}
   {{- end }}
   {{- range $k := (list "iopsLimit" "readIopsLimit" "writeIopsLimit" "bpsLimit" "readBpsLimit" "writeBpsLimit") }}
   {{- if hasKey $sc $k }}
   {{- $val := index $sc $k }}
   {{- if and (ne (kindOf $val) "invalid") (ne (toString $val) "") }}
-  {{ $k }}: {{ toString $val | quote }}
+  {{ $k }}: {{ include "loop-csi.numOrStr" $val | quote }}
   {{- end }}
   {{- end }}
   {{- end }}
@@ -854,5 +893,9 @@ driver: {{ $driver }}
 deletionPolicy: {{ .deletionPolicy | default "Delete" }}
 parameters:
   snapshotStrategy: {{ .strategy | default "auto" | quote }}
-  allowLiveCopy: {{ ternary "true" "false" (eq (toString .allowLiveCopy) "true") | quote }}
+  {{- if and (hasKey . "allowLiveCopy") (ne (kindOf .allowLiveCopy) "invalid") (ne (toString .allowLiveCopy) "") }}
+  allowLiveCopy: {{ include "loop-csi.boolParam" .allowLiveCopy | quote }}
+  {{- else }}
+  allowLiveCopy: "false"
+  {{- end }}
 {{- end }}

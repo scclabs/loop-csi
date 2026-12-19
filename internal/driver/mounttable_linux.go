@@ -20,9 +20,16 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// mountTableMaxAge bounds how long a cached mount table may be reused without
+// a mountinfo poll(2) event. Kernel-initiated ext4 errors=remount-ro does not
+// bump mnt_namespace->event (so poll(2) never reports POLLPRI|POLLERR); a
+// short TTL ensures remount-ro is still surfaced promptly.
+const mountTableMaxAge = 5 * time.Second
 
 // mountTableCache keeps /proc/self/mountinfo open and re-reads it only when
 // the kernel reports a change of the mount namespace: poll(2) on the file
@@ -34,13 +41,14 @@ import (
 // an *os.File with its epoll instance, and epoll's own readiness checks
 // consume the namespace event before this poll could see it.
 type mountTableCache struct {
-	mu     sync.Mutex
-	fd     int
-	open   bool
-	dirty  bool
-	pollFD [1]unix.PollFd
-	buf    []byte
-	table  atomic.Pointer[map[string]MountState]
+	mu         sync.Mutex
+	fd         int
+	open       bool
+	dirty      bool
+	lastReload time.Time
+	pollFD     [1]unix.PollFd
+	buf        []byte
+	table      atomic.Pointer[map[string]MountState]
 }
 
 var procMountTable mountTableCache
@@ -74,7 +82,7 @@ func (c *mountTableCache) refresh() error {
 	if changed {
 		c.dirty = true
 	}
-	if !c.dirty && c.table.Load() != nil {
+	if !c.dirty && c.table.Load() != nil && time.Since(c.lastReload) < mountTableMaxAge {
 		return nil
 	}
 	return c.reload()
@@ -127,5 +135,6 @@ func (c *mountTableCache) reload() error {
 	table := parseMountTable(data)
 	c.table.Store(&table)
 	c.dirty = false
+	c.lastReload = time.Now()
 	return nil
 }

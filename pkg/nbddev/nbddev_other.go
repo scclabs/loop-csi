@@ -49,6 +49,9 @@ func (*Manager) Resize(string, int64) error { return errUnsupported }
 // Detach is only supported on Linux.
 func (*Manager) Detach(string) error { return errUnsupported }
 
+// DetachMatching is only supported on Linux.
+func (*Manager) DetachMatching(string, string, string) error { return errUnsupported }
+
 // Close is a no-op on non-Linux systems.
 func (*Manager) Close() {}
 

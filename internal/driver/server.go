@@ -126,9 +126,27 @@ func ServeWithOptions(ctx context.Context, endpoint string, identity csi.Identit
 	if node != nil {
 		csi.RegisterNodeServer(srv, node)
 	}
+	const grpcGracefulStopTimeout = 15 * time.Second
+	serveDone := make(chan struct{})
+	defer close(serveDone)
 	go func() {
-		<-ctx.Done()
-		srv.GracefulStop()
+		select {
+		case <-ctx.Done():
+		case <-serveDone:
+			return
+		}
+		stopped := make(chan struct{})
+		go func() {
+			srv.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(grpcGracefulStopTimeout):
+			log.Info("GracefulStop timed out; forcing gRPC server stop", "timeout", grpcGracefulStopTimeout)
+			srv.Stop()
+			<-stopped
+		}
 	}()
 	log.Info("Serving CSI", "endpoint", endpoint)
 	return srv.Serve(lis)

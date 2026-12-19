@@ -72,6 +72,7 @@ type NBDHost interface {
 	ReconnectNBD(devPath string, f *os.File, opts nbddev.Options) (*nbddev.Device, error)
 	ResizeNBD(devPath string, newSize int64) error
 	DetachNBD(devPath string) error
+	DetachNBDMatching(devPath, image, backendID string) error
 	NBDMatches(devPath, image string) (bool, error)
 	CloseNBD()
 }

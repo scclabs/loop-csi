@@ -153,11 +153,13 @@ type nodeVolume struct {
 	TrimInterval  time.Duration `json:"trimInterval,omitempty"`
 	QoS           QoSLimits     `json:"qos,omitempty"`
 
-	mu           sync.Mutex
-	poolRoot     string
-	acquired     time.Time
-	lastAttrsRaw []byte
-	heartbeat    atomic.Pointer[heartbeat]
+	mu                 sync.Mutex
+	saveMu             sync.Mutex
+	poolRoot           string
+	acquired           time.Time
+	lastAttrsRaw       []byte
+	heartbeat          atomic.Pointer[heartbeat]
+	nbdReconnectFailed bool
 	// attrsDirty is set by the node agent when the controller announced an
 	// attrs.json change through the inbox.
 	attrsDirty atomic.Bool
@@ -336,6 +338,9 @@ func (n *NodeServer) Start(ctx context.Context) error {
 		n.legacyFreezeUntil = time.Now().Add(DefaultLegacyFreezeWindow)
 	case w > 0:
 		n.legacyFreezeUntil = time.Now().Add(w)
+	default:
+		// Negative disables legacy per-volume freeze.req polling.
+		n.legacyFreezeUntil = time.Unix(1, 0)
 	}
 	n.agentKick = make(chan struct{}, 1)
 	if !validNodeName(n.NodeID) {
@@ -430,7 +435,7 @@ func (n *NodeServer) recover(ctx context.Context, file string) error {
 	if err := n.save(id, &v); err != nil {
 		return err
 	}
-	if rw {
+	if rw && !v.nbdReconnectFailed {
 		n.startHeartbeat(&v)
 	}
 	return nil
@@ -442,15 +447,20 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 		if v.FSType == "" {
 			v.FSType = FSTypeExt4
 		}
-		st, err := n.Host.MountState(v.Mount)
-		if err != nil {
-			return false, err
+		st, mErr := n.Host.MountState(v.Mount)
+		if mErr != nil {
+			return false, mErr
 		}
 		if !st.Mounted {
 			return true, n.recoverDroppedFS(ctx, v, live, file, log)
 		}
-		if v.Backend == IOBackendNBD && len(live) > 0 && v.Device != "" {
-			n.reconnectNBDOnRecover(v, log)
+		if v.Backend == IOBackendNBD && v.Device != "" {
+			// Always reconnect a mounted NBD device even when len(live) == 0
+			// so teardown can flush, trim, and unmount cleanly instead of
+			// blocking until the kernel dead-connection timeout fires.
+			if rErr := n.reconnectNBDOnRecover(v, log); rErr != nil {
+				v.nbdReconnectFailed = true
+			}
 		}
 		if v.Mode == ModeReadWrite {
 			// A previous loop-csi-node process may have been SIGKILLed mid-freeze;
@@ -473,7 +483,9 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 	case ModeBlock:
 		if len(live) > 0 {
 			if v.Backend == IOBackendNBD && v.Device != "" {
-				n.reconnectNBDOnRecover(v, log)
+				if rErr := n.reconnectNBDOnRecover(v, log); rErr != nil {
+					v.nbdReconnectFailed = true
+				}
 			} else {
 				n.recoverBlockDevice(v, log)
 			}
@@ -488,7 +500,9 @@ func (n *NodeServer) recoverDroppedFS(ctx context.Context, v *nodeVolume, live [
 	// The node rebooted or someone unmounted it: release residual kernel state.
 	log.Info("Dropping state of a volume that is no longer mounted")
 	for _, t := range live {
-		_ = n.Host.Unmount(t)
+		if err := n.Host.Unmount(t); err != nil {
+			return fmt.Errorf("unmount stale target %s: %w", t, err)
+		}
 	}
 	if !v.QoS.IsZero() && n.QoS != nil {
 		for _, podUID := range v.allPodUIDs() {
@@ -500,15 +514,23 @@ func (n *NodeServer) recoverDroppedFS(ctx context.Context, v *nodeVolume, live [
 			return fmt.Errorf("close LUKS mapper %s: %w", v.CryptName, err)
 		}
 	}
-	n.releaseLoops(v, log)
+	detached, _ := n.releaseLoops(v, log)
 	if v.Mode == ModeReadWrite {
-		_ = waitWriteLockReleased(v.Image, lockReleaseTimeout)
+		ownLease := false
+		if v.Lease != "" {
+			if l, err := readLease(v.Lease); err == nil && l != nil && l.Node == n.NodeID {
+				ownLease = true
+			}
+		}
+		if detached || ownLease {
+			_ = waitWriteLockReleased(v.Image, lockReleaseTimeout)
+		}
 		if v.Lease != "" {
 			_ = removeLease(v.Lease, n.NodeID)
 		}
 	}
 	_ = os.Remove(v.Mount)
-	cleanupEphemeralDir(v, log)
+	n.cleanupEphemeralDir(v, log)
 	return os.Remove(file)
 }
 
@@ -579,7 +601,25 @@ func (n *NodeServer) refreshAttrsOnRecover(v *nodeVolume, log logr.Logger) {
 }
 
 func (n *NodeServer) save(id VolumeID, v *nodeVolume) error {
+	v.saveMu.Lock()
+	defer v.saveMu.Unlock()
 	v.mu.Lock()
+	b, err := json.Marshal(v)
+	v.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(n.stateFile(id), b)
+}
+
+func (n *NodeServer) saveIfNotTearingDown(id VolumeID, v *nodeVolume) error {
+	v.saveMu.Lock()
+	defer v.saveMu.Unlock()
+	v.mu.Lock()
+	if v.TearingDown {
+		v.mu.Unlock()
+		return nil
+	}
 	b, err := json.Marshal(v)
 	v.mu.Unlock()
 	if err != nil {
@@ -641,20 +681,36 @@ func (n *NodeServer) resolveEffectiveBackend(img string, requested IOBackend) (I
 	}
 }
 
-func (n *NodeServer) reconnectNBDOnRecover(v *nodeVolume, log logr.Logger) {
+func (n *NodeServer) reconnectNBDOnRecover(v *nodeVolume, log logr.Logger) error {
 	nh, ok := n.nbdHost()
 	if !ok {
-		return
+		err := errors.New("NBD host backend unavailable")
+		log.Error(err, "Cannot reconnect NBD device on recovery", logKeyDevice, v.Device)
+		return err
+	}
+	if root := n.poolRootOf(v.Image); root != "" {
+		if err := ensurePoolPathSafe(root, v.Image); err != nil {
+			log.Error(err, "Unsafe backing image path during NBD reconnect", logKeyDevice, v.Device)
+			return err
+		}
+	}
+	if !v.Ephemeral && !v.ReadOnly && v.Lease != "" {
+		if id, idErr := recoveredVolumeID(v); idErr == nil {
+			if err := n.checkLease(id, v.Lease); err != nil {
+				log.Error(err, "Refusing NBD reconnect because another node holds the lease", logKeyDevice, v.Device)
+				return err
+			}
+		}
 	}
 	f, err := nh.OpenNBDBacking(v.Image, v.ReadOnly, v.DirectIO)
 	if err != nil {
 		log.Error(err, "Failed to reopen backing image for NBD reconnect", logKeyDevice, v.Device)
-		return
+		return err
 	}
 	defer func() { _ = f.Close() }()
 	if err := lockFile(f, !v.ReadOnly); err != nil {
 		log.Error(err, "Failed to re-acquire OFD lock for NBD reconnect", logKeyDevice, v.Device)
-		return
+		return err
 	}
 	if _, err := nh.ReconnectNBD(v.Device, f, nbddev.Options{
 		DirectIO:  v.DirectIO,
@@ -662,9 +718,10 @@ func (n *NodeServer) reconnectNBDOnRecover(v *nodeVolume, log logr.Logger) {
 		BackendID: v.VolumeID,
 	}); err != nil {
 		log.Error(err, "Failed to reconnect paused NBD device on recovery", logKeyDevice, v.Device)
-		return
+		return err
 	}
 	log.Info("Reconnected NBD device on recovery", logKeyDevice, v.Device, "directIO", v.DirectIO)
+	return nil
 }
 
 // NodeGetInfo reports the node name as node ID, max volumes per node, and
@@ -742,7 +799,7 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	vc := req.GetVolumeCapability()
-	effFS, userFlags, err := resolveNodeMountConfig(req.GetVolumeContext(), vc, params)
+	effFS, explicitFS, userFlags, err := resolveNodeMountConfig(req.GetVolumeContext(), vc, params)
 	if err != nil {
 		return nil, err
 	}
@@ -781,7 +838,7 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		}
 	}
 	if v := n.get(id); v != nil {
-		if err := n.republishExistingVolume(id, v, rawID, target, mode, readOnly, isBlock, effFS, opts,
+		if err := n.republishExistingVolume(id, v, rawID, target, mode, readOnly, isBlock, effFS, explicitFS, opts,
 			vc.GetMount().GetVolumeMountGroup(), req.GetVolumeContext()[csiParamPodUID]); err != nil {
 			return nil, err
 		}
@@ -853,14 +910,29 @@ func (n *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
+func isRestrictiveMountFlag(f string) bool {
+	switch f {
+	case mountOptNoexec, mountOptNosuid, mountOptNodev, mountOptSync, mountOptDirsync:
+		return true
+	}
+	return false
+}
+
 // checkRepublish validates a publish of a volume that is already published
 // on this node: the new target must be compatible with how it is attached.
-func checkRepublish(v *nodeVolume, rawID, target, mode string, readOnly, isBlock bool, effFS FSType, opts targetOpts) error {
+func checkRepublish(v *nodeVolume, rawID, target, mode string, readOnly, isBlock bool, effFS FSType, explicitFS bool, opts targetOpts) error {
 	v.mu.Lock()
 	prev, known := v.TargetOpts[target]
 	listed := slices.Contains(v.Targets, target)
 	existingSinglePod := v.hasSinglePodLocked()
 	hasTargets := len(v.Targets) > 0
+	var existingFlags []string
+	for _, t := range v.Targets {
+		if to, ok := v.TargetOpts[t]; ok {
+			existingFlags = to.MountFlags
+			break
+		}
+	}
 	v.mu.Unlock()
 	if listed && known && !prev.equal(opts) {
 		return status.Errorf(codes.AlreadyExists,
@@ -882,9 +954,17 @@ func checkRepublish(v *nodeVolume, rawID, target, mode string, readOnly, isBlock
 			"volume %s is already published %s on this node as a block device; a %s publish must wait until it is unpublished",
 			rawID, rwWord(v.ReadOnly), rwWord(readOnly))
 	}
-	if !isBlock && v.FSType != "" && effFS != "" && v.FSType != effFS {
+	if !isBlock && explicitFS && v.FSType != "" && effFS != "" && v.FSType != effFS {
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s is mounted as %s on this node; fsType %s was requested", rawID, v.FSType, effFS)
+	}
+	if !listed && hasTargets && !isBlock && mode != ModeRaw {
+		for _, f := range opts.MountFlags {
+			if isRestrictiveMountFlag(f) && !slices.Contains(existingFlags, f) {
+				return status.Errorf(codes.FailedPrecondition,
+					"volume %s is already mounted without required mount option %q", rawID, f)
+			}
+		}
 	}
 	return nil
 }
@@ -1125,36 +1205,38 @@ func validateNodeCapability(c *csi.VolumeCapability, fsType FSType) error {
 	return validateVolumeCapability(c, fsType, true)
 }
 
-func resolveNodeMountConfig(volCtx map[string]string, vc *csi.VolumeCapability, params VolumeParams) (FSType, []string, error) {
+func resolveNodeMountConfig(volCtx map[string]string, vc *csi.VolumeCapability, params VolumeParams) (FSType, bool, []string, error) {
 	if err := validateNodeCapability(vc, params.FSType); err != nil {
-		return "", nil, err
+		return "", false, nil, err
 	}
 	m := vc.GetMount()
 	if m == nil {
-		return params.FSType, nil, nil
+		return params.FSType, false, nil, nil
 	}
+	explicitFS := volCtx[ParamFsType] != "" || volCtx[csiParamFsType] != ""
 	effFS := params.FSType
 	if effFS == "" {
 		effFS = FSTypeExt4
 	}
 	if m.GetFsType() != "" {
+		explicitFS = true
 		capFS, err := ParseFSType(m.GetFsType())
 		if err != nil {
-			return "", nil, status.Error(codes.InvalidArgument, err.Error())
+			return "", false, nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		if explicitRaw, ok := volCtx[ParamFsType]; ok && explicitRaw != "" && capFS != params.FSType {
-			return "", nil, status.Errorf(codes.InvalidArgument, "volume capability fsType %q conflicts with %s=%q", capFS, ParamFsType, explicitRaw)
+			return "", false, nil, status.Errorf(codes.InvalidArgument, "volume capability fsType %q conflicts with %s=%q", capFS, ParamFsType, explicitRaw)
 		}
 		if explicitCSI, ok := volCtx[csiParamFsType]; ok && explicitCSI != "" && capFS != params.FSType {
-			return "", nil, status.Errorf(codes.InvalidArgument, "volume capability fsType %q conflicts with %s=%q", capFS, csiParamFsType, explicitCSI)
+			return "", false, nil, status.Errorf(codes.InvalidArgument, "volume capability fsType %q conflicts with %s=%q", capFS, csiParamFsType, explicitCSI)
 		}
 		effFS = capFS
 	}
 	flags, err := ValidateMountFlags(string(effFS), m.GetMountFlags())
 	if err != nil {
-		return "", nil, status.Error(codes.InvalidArgument, err.Error())
+		return "", false, nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return effFS, flags, nil
+	return effFS, explicitFS, flags, nil
 }
 
 func buildMountOptions(fsType FSType, readOnly bool, userFlags []string) []string {
@@ -1622,10 +1704,16 @@ func (n *NodeServer) applyQoSToPod(v *nodeVolume, podUID string, qos QoSLimits) 
 	if podUID == "" || qos.IsZero() {
 		return nil
 	}
-	for _, dev := range n.qosDevices(v) {
+	devs := n.qosDevices(v)
+	var applied []string
+	for _, dev := range devs {
 		err := n.qos().Apply(podUID, dev, qos)
 		if err == nil {
+			applied = append(applied, dev)
 			continue
+		}
+		for _, prev := range applied {
+			_ = n.qos().Clear(podUID, prev)
 		}
 		if errors.Is(err, ErrQoSUnsupported) {
 			n.Log.Info("Host does not support cgroup v2 io QoS; continuing without QoS enforcement",
@@ -1950,7 +2038,7 @@ func openLUKSDevice(ctx context.Context, cryptMgr CryptManager, id VolumeID, loo
 		}
 	}
 	mapperName = cryptMgr.MapperName(id)
-	mapperDev, err = cryptMgr.Open(ctx, loopPath, mapperName, pass)
+	mapperDev, err = cryptMgr.Open(ctx, loopPath, mapperName, pass, readOnly)
 	if err != nil {
 		return "", "", status.Errorf(codes.Internal, "open LUKS2: %v", err)
 	}
@@ -2095,7 +2183,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		if v.CryptName != "" {
 			_ = n.crypt().Close(context.Background(), v.CryptName)
 		}
-		n.releaseLoops(v, log)
+		_, _ = n.releaseLoops(v, log)
 	}
 
 	exposeDev := v.Device
@@ -2255,7 +2343,7 @@ func (n *NodeServer) publishRaw(spec publishSpec) (*nodeVolume, error) {
 	}
 	release := func() {
 		_ = os.RemoveAll(v.Mount)
-		n.releaseLoops(v, n.Log.WithValues("volumeID", spec.rawID))
+		_, _ = n.releaseLoops(v, n.Log.WithValues("volumeID", spec.rawID))
 	}
 	if hasGID {
 		if err := applyRawMountGroupNoFollow(spec.img, gid); err != nil {
@@ -2449,19 +2537,28 @@ func (s *switchTicker) stop() {
 // node inbox request for pooled volumes, plus the v0.x freeze.req during the
 // legacy window.
 func (n *NodeServer) volumeFreezeWatcher(v *nodeVolume) *freezeWatcher {
+	if v.Ephemeral {
+		return &freezeWatcher{disabled: true}
+	}
 	volDir := filepath.Dir(v.Image)
 	fw := &freezeWatcher{
 		reqPath:     freezeReqPath(volDir),
 		ackPath:     freezeAckPath(volDir),
 		legacyUntil: n.legacyFreezeUntil,
 	}
-	if v.Ephemeral || !validNodeName(n.NodeID) {
+	if !validNodeName(n.NodeID) {
+		// Node inbox is disabled for non-DNS node IDs, so controllers always
+		// deliver freeze requests via per-volume freeze.req.
+		fw.legacyUntil = time.Time{}
 		return fw
 	}
 	if root := n.poolRootOf(v.Image); root != "" {
 		if id, err := recoveredVolumeID(v); err == nil {
 			fw.inboxPath = inboxFreezePath(root, n.NodeID, id.Name)
 		}
+	}
+	if fw.inboxPath != "" && n.LegacyFreezeWindow < 0 {
+		fw.reqPath = ""
 	}
 	return fw
 }
@@ -2562,13 +2659,8 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 			n.pollFreeze(v, fw)
 			syncFreeze()
 		case <-trimT.C:
-			v.mu.Lock()
-			cur := v.TrimInterval
-			v.mu.Unlock()
-			if cur > 0 && time.Since(lastTrimWall) >= cur && !fw.isFrozen() {
-				lastTrimWall = time.Now()
-				lastTrimVirt = n.now()
-				n.launchPeriodicTrim(v, &trimActive, &trimWg)
+			if n.tryScheduledTrim(v, fw, &lastTrimWall, &lastTrimVirt, &trimActive, &trimWg) {
+				continue
 			}
 		case <-t.C:
 			n.renewPerVolumeLeaseIfNeeded(v, hb)
@@ -2581,6 +2673,27 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 			}
 		}
 	}
+}
+
+func (n *NodeServer) tryScheduledTrim(
+	v *nodeVolume,
+	fw *freezeWatcher,
+	lastTrimWall, lastTrimVirt *time.Time,
+	trimActive *atomic.Bool,
+	trimWg *sync.WaitGroup,
+) bool {
+	v.mu.Lock()
+	cur := v.TrimInterval
+	v.mu.Unlock()
+	if cur <= 0 || time.Since(*lastTrimWall) < cur || fw.isFrozen() {
+		return false
+	}
+	if !n.launchPeriodicTrim(v, trimActive, trimWg) {
+		return false
+	}
+	*lastTrimWall = time.Now()
+	*lastTrimVirt = n.now()
+	return true
 }
 
 func (n *NodeServer) renewPerVolumeLeaseIfNeeded(v *nodeVolume, hb *heartbeat) {
@@ -2689,7 +2802,7 @@ func (n *NodeServer) reloadVolumeAttrs(v *nodeVolume) (time.Duration, bool) {
 	v.mu.Unlock()
 
 	if id, pErr := recoveredVolumeID(v); pErr == nil {
-		if sErr := n.save(id, v); sErr != nil {
+		if sErr := n.saveIfNotTearingDown(id, v); sErr != nil {
 			n.Log.Error(sErr, "Failed to persist node state after attrs.json update", "volumeID", v.VolumeID)
 		}
 	}
@@ -2743,10 +2856,11 @@ func (n *NodeServer) republishExistingVolume(
 	mode string,
 	readOnly, isBlock bool,
 	effFS FSType,
+	explicitFS bool,
 	opts targetOpts,
 	mountGroup, podUID string,
 ) error {
-	if err := checkRepublish(v, rawID, target, mode, readOnly, isBlock, effFS, opts); err != nil {
+	if err := checkRepublish(v, rawID, target, mode, readOnly, isBlock, effFS, explicitFS, opts); err != nil {
 		return err
 	}
 	if v.Mode == ModeRaw && mountGroup != "" {
@@ -2825,8 +2939,7 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	if preVol == nil && !parsed && (strings.ContainsAny(rawID, "/\\") || strings.Contains(rawID, "..")) {
 		return nil, invalidVolumeIDError(rawID)
 	}
-	target, err := validateUnpublishTarget(preVol, req.GetTargetPath())
-	if err != nil {
+	if _, err := validateAnyTargetPath(req.GetTargetPath()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
@@ -2834,6 +2947,10 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	defer n.volLock.unlock(tok)
 
 	curVol := n.get(id)
+	target, err := validateUnpublishTarget(curVol, req.GetTargetPath())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	rawFileTarget := filepath.Join(target, ImageName)
 	if (curVol != nil && curVol.Mode == ModeRaw) || (preVol != nil && preVol.Mode == ModeRaw) {
 		_ = n.Host.Unmount(rawFileTarget)
@@ -2843,11 +2960,15 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 	if err := n.Host.Unmount(target); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, status.Errorf(codes.Internal, "remove target: %v", err)
+	removeTargetErr := os.Remove(target)
+	if errors.Is(removeTargetErr, os.ErrNotExist) {
+		removeTargetErr = nil
 	}
 	v := curVol
 	if v == nil {
+		if removeTargetErr != nil {
+			return nil, status.Errorf(codes.Internal, "remove target: %v", removeTargetErr)
+		}
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	}
 	remaining, clearPod := detachTargetFromVolume(v, target)
@@ -2861,10 +2982,16 @@ func (n *NodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubli
 		return nil, saveStateError(err)
 	}
 	if remaining > 0 {
+		if removeTargetErr != nil {
+			return nil, status.Errorf(codes.Internal, "remove target: %v", removeTargetErr)
+		}
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	}
 	if err := n.teardown(id, v); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if removeTargetErr != nil {
+		return nil, status.Errorf(codes.Internal, "remove target: %v", removeTargetErr)
 	}
 	n.Log.Info("Unpublished volume", "volumeID", rawID, "mode", v.Mode)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
@@ -2912,9 +3039,14 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 	}
 	// Autoclear detached a mounted device at unmount; raw and block lock
 	// holders use KeepBound and must be detached explicitly. Detach whatever is
-	// still bound to this exact image (matched by inode, so a device number
-	// reused by another volume is never touched).
-	n.releaseLoops(v, log)
+	// still bound to this exact image (matched by inode/backendID, so a device
+	// number reused by another volume is never touched).
+	if _, err := n.releaseLoops(v, log); err != nil {
+		if rw {
+			n.startHeartbeat(v)
+		}
+		return err
+	}
 	if rw {
 		// The loop device drops its reference to the image asynchronously:
 		// the last fput of a file held by a kernel worker is deferred. Wait
@@ -2936,7 +3068,7 @@ func (n *NodeServer) teardown(id VolumeID, v *nodeVolume) error {
 		// bounding the wait when another node legitimately holds a shared lock.
 		waitReadLockReleased(v.Image, roLockReleaseTimeout)
 	}
-	cleanupEphemeralDir(v, log)
+	n.cleanupEphemeralDir(v, log)
 	n.forget(id)
 	return nil
 }
@@ -3007,13 +3139,19 @@ func isSafeEphemeralDir(ephDir, img string) bool {
 	return true
 }
 
-func cleanupEphemeralDir(v *nodeVolume, log logr.Logger) {
+func (n *NodeServer) cleanupEphemeralDir(v *nodeVolume, log logr.Logger) {
 	if !v.Ephemeral || v.EphemeralDir == "" {
 		return
 	}
 	if !isSafeEphemeralDir(v.EphemeralDir, v.Image) {
 		log.Error(fmt.Errorf("unsafe ephemeral dir %q", v.EphemeralDir), "Refusing to remove ephemeral volume directory")
 		return
+	}
+	if root := n.poolRootOf(v.EphemeralDir); root != "" {
+		if err := ensurePoolPathSafe(root, v.EphemeralDir); err != nil {
+			log.Error(err, "Refusing to remove unsafe ephemeral volume directory", "dir", v.EphemeralDir)
+			return
+		}
 	}
 	if err := os.RemoveAll(v.EphemeralDir); err != nil {
 		log.Error(err, "Failed to remove ephemeral volume directory", "dir", v.EphemeralDir)
@@ -3062,15 +3200,19 @@ func waitWriteLockReleased(image string, timeout time.Duration) bool {
 }
 
 // releaseLoops detaches any loop or NBD device bound to v.Image, checking
-// v.Device in O(1) before falling back to a full /sys/block scan.
-func (n *NodeServer) releaseLoops(v *nodeVolume, log logr.Logger) {
+// v.Device in O(1) before falling back to a full /sys/block scan. It reports
+// whether a local device was detached and any detach error.
+func (n *NodeServer) releaseLoops(v *nodeVolume, log logr.Logger) (bool, error) {
 	if v.Backend == IOBackendNBD {
 		if nh, ok := n.nbdHost(); ok && v.Device != "" {
-			if err := nh.DetachNBD(v.Device); err != nil {
+			matched, _ := nh.NBDMatches(v.Device, v.Image)
+			if err := nh.DetachNBDMatching(v.Device, v.Image, v.VolumeID); err != nil {
 				log.Error(err, "NBD detach failed", logKeyDevice, v.Device)
+				return false, err
 			}
+			return matched, nil
 		}
-		return
+		return false, nil
 	}
 	if v.Device != "" {
 		matched, err := n.Host.LoopMatches(v.Device, v.Image)
@@ -3078,24 +3220,32 @@ func (n *NodeServer) releaseLoops(v *nodeVolume, log logr.Logger) {
 			if matched {
 				if err := n.Host.Detach(v.Device); err != nil {
 					log.Error(err, "Detach failed", logKeyDevice, v.Device)
-				} else {
-					return
+					return false, err
 				}
+				return true, nil
 			} else if v.Mode != ModeRaw && v.Mode != ModeBlock {
-				return
+				return false, nil
 			}
 		}
 	}
 	loops, err := n.Host.FindLoops(v.Image)
 	if err != nil {
 		log.Error(err, "Listing loop devices failed", "image", v.Image)
-		return
+		return false, nil
 	}
+	detached := false
+	var firstErr error
 	for _, d := range loops {
 		if err := n.Host.Detach(d.Path); err != nil {
 			log.Error(err, "Detach failed", "device", d.Path)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			detached = true
 		}
 	}
+	return detached, firstErr
 }
 
 // NodeExpandVolume grows the loop device (plus dm-crypt mapping and mounted
@@ -3216,10 +3366,16 @@ func (n *NodeServer) liveDevice(v *nodeVolume) (string, error) {
 		if v.Device == "" {
 			return "", fmt.Errorf("no NBD device is recorded for %s", v.Image)
 		}
-		if nh, ok := n.nbdHost(); ok {
-			if matched, err := nh.NBDMatches(v.Device, v.Image); err == nil && matched {
-				return v.Device, nil
-			}
+		nh, ok := n.nbdHost()
+		if !ok {
+			return "", fmt.Errorf("NBD backend is unavailable for %s", v.Image)
+		}
+		matched, err := nh.NBDMatches(v.Device, v.Image)
+		if err != nil {
+			return "", fmt.Errorf("verify NBD device %s for %s: %w", v.Device, v.Image, err)
+		}
+		if !matched {
+			return "", fmt.Errorf("NBD device %s is not currently backing %s", v.Device, v.Image)
 		}
 		return v.Device, nil
 	}

@@ -53,6 +53,8 @@ func TestValidateRunConfig(t *testing.T) {
 		mutate func(*runConfig, *driver.NodeServer)
 	}{
 		{"empty driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = "" }},
+		{"dot driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = "." }},
+		{"dotdot driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = ".." }},
 		{"slash in driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = "bad/driver" }},
 		{"no pools", func(c *runConfig, _ *driver.NodeServer) { c.pools = nil }},
 		{"non-positive lease interval", func(_ *runConfig, n *driver.NodeServer) { n.LeaseInterval = 0 }},
@@ -61,6 +63,9 @@ func TestValidateRunConfig(t *testing.T) {
 			n.LeaseTTL = 30 * time.Second
 		}},
 		{"non-positive freeze timeout", func(c *runConfig, _ *driver.NodeServer) { c.freezeTimeout = 0 }},
+		{"freeze timeout > max", func(c *runConfig, _ *driver.NodeServer) {
+			c.freezeTimeout = driver.MaxFreezeTimeout + time.Second
+		}},
 		{"non-positive freeze wait", func(c *runConfig, _ *driver.NodeServer) { c.freezeWait = -time.Second }},
 		{"non-positive freeze poll", func(_ *runConfig, n *driver.NodeServer) { n.FreezePollInterval = 0 }},
 		{"reserve > 95", func(c *runConfig, _ *driver.NodeServer) { c.poolReservePercent = 96 }},
@@ -72,5 +77,15 @@ func TestValidateRunConfig(t *testing.T) {
 		if _, err := validateRunConfig(c, n); err == nil {
 			t.Errorf("%s: validateRunConfig unexpectedly succeeded", tc.name)
 		}
+	}
+
+	// Controller mode allows leaseTTL <= default leaseInterval (10s) because
+	// controller does not renew leases itself.
+	c, n := validTestRunConfig()
+	c.mode = "controller"
+	n.LeaseInterval = driver.DefaultLeaseInterval
+	n.LeaseTTL = 8 * time.Second
+	if _, err := validateRunConfig(c, n); err != nil {
+		t.Fatalf("controller mode with leaseTTL=8s unexpectedly failed: %v", err)
 	}
 }

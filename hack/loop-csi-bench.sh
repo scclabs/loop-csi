@@ -27,7 +27,10 @@
 #   POOL_NAME        pool name (default: shared)
 #   POOL_DIR         pool directory on the shared filesystem (default: /mnt/loop-csi-bench)
 #   DIRECT_IO        directIO StorageClass parameter (default: required)
-#   FIO_IMAGE        image with fio and bash (default: alpine with fio)
+#   IO_BACKEND       ioBackend StorageClass parameter (default: loop; set nbd for GPFS)
+#   HOST_NETWORK     enable node.hostNetwork (default: false; recommended true with nbd)
+#   DRIVER           isolated CSI driver name (default: bench.loop.csi.scclabs.dev)
+#   FIO_IMAGE        image with bash and apt-get / fio (default: ubuntu:22.04)
 #   SIZE             sequential file size (default: 4G)
 #   RUNTIME          seconds per random I/O test (default: 30)
 #   FILES            small files for the metadata test (default: 20000)
@@ -43,6 +46,8 @@ cd "$(dirname "$0")/.."
 POOL_NAME=${POOL_NAME:-shared}
 POOL_DIR=${POOL_DIR:-/mnt/loop-csi-bench}
 DIRECT_IO=${DIRECT_IO:-required}
+IO_BACKEND=${IO_BACKEND:-loop}
+HOST_NETWORK=${HOST_NETWORK:-false}
 FIO_IMAGE=${FIO_IMAGE:-ubuntu:22.04}
 SIZE=${SIZE:-4G}
 RUNTIME=${RUNTIME:-30}
@@ -51,7 +56,7 @@ NS=${NS:-loop-csi-bench}
 PULL_SECRET=${PULL_SECRET:-harbor-pull}
 PULL_SECRET_SRC=${PULL_SECRET_SRC:-}
 OUT=${OUT:-/tmp/loop-csi-bench-$POOL_NAME.md}
-DRIVER=loop.csi.scclabs.dev
+DRIVER=${DRIVER:-bench.loop.csi.scclabs.dev}
 SC=loop-bench-$POOL_NAME
 LABEL_KEY=loop.csi.scclabs.dev/bench
 RESULTS=$(mktemp -d)
@@ -78,6 +83,7 @@ cleanup() {
 	wait_for 300 "loop PVs deleted" bash -c "
 		[[ -z \$(kubectl get pv -o jsonpath='{range .items[?(@.spec.storageClassName==\"$SC\")]}{.metadata.name}{end}') ]]" || true
 	kc delete -f "$RESULTS/rendered.yaml" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	kubectl delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kubectl label node "$NODE" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	rm -rf "$RESULTS"
 }
@@ -125,13 +131,16 @@ else
 	IMG_TAG="latest"
 fi
 cat >"$RESULTS/values.yaml" <<EOF
-imagePullSecrets: [{name: $PULL_SECRET}]
+driverName: $DRIVER
 image: {repository: $IMG_REPO, tag: $IMG_TAG}
 pools: [{name: $POOL_NAME, path: $POOL_DIR}]
-storageClasses: [{name: $SC, pool: $POOL_NAME, directIO: "$DIRECT_IO"}]
+storageClasses: [{name: $SC, pool: $POOL_NAME, ioBackend: "$IO_BACKEND", directIO: "$DIRECT_IO"}]
 controller: {nodeSelector: {$LABEL_KEY: "true"}}
-node: {nodeSelector: {$LABEL_KEY: "true"}}
+node: {hostNetwork: $HOST_NETWORK, nodeSelector: {$LABEL_KEY: "true"}}
 EOF
+if [[ -n $PULL_SECRET_SRC ]]; then
+	echo "imagePullSecrets: [{name: $PULL_SECRET}]" >>"$RESULTS/values.yaml"
+fi
 helm template loop-bench ./charts/loop-csi -n "$NS" -f "$RESULTS/values.yaml" >"$RESULTS/rendered.yaml"
 kc apply -f "$RESULTS/rendered.yaml" >/dev/null
 wait_for 180 "driver" bash -c "
@@ -182,11 +191,11 @@ fio_run() { # fio_run <kind> <name> <fio args...>
 for kind in loop native; do
 	fio_run "$kind" seqwrite --rw=write --bs=1M --iodepth=16 --size="$SIZE" --end_fsync=1
 	fio_run "$kind" seqread --rw=read --bs=1M --iodepth=16 --size="$SIZE"
-	fio_run "$kind" randwrite --rw=randwrite --bs=4k --iodepth=32 --numjobs=4 --size=1G \
+	fio_run "$kind" randwrite --filename=/data/rand.dat --rw=randwrite --bs=4k --iodepth=32 --numjobs=4 --size=1G \
 		--runtime="$RUNTIME" --time_based
-	fio_run "$kind" randread --rw=randread --bs=4k --iodepth=32 --numjobs=4 --size=1G \
+	fio_run "$kind" randread --filename=/data/rand.dat --rw=randread --bs=4k --iodepth=32 --numjobs=4 --size=1G \
 		--runtime="$RUNTIME" --time_based
-	kc exec "bench-$kind" -- rm -f /data/seqwrite.0.0 /data/seqread.0.0
+	kc exec "bench-$kind" -- rm -f /data/seqwrite.0.0 /data/seqread.0.0 /data/rand.dat
 	echo "-- $kind metadata ($FILES files)"
 	kc exec -i "bench-$kind" -- bash -s "$FILES" >"$RESULTS/$kind-meta.json" <<'SCRIPT'
 set -e

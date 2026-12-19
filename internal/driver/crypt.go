@@ -23,7 +23,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,8 +30,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
 	"github.com/scclabs/loop-csi/pkg/nbddev"
@@ -95,7 +92,7 @@ type CryptManager interface {
 	DevicePath(mapperName string) string
 	IsLuks(ctx context.Context, devPath string) (bool, error)
 	Format(ctx context.Context, devPath string, passphrase []byte) error
-	Open(ctx context.Context, devPath, mapperName string, passphrase []byte) (string, error)
+	Open(ctx context.Context, devPath, mapperName string, passphrase []byte, readOnly bool) (string, error)
 	Close(ctx context.Context, mapperName string) error
 	Resize(ctx context.Context, mapperName string) error
 	IsOpen(mapperName string) bool
@@ -289,7 +286,7 @@ func (m cryptManager) Format(ctx context.Context, devPath string, passphrase []b
 	return err
 }
 
-func (m cryptManager) Open(ctx context.Context, devPath, mapperName string, passphrase []byte) (string, error) {
+func (m cryptManager) Open(ctx context.Context, devPath, mapperName string, passphrase []byte, readOnly bool) (string, error) {
 	if err := validateCryptDevice(devPath); err != nil {
 		return "", err
 	}
@@ -306,12 +303,12 @@ func (m cryptManager) Open(ctx context.Context, devPath, mapperName string, pass
 	defer release()
 	// Disable kernel keyring so online NodeExpandVolume (which receives no CSI
 	// secrets) can safely reload the active dm-crypt table size via dmsetup.
-	if _, err := m.runner.runBin(
-		ctx,
-		cryptsetupBin,
-		passphrase,
-		"open", cryptTypeFlag, cryptLuks2, cryptDisableKeyring, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, devPath, mapperName,
-	); err != nil {
+	args := []string{"open", cryptTypeFlag, cryptLuks2, cryptDisableKeyring}
+	if readOnly {
+		args = append(args, "--readonly")
+	}
+	args = append(args, cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, devPath, mapperName)
+	if _, err := m.runner.runBin(ctx, cryptsetupBin, passphrase, args...); err != nil {
 		return "", err
 	}
 	return m.DevicePath(mapperName), nil
@@ -479,21 +476,14 @@ func readSysfsBlockSectors(majMin string) (uint64, error) {
 		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 	}
 	// Fallback when /sys/dev/block hides loop/nbd devices (e.g. virtualized /sys).
-	if maj, minStr, ok := strings.Cut(majMin, ":"); ok && (maj == "7" || maj == "43") {
-		var devPath string
-		if maj == "7" {
-			devPath = "/dev/loop" + minStr
-		} else if minNum, pErr := strconv.Atoi(minStr); pErr == nil && minNum >= 0 {
-			// NBD minor numbers may stride by max_part+1; try direct minor only when exact.
-			devPath = "/dev/nbd" + strconv.Itoa(minNum)
-		}
-		if isManagedBlockDevicePath(devPath) {
-			if f, openErr := os.OpenFile(devPath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); openErr == nil {
-				sz, seekErr := f.Seek(0, io.SeekEnd)
-				_ = f.Close()
-				if seekErr == nil && sz >= 0 {
-					return uint64(sz / 512), nil
-				}
+	// Always verify major:minor via fstat so strided minor numbers (max_part>0)
+	// can never read the size of a different block device.
+	if majStr, minStr, ok := strings.Cut(majMin, ":"); ok {
+		maj, mErr1 := strconv.ParseUint(majStr, 10, 32)
+		minVal, mErr2 := strconv.ParseUint(minStr, 10, 32)
+		if mErr1 == nil && mErr2 == nil {
+			if sectors, found := readBlockSectorsByMajMin(uint32(maj), uint32(minVal)); found {
+				return sectors, nil
 			}
 		}
 	}

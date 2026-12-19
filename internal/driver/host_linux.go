@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -40,12 +41,18 @@ type LinuxHost struct {
 var (
 	_ Host    = (*LinuxHost)(nil)
 	_ NBDHost = (*LinuxHost)(nil)
+
+	linuxHostNBDMu sync.Mutex
 )
 
 // NewHost returns the production Host.
-func NewHost() (Host, error) { return &LinuxHost{nbd: nbddev.NewManager()}, nil }
+func NewHost() (Host, error) {
+	return &LinuxHost{nbd: nbddev.NewManager()}, nil
+}
 
 func (h *LinuxHost) nbdManager() *nbddev.Manager {
+	linuxHostNBDMu.Lock()
+	defer linuxHostNBDMu.Unlock()
 	if h.nbd == nil {
 		h.nbd = nbddev.NewManager()
 	}
@@ -80,6 +87,11 @@ func (h *LinuxHost) DetachNBD(devPath string) error {
 	return h.nbdManager().Detach(devPath)
 }
 
+// DetachNBDMatching disconnects devPath only when it belongs to image/backendID.
+func (h *LinuxHost) DetachNBDMatching(devPath, image, backendID string) error {
+	return h.nbdManager().DetachMatching(devPath, image, backendID)
+}
+
 // NBDMatches reports whether devPath is currently served for image.
 func (h *LinuxHost) NBDMatches(devPath, image string) (bool, error) {
 	return h.nbdManager().IsBackingFile(devPath, image)
@@ -87,8 +99,11 @@ func (h *LinuxHost) NBDMatches(devPath, image string) (bool, error) {
 
 // CloseNBD stops all in-process NBD servers on plugin shutdown.
 func (h *LinuxHost) CloseNBD() {
-	if h.nbd != nil {
-		h.nbd.Close()
+	linuxHostNBDMu.Lock()
+	mgr := h.nbd
+	linuxHostNBDMu.Unlock()
+	if mgr != nil {
+		mgr.Close()
 	}
 }
 
@@ -247,9 +262,10 @@ func bindMountReadOnly(source, target string, noDev bool) error {
 		flags |= unix.MS_NODEV
 	}
 	if err := unix.Mount("", target, "", flags, ""); err != nil {
-		_ = unix.Unmount(target, 0)
+		_ = unix.Unmount(target, unix.UMOUNT_NOFOLLOW)
 		return fmt.Errorf("remount %s read-only: %w", target, err)
 	}
+	_ = unix.Mount("", target, "", unix.MS_PRIVATE, "")
 	return nil
 }
 
@@ -359,7 +375,7 @@ func ensureBindFileTarget(target string) (string, error) {
 // Unmount unmounts target; a path that is not mounted or does not exist is
 // not an error.
 func (LinuxHost) Unmount(target string) error {
-	err := unix.Unmount(target, 0)
+	err := unix.Unmount(target, unix.UMOUNT_NOFOLLOW)
 	if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 		return nil
 	}

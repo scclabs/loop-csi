@@ -59,6 +59,7 @@ NS=${NS:-loop-csi-verify}
 KEEP=${KEEP:-0}
 PULL_SECRET=${PULL_SECRET:-harbor-pull}
 PULL_SECRET_SRC=${PULL_SECRET_SRC:-}
+VERIFY_TMP=$(mktemp -d)
 DRIVER=${DRIVER:-loop.csi.scclabs.dev}
 # LOCAL_DIR is a pool on the node's local disk: the driver must refuse it.
 LOCAL_DIR=/var/lib/loop-csi-verify-local
@@ -345,6 +346,7 @@ for pv in json.load(sys.stdin)["items"]:
 	# Unlabeling evicts the helper pods, so it comes after the last on_node.
 	kubectl label node "$NODE_A" "$NODE_B" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	kubectl delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	rm -rf "$VERIFY_TMP"
 	echo "cleanup requested"
 }
 trap cleanup EXIT
@@ -438,9 +440,8 @@ else
 	IMG_REPO="$IMAGE"
 	IMG_TAG="latest"
 fi
-cat >/tmp/loop-verify-values-$$.yaml <<EOF
+cat >"$VERIFY_TMP/values.yaml" <<EOF
 driverName: $DRIVER
-imagePullSecrets: [{name: $PULL_SECRET}]
 image: {repository: $IMG_REPO, tag: $IMG_TAG, pullPolicy: IfNotPresent}
 # Enable Ephemeral alongside Persistent so V10 exercises inline CSI volumes.
 volumeLifecycleModes: [Persistent, Ephemeral]
@@ -482,10 +483,13 @@ controller:
 node:
   nodeSelector: {$LABEL_KEY: "true"}
 EOF
-helm template loop-verify ./charts/loop-csi -n "$NS" -f /tmp/loop-verify-values-$$.yaml \
-	>/tmp/loop-verify-rendered-$$.yaml
-kc apply -f /tmp/loop-verify-rendered-$$.yaml >/dev/null
-rm -f /tmp/loop-verify-values-$$.yaml /tmp/loop-verify-rendered-$$.yaml
+if [[ -n $PULL_SECRET_SRC ]]; then
+	echo "imagePullSecrets: [{name: $PULL_SECRET}]" >>"$VERIFY_TMP/values.yaml"
+fi
+helm template loop-verify ./charts/loop-csi -n "$NS" -f "$VERIFY_TMP/values.yaml" \
+	>"$VERIFY_TMP/rendered.yaml"
+kc apply -f "$VERIFY_TMP/rendered.yaml" >/dev/null
+rm -f "$VERIFY_TMP/values.yaml" "$VERIFY_TMP/rendered.yaml"
 # A StorageClass with a typo the controller must reject.
 cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: storage.k8s.io/v1

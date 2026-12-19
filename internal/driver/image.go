@@ -448,23 +448,20 @@ func createSparseTempIn(path, staging string, size int64, format func(tmp string
 	tmp := f.Name()
 	cleanupTmp := true
 	defer func() {
+		_ = f.Close()
 		if cleanupTmp {
 			_ = os.Remove(tmp)
 		}
 	}()
 	if err := f.Truncate(size); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("truncate %s: %w", tmp, err)
-	}
-	if err := f.Close(); err != nil {
-		return err
 	}
 	if format != nil {
 		if err := format(tmp); err != nil {
 			return err
 		}
 	}
-	if err := syncPath(tmp); err != nil {
+	if err := f.Sync(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -544,15 +541,6 @@ func growImage(path string, size int64) error {
 	return nil
 }
 
-func syncPath(path string) error {
-	f, err := openNoFollowRegular(path, os.O_RDWR)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	return f.Sync()
-}
-
 // CopyMethod reports how copyImage produced the destination.
 type CopyMethod string
 
@@ -613,15 +601,17 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err != nil {
 		return "", err
 	}
-	// Hold an OFD lock while writing so orphan GC never unlinks an active
-	// long-running sparse or rate-limited copy whose mtime has not moved yet.
+	// Hold an OFD lock across writing, postCopy, fsync, and rename so orphan GC
+	// never unlinks an active temp image during a slow copy or UUID rewrite.
 	_ = lockFile(out, true)
 	tmp := out.Name()
-	fail := func(cause error) (CopyMethod, error) {
+	cleanupTmp := true
+	defer func() {
 		_ = out.Close()
-		_ = os.Remove(tmp)
-		return "", cause
-	}
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	method := CopySparse
 	done := false
 	if strategy == StrategyAuto || strategy == StrategyReflink {
@@ -631,50 +621,35 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 			method, done = CopyReflink, true
 		case errors.Is(refErr, errReflinkUnsupported) && strategy == StrategyAuto:
 		default:
-			return fail(fmt.Errorf("reflink %s: %w", src, refErr))
+			return "", fmt.Errorf("reflink %s: %w", src, refErr)
 		}
 	}
 	if !done {
 		if copyErr := sparseCopyCtx(ctx, out, in, rateLimitBytesPerSec); copyErr != nil {
-			return fail(fmt.Errorf("copy %s: %w", src, copyErr))
+			return "", fmt.Errorf("copy %s: %w", src, copyErr)
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
-	// When postCopy will mutate the image (e.g. template UUID rewrite), skip
-	// syncing here and flush once after postCopy finishes to avoid triple
-	// fsync round-trips on GPFS/NFS.
-	if postCopy == nil {
-		if err := out.Sync(); err != nil {
-			return fail(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return fail(err)
-		}
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		_ = os.Remove(tmp)
 		return "", err
 	}
 	if postCopy != nil {
 		if err := postCopy(tmp); err != nil {
-			_ = os.Remove(tmp)
 			return "", err
 		}
-		if err := syncPath(tmp); err != nil {
-			_ = os.Remove(tmp)
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	if err := out.Sync(); err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return "", err
+	}
+	cleanupTmp = false
 	return method, nil
 }
 

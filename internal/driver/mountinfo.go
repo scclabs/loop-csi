@@ -66,7 +66,7 @@ func mountLineState(line []byte) (mountPoint []byte, st MountState, ok bool) {
 				superOpts = field
 				rest = after
 			}
-			if hasCommaOpt(superOpts, "ro") {
+			if hasCommaOpt(superOpts, "ro") || hasCommaOpt(superOpts, "emergency_ro") {
 				st.ReadOnly = true
 			}
 			return mountPoint, st, true

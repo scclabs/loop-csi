@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.version != '' && (startsWith(inputs.version, 'v') && format('refs/tags/{0}', inputs.version) || format('refs/tags/v{0}', inputs.version)) || '' }}
           persist-credentials: false
 
       - name: Set up QEMU
@@ -63,7 +64,6 @@ jobs:
           images: ${{ env.REGISTRY }}/scclabs/loop-csi
           tags: |
             type=raw,value=${{ steps.rel.outputs.semver }}
-            type=semver,pattern={{version}},value=${{ steps.rel.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.rel.outputs.tag }}
             type=raw,value=latest,enable=${{ !contains(steps.rel.outputs.semver, '-') }}
 
@@ -90,6 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.version != '' && (startsWith(inputs.version, 'v') && format('refs/tags/{0}', inputs.version) || format('refs/tags/v{0}', inputs.version)) || '' }}
           persist-credentials: false
 
       - name: Package and push Helm chart
@@ -105,4 +106,4 @@ jobs:
             exit 1
           fi
           helm package charts/loop-csi --version "${VERSION}" --app-version "${VERSION}"
-          helm push loop-csi-*.tgz "${CHART_REPOSITORY}"
+          helm push "loop-csi-${VERSION}.tgz" "${CHART_REPOSITORY}"

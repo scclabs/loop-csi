@@ -27,6 +27,6 @@ docker run --rm --privileged \
   -e LOOP_CSI_E2E_POOL=/pool \
   "$GO_IMAGE" bash -c '
     set -e
-    command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null && command -v mkfs.xfs >/dev/null && command -v cryptsetup >/dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends e2fsprogs xfsprogs cryptsetup-bin >/dev/null; }
+    command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null && command -v mkfs.xfs >/dev/null && command -v cryptsetup >/dev/null && command -v dmsetup >/dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends e2fsprogs xfsprogs cryptsetup-bin dmsetup >/dev/null; }
     go test -count=1 -v -run "E2E|Linux" ./pkg/loopdev/ ./internal/driver/ "$@"
   ' bash "$@"

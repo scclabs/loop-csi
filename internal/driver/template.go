@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 )
 
 // maxTemplates bounds the number of template images kept per pool; past it
@@ -38,14 +37,6 @@ func templateKey(o CreateImageOptions) string {
 		mmp = 1
 	}
 	return fmt.Sprintf("%s-%d-m%d-i%d-mmp%d-v1.img", o.FSType, o.Size, o.ReservedBlocksPct, o.BytesPerInode, mmp)
-}
-
-func (c *ControllerServer) templateLock(tpl string) *sync.Mutex {
-	v, ok := c.tplLocks.Load(tpl)
-	if !ok {
-		v, _ = c.tplLocks.LoadOrStore(tpl, &sync.Mutex{})
-	}
-	return v.(*sync.Mutex)
 }
 
 // createFromTemplate creates img as a copy (FICLONE where the pool supports
@@ -82,8 +73,7 @@ func (c *ControllerServer) createFromTemplate(ctx context.Context, img string, o
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		mu := c.templateLock(tpl)
-		mu.Lock()
+		tok := c.tplLock.lock(tpl)
 		st, err = os.Lstat(tpl)
 		if !validTpl(st, err) {
 			if err == nil {
@@ -92,17 +82,17 @@ func (c *ControllerServer) createFromTemplate(ctx context.Context, img string, o
 			}
 			if errors.Is(err, os.ErrNotExist) {
 				if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) >= maxTemplates {
-					mu.Unlock()
+					c.tplLock.unlock(tok)
 					return errors.New("template cache is full")
 				}
 				if err := createImageWithOptions(ctx, c.runner(), tpl, opts); err != nil {
-					mu.Unlock()
+					c.tplLock.unlock(tok)
 					return fmt.Errorf("format template: %w", err)
 				}
 				err = nil
 			}
 		}
-		mu.Unlock()
+		c.tplLock.unlock(tok)
 		if err != nil {
 			return err
 		}
