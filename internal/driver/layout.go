@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Pool layout (v1):
@@ -183,6 +184,109 @@ type layoutEntry struct {
 	Dir  string
 }
 
+// enumerateShardWorkers bounds parallel ReadDir concurrency across the 256
+// top-level shard buckets so enumerating a large sharded pool on GPFS/NFS
+// pipelines remote metadata RPCs instead of serializing up to 65,536 ReadDirs.
+const enumerateShardWorkers = 16
+
+func scanL0Shard(shardRoot, d0Name string) ([]layoutEntry, error) {
+	p0 := filepath.Join(shardRoot, d0Name)
+	l1, err := os.ReadDir(p0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []layoutEntry
+	for _, d1 := range l1 {
+		if !d1.IsDir() || len(d1.Name()) != 2 {
+			continue
+		}
+		d1Name := d1.Name()
+		p1 := filepath.Join(p0, d1Name)
+		l2, err := os.ReadDir(p1)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		for _, d2 := range l2 {
+			name := d2.Name()
+			if !d2.IsDir() || ValidateName(name) != nil {
+				continue
+			}
+			if h0, h1 := shardOf(name); h0 != d0Name || h1 != d1Name {
+				continue // misplaced entry; never resolvable by name
+			}
+			out = append(out, layoutEntry{Name: name, Dir: filepath.Join(p1, name)})
+		}
+	}
+	return out, nil
+}
+
+func enumerateSharded(shardRoot string) ([]layoutEntry, error) {
+	l0, err := os.ReadDir(shardRoot)
+	if err != nil {
+		return nil, err
+	}
+	var l0Names []string
+	for _, d0 := range l0 {
+		if d0.IsDir() && len(d0.Name()) == 2 {
+			l0Names = append(l0Names, d0.Name())
+		}
+	}
+	if len(l0Names) == 0 {
+		return nil, nil
+	}
+	workers := min(enumerateShardWorkers, len(l0Names))
+	ch := make(chan string, len(l0Names))
+	for _, name := range l0Names {
+		ch <- name
+	}
+	close(ch)
+	var (
+		mu       sync.Mutex
+		firstErr error
+		sharded  []layoutEntry
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Go(func() {
+			var local []layoutEntry
+			for d0Name := range ch {
+				mu.Lock()
+				failed := firstErr != nil
+				mu.Unlock()
+				if failed {
+					return
+				}
+				found, sErr := scanL0Shard(shardRoot, d0Name)
+				if sErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = sErr
+					}
+					mu.Unlock()
+					return
+				}
+				local = append(local, found...)
+			}
+			if len(local) > 0 {
+				mu.Lock()
+				sharded = append(sharded, local...)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return sharded, nil
+}
+
 // enumerateLayout lists the objects of one kind (VolumesDir, ShardSnapshotsDir
 // or ShardEphemeralDir) in both the sharded tree and the legacy location,
 // sorted by name. A name present in both is reported once, sharded first,
@@ -199,45 +303,12 @@ func enumerateLayout(root, kind string) ([]layoutEntry, error) {
 	}
 	shardRoot := filepath.Join(root, kind)
 	if isRealDir(shardRoot) {
-		l0, err := os.ReadDir(shardRoot)
+		sharded, err := enumerateSharded(shardRoot)
 		if err != nil {
 			return nil, err
 		}
-		for _, d0 := range l0 {
-			if !d0.IsDir() || len(d0.Name()) != 2 {
-				continue
-			}
-			p0 := filepath.Join(shardRoot, d0.Name())
-			l1, err := os.ReadDir(p0)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				return nil, err
-			}
-			for _, d1 := range l1 {
-				if !d1.IsDir() || len(d1.Name()) != 2 {
-					continue
-				}
-				p1 := filepath.Join(p0, d1.Name())
-				l2, err := os.ReadDir(p1)
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						continue
-					}
-					return nil, err
-				}
-				for _, d2 := range l2 {
-					name := d2.Name()
-					if !d2.IsDir() || ValidateName(name) != nil {
-						continue
-					}
-					if h0, h1 := shardOf(name); h0 != d0.Name() || h1 != d1.Name() {
-						continue // misplaced entry; never resolvable by name
-					}
-					add(name, filepath.Join(p1, name))
-				}
-			}
+		for _, e := range sharded {
+			add(e.Name, e.Dir)
 		}
 	}
 	var legacyRoot string

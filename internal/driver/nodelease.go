@@ -169,11 +169,18 @@ func removeNodeLease(poolRoot, node, bootID string) error {
 	return nil
 }
 
-// leaseAlive reports whether the holder of a per-volume lease is alive: the
-// lease itself was renewed within ttl (v0.x nodes), or the holder's node
-// lease in the same pool was, and the holder has not rebooted since it
-// claimed the volume.
-func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) bool {
+// nodeLeaseEntry caches one pool/node lookup during a ListVolumes or Inspect
+// pass so shared-filesystem reads scale with the number of nodes rather than
+// the number of volumes.
+type nodeLeaseEntry struct {
+	lease *NodeLease
+	err   error
+}
+
+type nodeLeaseCache map[string]nodeLeaseEntry
+
+// leaseAliveCached is leaseAlive backed by an optional per-request cache.
+func leaseAliveCached(poolRoot string, l *Lease, now time.Time, ttl time.Duration, cache nodeLeaseCache) bool {
 	if l == nil {
 		return false
 	}
@@ -183,7 +190,19 @@ func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) boo
 	if l.Node == "" {
 		return false
 	}
-	nl, err := readNodeLease(poolRoot, l.Node)
+	var nl *NodeLease
+	var err error
+	if cache != nil {
+		key := poolRoot + "\x00" + l.Node
+		if entry, ok := cache[key]; ok {
+			nl, err = entry.lease, entry.err
+		} else {
+			nl, err = readNodeLease(poolRoot, l.Node)
+			cache[key] = nodeLeaseEntry{lease: nl, err: err}
+		}
+	} else {
+		nl, err = readNodeLease(poolRoot, l.Node)
+	}
 	if err != nil {
 		// Unreadable is not proof of death: stay on the safe side.
 		return true
@@ -192,6 +211,14 @@ func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) boo
 		return false
 	}
 	return l.BootID == "" || nl.BootID == "" || l.BootID == nl.BootID
+}
+
+// leaseAlive reports whether the holder of a per-volume lease is alive: the
+// lease itself was renewed within ttl (v0.x nodes), or the holder's node
+// lease in the same pool was, and the holder has not rebooted since it
+// claimed the volume.
+func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) bool {
+	return leaseAliveCached(poolRoot, l, now, ttl, nil)
 }
 
 // openPoolLockFile opens (creating if needed) a lock file inside a pool

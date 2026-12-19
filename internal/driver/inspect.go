@@ -137,11 +137,12 @@ func inspectOnePool(p Pool, leaseTTL time.Duration, allowUnshared bool, now time
 		}
 		return rep
 	}
+	nlCache := make(nodeLeaseCache)
 	for _, e := range entries {
 		if e.Name == "lost+found" && !hasVolumeArtifacts(e.Dir) {
 			continue
 		}
-		rep.Volumes = append(rep.Volumes, inspectVolume(p, cleanRoot, e.Name, leaseTTL, now))
+		rep.Volumes = append(rep.Volumes, inspectVolume(p, cleanRoot, e.Name, leaseTTL, now, nlCache))
 	}
 	return rep
 }
@@ -155,8 +156,9 @@ func hasVolumeArtifacts(volPath string) bool {
 	return false
 }
 
-func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now time.Time) VolumeReport {
-	volPath := volumeDir(p, volName)
+func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now time.Time, nlCache nodeLeaseCache) VolumeReport {
+	vp := pathsOf(p, volName)
+	volPath := vp.Dir
 	vr := VolumeReport{
 		Name:      volName,
 		Pool:      p.Name,
@@ -164,7 +166,7 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 		LockState: inspectNone,
 	}
 
-	img := imagePath(p, volName)
+	img := vp.Image
 	if ensurePoolPathSafe(poolRoot, img) == nil {
 		if st, err := os.Lstat(img); err == nil && st.Mode().IsRegular() {
 			vr.LogicalBytes = st.Size()
@@ -178,9 +180,9 @@ func inspectVolume(p Pool, poolRoot, volName string, leaseTTL time.Duration, now
 		}
 	}
 
-	if l, err := readLease(leasePath(p, volName)); err == nil && l != nil {
+	if l, err := readLease(vp.Lease); err == nil && l != nil {
 		vr.Lease = l
-		vr.LeaseFresh = leaseAlive(p.Path, l, now, leaseTTL)
+		vr.LeaseFresh = leaseAliveCached(p.Path, l, now, leaseTTL, nlCache)
 		if validNodeName(l.Node) {
 			inboxReq := inboxFreezePath(p.Path, l.Node, volName)
 			if ensurePoolPathSafe(poolRoot, inboxReq) == nil {

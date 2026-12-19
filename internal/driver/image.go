@@ -37,6 +37,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 // DefaultExecTimeout bounds external e2fsprogs invocations when the caller
@@ -266,8 +267,12 @@ func resolveMapperDevice(dev string) (string, error) {
 	return resolved, nil
 }
 
+func isManagedBlockDevicePath(dev string) bool {
+	return loopdev.IsLoopDevicePath(dev) || nbddev.IsNBDDevicePath(dev)
+}
+
 func resolveBlockOrLoopDevice(dev string) (string, error) {
-	if loopdev.IsLoopDevicePath(dev) {
+	if isManagedBlockDevicePath(dev) {
 		if st, err := os.Lstat(dev); err == nil && st.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("device %s: %w", dev, ErrSymlink)
 		}
@@ -276,7 +281,7 @@ func resolveBlockOrLoopDevice(dev string) (string, error) {
 	if isValidMapperDevicePath(dev) {
 		return resolveMapperDevice(dev)
 	}
-	return "", fmt.Errorf("invalid loop or mapper device %q", dev)
+	return "", fmt.Errorf("invalid loop, nbd, or mapper device %q", dev)
 }
 
 func parseXFSSuperblock(buf []byte) (Superblock, error) {
@@ -637,11 +642,16 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	if err := out.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := ctx.Err(); err != nil {
-		return fail(err)
+	// When postCopy will mutate the image (e.g. template UUID rewrite), skip
+	// syncing here and flush once after postCopy finishes to avoid triple
+	// fsync round-trips on GPFS/NFS.
+	if postCopy == nil {
+		if err := out.Sync(); err != nil {
+			return fail(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmp)

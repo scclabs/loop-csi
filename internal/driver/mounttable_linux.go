@@ -34,12 +34,13 @@ import (
 // an *os.File with its epoll instance, and epoll's own readiness checks
 // consume the namespace event before this poll could see it.
 type mountTableCache struct {
-	mu    sync.Mutex
-	fd    int
-	open  bool
-	dirty bool
-	buf   []byte
-	table atomic.Pointer[map[string]MountState]
+	mu     sync.Mutex
+	fd     int
+	open   bool
+	dirty  bool
+	pollFD [1]unix.PollFd
+	buf    []byte
+	table  atomic.Pointer[map[string]MountState]
 }
 
 var procMountTable mountTableCache
@@ -80,18 +81,18 @@ func (c *mountTableCache) refresh() error {
 }
 
 // poll reports (and acknowledges) a mount namespace change since the last
-// call.
+// call without heap allocations. Callers hold c.mu.
 func (c *mountTableCache) poll() (bool, error) {
-	fds := []unix.PollFd{{Fd: int32(c.fd), Events: unix.POLLPRI | unix.POLLERR}}
+	c.pollFD[0] = unix.PollFd{Fd: int32(c.fd), Events: unix.POLLPRI | unix.POLLERR}
 	for {
-		n, err := unix.Poll(fds, 0)
+		n, err := unix.Poll(c.pollFD[:], 0)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
 		if err != nil {
 			return false, err
 		}
-		return n > 0 && fds[0].Revents&(unix.POLLPRI|unix.POLLERR) != 0, nil
+		return n > 0 && c.pollFD[0].Revents&(unix.POLLPRI|unix.POLLERR) != 0, nil
 	}
 }
 

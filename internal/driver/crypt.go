@@ -35,6 +35,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 const (
@@ -125,8 +126,8 @@ func validateMapperName(mapperName string) error {
 }
 
 func validateCryptDevice(devPath string) error {
-	if !loopdev.IsLoopDevicePath(devPath) {
-		return fmt.Errorf("invalid loop device %q", devPath)
+	if !loopdev.IsLoopDevicePath(devPath) && !nbddev.IsNBDDevicePath(devPath) {
+		return fmt.Errorf("invalid backing block device %q", devPath)
 	}
 	return nil
 }
@@ -477,10 +478,16 @@ func readSysfsBlockSectors(majMin string) (uint64, error) {
 	if err == nil {
 		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 	}
-	// Fallback when /sys/dev/block hides loop devices (e.g. virtualized /sys).
-	if maj, minStr, ok := strings.Cut(majMin, ":"); ok && maj == "7" {
-		devPath := "/dev/loop" + minStr
-		if loopdev.IsLoopDevicePath(devPath) {
+	// Fallback when /sys/dev/block hides loop/nbd devices (e.g. virtualized /sys).
+	if maj, minStr, ok := strings.Cut(majMin, ":"); ok && (maj == "7" || maj == "43") {
+		var devPath string
+		if maj == "7" {
+			devPath = "/dev/loop" + minStr
+		} else if minNum, pErr := strconv.Atoi(minStr); pErr == nil && minNum >= 0 {
+			// NBD minor numbers may stride by max_part+1; try direct minor only when exact.
+			devPath = "/dev/nbd" + strconv.Itoa(minNum)
+		}
+		if isManagedBlockDevicePath(devPath) {
 			if f, openErr := os.OpenFile(devPath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); openErr == nil {
 				sz, seekErr := f.Seek(0, io.SeekEnd)
 				_ = f.Close()

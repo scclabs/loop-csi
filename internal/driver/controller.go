@@ -344,7 +344,8 @@ type volumeUse struct {
 // or a read-only mount or raw reader) or a fresh lease. Deleting needs the
 // volume unused; cloning and copying only need it free of writers.
 func (c *ControllerServer) inUse(p Pool, name string) (volumeUse, error) {
-	held, exclusive, err := probeLock(imagePath(p, name))
+	vp := pathsOf(p, name)
+	held, exclusive, err := probeLock(vp.Image)
 	if errors.Is(err, os.ErrNotExist) {
 		return volumeUse{}, nil
 	}
@@ -354,7 +355,7 @@ func (c *ControllerServer) inUse(p Pool, name string) (volumeUse, error) {
 	if held && exclusive {
 		return volumeUse{why: "mounted read-write", writer: true}, nil
 	}
-	l, err := readLease(leasePath(p, name))
+	l, err := readLease(vp.Lease)
 	if err != nil {
 		return volumeUse{}, err
 	}
@@ -1292,6 +1293,7 @@ func (c *ControllerServer) ListVolumes(_ context.Context, req *csi.ListVolumesRe
 	}
 	limit := int(req.GetMaxEntries())
 	pools := c.usablePools()
+	nlCache := make(nodeLeaseCache)
 	var entries []*csi.ListVolumesResponse_Entry
 	for {
 		want := 0
@@ -1304,7 +1306,7 @@ func (c *ControllerServer) ListVolumes(_ context.Context, req *csi.ListVolumesRe
 		}
 		for _, r := range refs {
 			token = VolumeID{Pool: r.Pool.Name, Name: r.Name}.String()
-			if e := c.buildVolumeEntry(r.Pool, r.Name); e != nil {
+			if e := c.buildVolumeEntry(r.Pool, r.Name, nlCache); e != nil {
 				entries = append(entries, e)
 			} else {
 				// Vanished or still being created: drop it from the index
@@ -1351,29 +1353,28 @@ func (c *ControllerServer) initIndexes() {
 	c.snapIdx = newNameIndex(ShardSnapshotsDir, c.IndexTTL)
 }
 
-func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolumesResponse_Entry {
-	metaPath := volumeMetaPath(p, name)
-	if ensurePoolPathSafe(p.Path, metaPath) != nil {
+func (c *ControllerServer) buildVolumeEntry(p Pool, name string, nlCache nodeLeaseCache) *csi.ListVolumesResponse_Entry {
+	vp := pathsOf(p, name)
+	if ensurePoolPathSafe(p.Path, vp.Dir) != nil {
 		return nil
 	}
-	meta, mErr := readJSON[volumeMeta](metaPath)
+	meta, mErr := readJSON[volumeMeta](vp.Meta)
 	if errors.Is(mErr, os.ErrNotExist) {
 		return nil
 	}
 
 	id := VolumeID{Pool: p.Name, Name: name}
-	img := imagePath(p, name)
 	capBytes := meta.CapacityBytes
 	cond := &csi.VolumeCondition{Abnormal: false, Message: condMsgHealthy}
 	switch {
 	case mErr != nil:
 		cond = &csi.VolumeCondition{Abnormal: true, Message: mErr.Error()}
-	case ensurePoolPathSafe(p.Path, img) != nil:
-		cond = &csi.VolumeCondition{Abnormal: true, Message: "volume image path is unsafe"}
 	default:
-		st, stErr := os.Lstat(img)
+		st, stErr := os.Lstat(vp.Image)
 		if stErr != nil {
 			cond = &csi.VolumeCondition{Abnormal: true, Message: stErr.Error()}
+		} else if st.Mode()&os.ModeSymlink != 0 {
+			cond = &csi.VolumeCondition{Abnormal: true, Message: "volume image path is unsafe"}
 		} else if !st.Mode().IsRegular() {
 			cond = &csi.VolumeCondition{Abnormal: true, Message: "volume image is not a regular file"}
 		} else {
@@ -1382,7 +1383,7 @@ func (c *ControllerServer) buildVolumeEntry(p Pool, name string) *csi.ListVolume
 	}
 
 	var published []string
-	if l, lErr := readLease(leasePath(p, name)); lErr == nil && l != nil && l.Node != "" && leaseAlive(p.Path, l, c.now(), c.leaseTTL()) {
+	if l, lErr := readLease(vp.Lease); lErr == nil && l != nil && l.Node != "" && leaseAliveCached(p.Path, l, c.now(), c.leaseTTL(), nlCache) {
 		published = []string{l.Node}
 	}
 	vol := &csi.Volume{

@@ -39,8 +39,9 @@ func reflink(out, in *os.File) error {
 }
 
 // maxCopyFileRangeChunk caps CopyFileRange transfers so context cancellation
-// and rate-limit pacing remain responsive on large extents.
-const maxCopyFileRangeChunk int64 = 4 << 20
+// and rate-limit pacing remain responsive on large extents while allowing
+// large multi-block server-side copies (e.g. 4 x 4 MiB GPFS blocks per call).
+const maxCopyFileRangeChunk int64 = 16 << 20
 
 // sparseCopyCtx copies only the data extents of in while honoring ctx
 // cancellation and optional bandwidth pacing. Extents come from

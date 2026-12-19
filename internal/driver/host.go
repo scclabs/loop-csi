@@ -21,6 +21,7 @@ import (
 	"os"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 // Usage is filesystem usage for NodeGetVolumeStats.
@@ -59,4 +60,18 @@ type Host interface {
 	Thaw(path string) error
 	Trim(path string, minLen uint64) (uint64, error)
 	Statfs(path string) (Usage, error)
+}
+
+// NBDHost is an optional Host extension implemented on Linux hosts to attach
+// images through multi-connection userspace NBD (avoiding GPFS buffered loop
+// serialization while preserving userspace O_DIRECT safety).
+type NBDHost interface {
+	NBDAvailable() error
+	OpenNBDBacking(path string, readOnly, directIO bool) (*os.File, error)
+	AttachNBD(f *os.File, opts nbddev.Options) (*nbddev.Device, error)
+	ReconnectNBD(devPath string, f *os.File, opts nbddev.Options) (*nbddev.Device, error)
+	ResizeNBD(devPath string, newSize int64) error
+	DetachNBD(devPath string) error
+	NBDMatches(devPath, image string) (bool, error)
+	CloseNBD()
 }

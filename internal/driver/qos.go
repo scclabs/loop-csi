@@ -31,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 // DefaultCgroupRoot is the standard cgroup v2 mount point on Linux nodes.
@@ -166,7 +167,7 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 	if err := validatePodUID(podUID); err != nil {
 		return err
 	}
-	if !loopdev.IsLoopDevicePath(devPath) && !isValidMapperDevicePath(devPath) {
+	if !loopdev.IsLoopDevicePath(devPath) && !nbddev.IsNBDDevicePath(devPath) && !isValidMapperDevicePath(devPath) {
 		return fmt.Errorf("invalid QoS block device %q", devPath)
 	}
 	if limits.ReadIOPS < 0 || limits.WriteIOPS < 0 || limits.ReadBPS < 0 || limits.WriteBPS < 0 {

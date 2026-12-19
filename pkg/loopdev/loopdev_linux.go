@@ -75,8 +75,14 @@ func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 	}
 
 	var lastErr error
+	ctl, err := os.OpenFile(loopControl, os.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", loopControl, err)
+	}
+	defer func() { _ = ctl.Close() }()
+
 	for range attachRetries {
-		num, err := getFree()
+		num, err := getFreeFrom(ctl)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -110,6 +116,9 @@ func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 			_ = unix.IoctlSetInt(int(dev.Fd()), unix.LOOP_CLR_FD, 0)
 			_ = dev.Close()
 			return nil, nil, fmt.Errorf("%s: %w", backing, ErrDirectIOUnavailable)
+		}
+		if !opts.ReadOnly {
+			tuneLoopQueue(num)
 		}
 		return d, dev, nil
 	}
@@ -203,17 +212,31 @@ func Available() error {
 	return ctl.Close()
 }
 
-func getFree() (int, error) {
-	ctl, err := os.OpenFile(loopControl, os.O_RDWR, 0)
-	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", loopControl, err)
-	}
-	defer func() { _ = ctl.Close() }()
+func getFreeFrom(ctl *os.File) (int, error) {
 	n, err := unix.IoctlRetInt(int(ctl.Fd()), unix.LOOP_CTL_GET_FREE)
 	if err != nil {
 		return 0, fmt.Errorf("LOOP_CTL_GET_FREE: %w", err)
 	}
 	return n, nil
+}
+
+// tuneLoopQueue applies best-effort block queue optimizations for attached loop
+// devices: enabling blk-mq request merging (loop defaults to nomerges=2),
+// disabling writeback throttling stalls on remote/shared filesystems, and
+// increasing nr_requests. Errors are ignored because /sys may be read-only or
+// filtered in some container environments.
+func tuneLoopQueue(num int) {
+	base := fmt.Sprintf("/sys/block/loop%d/queue", num)
+	for _, kv := range []struct {
+		name  string
+		value string
+	}{
+		{"nomerges", "0"},
+		{"wbt_lat_usec", "0"},
+		{"nr_requests", "256"},
+	} {
+		_ = os.WriteFile(filepath.Join(base, kv.name), []byte(kv.value), 0)
+	}
 }
 
 // openLoop opens /dev/loopN, creating the node when the plugin's /dev view
