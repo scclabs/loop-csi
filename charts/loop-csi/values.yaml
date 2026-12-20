@@ -19,12 +19,31 @@ image:
 
 imagePullSecrets: []
 
-# Shared-filesystem directories volumes are created in. Each pool must be
-# mounted at the exact same path on every node running the node DaemonSet and
-# on every node running a controller Pod before pods start.
-# Example:
-#   - name: vast
-#     path: /mnt/vast/loop-csi
+# Shared-filesystem directories volumes are created in. Each pool uses either:
+#
+# 1. Host-mounted path (`path`): pre-mounted at the exact same path on every
+#    node running the node DaemonSet and every node running a controller Pod:
+#      - name: vast
+#        path: /mnt/vast/loop-csi
+#
+# 2. Kubernetes RWX PVC (`pvc`, zero host /etc/fstab setup): backed by an
+#    existing kernel shared-filesystem StorageClass (GPFS, NFS, CephFS, Lustre).
+#    Controller pods mount the PVC directly; a dedicated lightweight anchor
+#    DaemonSet (<fullname>-pool-mounter-<pool>) mounts the PVC and bind-mounts
+#    it onto <poolMounter.hostRoot>/<pool> so loop-csi-node stays decoupled
+#    from the PVC lifecycle across upgrades and crashes:
+#      - name: gpfs
+#        pvc:
+#          storageClassName: shared-gpfs   # required unless existingClaim is set
+#          size: 10Ti                      # required unless existingClaim is set
+#          existingClaim: ""               # reuse an existing RWX PVC in release namespace
+#          accessModes: [ReadWriteMany]
+#          keepOnUninstall: true           # sets helm.sh/resource-policy: keep on created PVC
+#          annotations: {}
+#          labels: {}
+#          nodeSelector: {}                # optional per-pool placement for pool-mounter
+#          tolerations: []                 # optional override (defaults to poolMounter.tolerations)
+#          affinity: {}
 pools: []
 
 # The driver refuses pools that are not on nfs, gpfs, ceph or lustre: a pool
@@ -232,12 +251,17 @@ node:
   # NBD resize). When false, NBD falls back to /dev/nbd0..15 ioctl mode.
   # Note: hostNetwork binds the node liveness and metrics ports on the host;
   # override node.healthPort / node.metricsPort if another hostNetwork CSI
-  # driver already uses 9808/9809, and raise node.resources.limits.memory
-  # (e.g. 512Mi-1Gi) when serving multiple concurrent NBD write streams.
+  # driver already uses 9808/9809, and raise node.resources.limits.cpu (e.g.
+  # 4-16 cores to avoid CFS throttling on high-IOPS random reads) and
+  # node.resources.limits.memory (e.g. 512Mi-1Gi) when serving NBD workloads.
   hostNetwork: false
   # Optional node-only overrides (default to top-level healthPort / metrics.port).
   healthPort: ""
   metricsPort: ""
+  # How long the node plugin waits at startup for pools to become usable before
+  # serving CSI and reporting topology. Empty defaults to "30s" when any pool
+  # uses pvc and disables waiting when all pools are host-mounted.
+  poolWaitTimeout: ""
   # Defaults to RollingUpdate (maxUnavailable: 1) when empty.
   updateStrategy: {}
   nodeSelector: {}
@@ -251,3 +275,33 @@ node:
     limits:
       cpu: 500m
       memory: 256Mi
+
+# Anchor DaemonSet settings for PVC-backed pools (pools[].pvc). Only rendered
+# when at least one pool specifies `pvc`.
+poolMounter:
+  # Host base directory where PVC-backed pools are bind-mounted
+  # (<hostRoot>/<pool.name>).
+  hostRoot: /var/lib/loop-csi/pools
+  # Optional image override. Pinning a tag here keeps pool-mounter Pods
+  # untouched across routine loop-csi driver upgrades; empty uses top-level image.
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: ""
+  healthPort: 9810
+  checkInterval: 10s
+  priorityClassName: system-node-critical
+  # Defaults to RollingUpdate (maxUnavailable: 0, maxSurge: 1) so the new anchor
+  # Pod holds the backing PVC before the old Pod terminates.
+  updateStrategy: {}
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists
+  affinity: {}
+  resources:
+    requests:
+      cpu: 5m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi

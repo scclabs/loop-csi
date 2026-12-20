@@ -12,12 +12,76 @@
 {{- $logLevel := .Values.logLevel | default "info" }}
 {{- $opTimeout := .Values.operationTimeout | default "600s" }}
 {{- $image := printf "%s:%s" .Values.image.repository (toString (default .Chart.AppVersion .Values.image.tag)) }}
-{{- if not .Values.pools }}
-{{- fail "pools must list at least one pool (name and path)" }}
+{{- $pm := .Values.poolMounter | default dict }}
+{{- $hostRoot := ($pm.hostRoot | default "/var/lib/loop-csi/pools") | toString | trimSuffix "/" }}
+{{- if or (eq $hostRoot "") (not (hasPrefix "/" $hostRoot)) }}
+{{- fail (printf "poolMounter.hostRoot %q must be a non-root absolute path" ($pm.hostRoot | default "")) }}
 {{- end }}
+{{- $pmImgCfg := $pm.image | default dict }}
+{{- $pmRepo := default .Values.image.repository $pmImgCfg.repository }}
+{{- $pmTag := toString (default (default .Chart.AppVersion .Values.image.tag) $pmImgCfg.tag) }}
+{{- $pmImage := printf "%s:%s" $pmRepo $pmTag }}
+{{- $pmPullPolicy := default .Values.image.pullPolicy $pmImgCfg.pullPolicy }}
+{{- $pmHealthPort := int ($pm.healthPort | default 9810) }}
+{{- $pmCheckInterval := $pm.checkInterval | default "10s" }}
+{{- $pmPriorityClass := "system-node-critical" }}
+{{- if hasKey $pm "priorityClassName" }}
+{{- $pmPriorityClass = toString $pm.priorityClassName }}
+{{- end }}
+{{- $pmResources := $pm.resources | default (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "cpu" "100m" "memory" "64Mi")) }}
+{{- if not .Values.pools }}
+{{- fail "pools must list at least one pool (name with either path or pvc)" }}
+{{- end }}
+{{- $seenPools := dict }}
+{{- $seenExistingClaims := dict }}
+{{- $hasAnyPvcPool := false }}
 {{- range .Values.pools }}
-{{- $_ := required "pools[].name is required" .name }}
-{{- $_ := required "pools[].path is required" .path }}
+{{- $pName := required "pools[].name is required" .name | toString }}
+{{- if hasKey $seenPools $pName }}
+{{- fail (printf "pool %q is configured more than once" $pName) }}
+{{- end }}
+{{- $_ := set $seenPools $pName true }}
+{{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+{{- $hasPath := and (hasKey . "path") (ne (toString .path) "") }}
+{{- if and $hasPvc $hasPath }}
+{{- fail (printf "pool %q: set either path (host-mounted) or pvc (CSI-mounted), not both; set poolMounter.hostRoot to customize the host mount base directory" $pName) }}
+{{- end }}
+{{- if and (not $hasPvc) (not $hasPath) }}
+{{- fail (printf "pool %q: either path or pvc is required" $pName) }}
+{{- end }}
+{{- if $hasPvc }}
+{{- $hasAnyPvcPool = true }}
+{{- if .pvc.existingClaim }}
+{{- $claim := toString .pvc.existingClaim }}
+{{- if hasKey $seenExistingClaims $claim }}
+{{- fail (printf "pool %q: existingClaim %q cannot be shared across multiple pools" $pName $claim) }}
+{{- end }}
+{{- $_ := set $seenExistingClaims $claim true }}
+{{- else }}
+{{- $_ := required (printf "pool %q: pvc.storageClassName is required unless pvc.existingClaim is set" $pName) .pvc.storageClassName }}
+{{- $_ := required (printf "pool %q: pvc.size is required unless pvc.existingClaim is set" $pName) .pvc.size }}
+{{- end }}
+{{- if and (hasKey .pvc "keepOnUninstall") (ne (kindOf .pvc.keepOnUninstall) "invalid") (ne (toString .pvc.keepOnUninstall) "") }}
+{{- $_ := include "loop-csi.boolParam" .pvc.keepOnUninstall }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $hasAnyPvcPool }}
+{{- range .Values.pools }}
+{{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+{{- if not $hasPvc }}
+{{- $cleanPath := toString .path | trimSuffix "/" }}
+{{- if or (eq $cleanPath $hostRoot) (hasPrefix (printf "%s/" $hostRoot) $cleanPath) (hasPrefix (printf "%s/" $cleanPath) $hostRoot) }}
+{{- fail (printf "pool %q path %q overlaps with poolMounter.hostRoot %q" .name $cleanPath $hostRoot) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $poolWaitTimeout := "" }}
+{{- if and .Values.node (hasKey .Values.node "poolWaitTimeout") (ne (kindOf .Values.node.poolWaitTimeout) "invalid") (ne (toString .Values.node.poolWaitTimeout) "") }}
+{{- $poolWaitTimeout = include "loop-csi.numOrStr" .Values.node.poolWaitTimeout }}
+{{- else if $hasAnyPvcPool }}
+{{- $poolWaitTimeout = "30s" }}
 {{- end }}
 {{- $podInfoOnMount := true }}
 {{- if hasKey .Values "podInfoOnMount" }}
@@ -304,7 +368,7 @@ spec:
             - --orphan-ephemeral-grace={{ $orphanEphemeralGrace }}
             - --image-templates={{ ne .Values.imageTemplates false }}
             {{- range .Values.pools }}
-            - --pool={{ .name }}={{ .path }}
+            - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             {{- end }}
             {{- if .Values.allowUnsharedPools }}
             - --allow-unshared-pools
@@ -342,9 +406,13 @@ spec:
             - name: socket-dir
               mountPath: /csi
             {{- range .Values.pools }}
+            {{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+            {{- $poolPath := include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             - name: pool-{{ .name }}
-              mountPath: {{ .path }}
+              mountPath: {{ $poolPath }}
+              {{- if not $hasPvc }}
               mountPropagation: HostToContainer
+              {{- end }}
             {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
@@ -456,10 +524,16 @@ spec:
         - name: socket-dir
           emptyDir: {}
         {{- range .Values.pools }}
+        {{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
         - name: pool-{{ .name }}
+          {{- if $hasPvc }}
+          persistentVolumeClaim:
+            claimName: {{ include "loop-csi.poolPvcName" (dict "root" $ "pool" .) }}
+          {{- else }}
           hostPath:
-            path: {{ .path }}
+            path: {{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             type: Directory
+          {{- end }}
         {{- end }}
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
@@ -575,8 +649,11 @@ spec:
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
             - --cgroup-root=/sys/fs/cgroup
+            {{- if $poolWaitTimeout }}
+            - --pool-wait-timeout={{ $poolWaitTimeout }}
+            {{- end }}
             {{- range .Values.pools }}
-            - --pool={{ .name }}={{ .path }}
+            - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             {{- end }}
             {{- if .Values.allowUnsharedPools }}
             - --allow-unshared-pools
@@ -621,8 +698,16 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- range .Values.pools }}
+            {{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+            {{- if not $hasPvc }}
             - name: pool-{{ .name }}
-              mountPath: {{ .path }}
+              mountPath: {{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
+              mountPropagation: HostToContainer
+            {{- end }}
+            {{- end }}
+            {{- if $hasAnyPvcPool }}
+            - name: pool-mounter-root
+              mountPath: {{ $hostRoot }}
               mountPropagation: HostToContainer
             {{- end }}
           resources:
@@ -696,10 +781,19 @@ spec:
             medium: Memory
             sizeLimit: 16Mi
         {{- range .Values.pools }}
+        {{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+        {{- if not $hasPvc }}
         - name: pool-{{ .name }}
           hostPath:
-            path: {{ .path }}
+            path: {{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             type: Directory
+        {{- end }}
+        {{- end }}
+        {{- if $hasAnyPvcPool }}
+        - name: pool-mounter-root
+          hostPath:
+            path: {{ $hostRoot }}
+            type: DirectoryOrCreate
         {{- end }}
       {{- with .Values.node.nodeSelector }}
       nodeSelector:
@@ -711,6 +805,174 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- range .Values.pools }}
+{{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+{{- if $hasPvc }}
+{{- $pvcName := include "loop-csi.poolPvcName" (dict "root" $ "pool" .) }}
+{{- $mounterName := include "loop-csi.poolMounterName" (dict "root" $ "pool" .) }}
+{{- $poolPath := include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
+{{- $keepOnUninstall := true }}
+{{- if and (hasKey .pvc "keepOnUninstall") (ne (kindOf .pvc.keepOnUninstall) "invalid") (ne (toString .pvc.keepOnUninstall) "") }}
+{{- $keepOnUninstall = eq (include "loop-csi.boolParam" .pvc.keepOnUninstall) "true" }}
+{{- end }}
+{{- if not .pvc.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $pvcName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: pool-storage
+    loop-csi.scclabs.dev/pool: {{ .name }}
+    {{- include "loop-csi.labels" $ | nindent 4 }}
+    {{- with .pvc.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if or $keepOnUninstall .pvc.annotations }}
+  annotations:
+    {{- if and $keepOnUninstall (not (and .pvc.annotations (hasKey .pvc.annotations "helm.sh/resource-policy"))) }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+    {{- with .pvc.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- range (.pvc.accessModes | default (list "ReadWriteMany")) }}
+    - {{ . }}
+    {{- end }}
+  storageClassName: {{ toString .pvc.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ toString .pvc.size | quote }}
+{{- end }}
+{{- $pmNodeSelector := .pvc.nodeSelector | default ($pm.nodeSelector | default $.Values.node.nodeSelector) }}
+{{- $pmAffinity := .pvc.affinity | default ($pm.affinity | default $.Values.node.affinity) }}
+{{- $pmTolerations := $.Values.node.tolerations }}
+{{- if hasKey $pm "tolerations" }}
+{{- $pmTolerations = $pm.tolerations }}
+{{- end }}
+{{- if hasKey .pvc "tolerations" }}
+{{- $pmTolerations = .pvc.tolerations }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $mounterName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: pool-mounter
+    loop-csi.scclabs.dev/pool: {{ .name }}
+    {{- include "loop-csi.labels" $ | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: pool-mounter
+      loop-csi.scclabs.dev/pool: {{ .name }}
+      {{- include "loop-csi.selectorLabels" $ | nindent 6 }}
+  updateStrategy:
+    {{- if $pm.updateStrategy }}
+    {{- if eq (toString $pm.updateStrategy.type) "OnDelete" }}
+    type: OnDelete
+    {{- else }}
+    {{- toYaml $pm.updateStrategy | nindent 4 }}
+    {{- end }}
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- end }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: pool-mounter
+        loop-csi.scclabs.dev/pool: {{ .name }}
+        {{- include "loop-csi.selectorLabels" $ | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}-node
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 10
+      {{- with $pmPriorityClass }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: pool-mounter
+          image: {{ $pmImage }}
+          imagePullPolicy: {{ $pmPullPolicy }}
+          args:
+            - pool-mounter
+            - --pool={{ .name }}
+            - --source=/mnt/pvc
+            - --target={{ $poolPath }}
+            - --check-interval={{ $pmCheckInterval }}
+            - --health-addr=:{{ $pmHealthPort }}
+            - --log-level={{ $logLevel }}
+            {{- if $.Values.allowUnsharedPools }}
+            - --allow-unshared-pools
+            {{- end }}
+          ports:
+            - name: healthz
+              containerPort: {{ $pmHealthPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: healthz
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          securityContext:
+            # CAP_SYS_ADMIN is required to MS_BIND/MS_PRIVATE the backing PVC
+            # mount onto the Bidirectional hostPath directory.
+            privileged: true
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: pool-pvc
+              mountPath: /mnt/pvc
+            - name: host-pools
+              mountPath: {{ $hostRoot }}
+              mountPropagation: Bidirectional
+          resources:
+            {{- toYaml $pmResources | nindent 12 }}
+      volumes:
+        - name: pool-pvc
+          persistentVolumeClaim:
+            claimName: {{ $pvcName }}
+        - name: host-pools
+          hostPath:
+            path: {{ $hostRoot }}
+            type: DirectoryOrCreate
+      {{- with $pmNodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pmTolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pmAffinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}
 {{- if $metricsEnabled }}
 ---
 apiVersion: v1

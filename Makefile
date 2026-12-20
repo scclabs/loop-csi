@@ -78,6 +78,29 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 	test -n "$$out" \
 		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+|%!s\(' \
 		&& ! printf '%s\n' "$$out" | grep -q 'rollingUpdate:'
+	helm lint charts/loop-csi \
+		--set pools[0].name=gpfs \
+		--set pools[0].pvc.storageClassName=shared-gpfs \
+		--set pools[0].pvc.size=10Ti
+	@out=$$(helm template loop-csi charts/loop-csi \
+		--set pools[0].name=gpfs \
+		--set pools[0].pvc.storageClassName=shared-gpfs \
+		--set pools[0].pvc.size=10Ti \
+		--set pools[1].name=vast \
+		--set pools[1].pvc.existingClaim=precreated-vast-rwx \
+		--set pools[1].pvc.nodeSelector.storage=vast \
+		--set pools[2].name=legacy \
+		--set pools[2].path=/mnt/legacy/loop-csi \
+		--set poolMounter.image.tag=0.3.0 \
+		--set storageClasses[0].name=gpfs-nbd --set storageClasses[0].pool=gpfs \
+		--set storageClasses[0].ioBackend=nbd); \
+	test -n "$$out" \
+		&& printf '%s\n' "$$out" | grep -q 'kind: PersistentVolumeClaim' \
+		&& printf '%s\n' "$$out" | grep -q 'name: loop-csi-pool-mounter-gpfs' \
+		&& printf '%s\n' "$$out" | grep -q 'name: loop-csi-pool-mounter-vast' \
+		&& printf '%s\n' "$$out" | grep -q -- '--pool-wait-timeout=30s' \
+		&& printf '%s\n' "$$out" | grep -q 'helm.sh/resource-policy: keep' \
+		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+|%!s\('
 
 .PHONY: test-e2e-linux
 test-e2e-linux: ## Run privileged Linux kernel loop E2E tests in Docker.
