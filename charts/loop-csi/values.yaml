@@ -93,6 +93,8 @@ volumeAttributesClass:
 #     allowBlockMode: false          # Set true on a filesystem class to also allow Block PVCs.
 #     directIO: required             # required | preferred | "off" (required is refused on GPFS loop due to mmfs26 dioRdWr panic; safe with ioBackend: nbd)
 #     ioBackend: loop                # loop (default) | nbd (multi-connection userspace NBD with O_DIRECT + GPFS 4 MiB write coalescing) | auto (nbd on GPFS, loop elsewhere)
+#     writeCoalesce: auto            # NBD write-coalescing mode: auto (default: 4 MiB GPFS group-write), sync (zero unpersisted ACK), "off" (strict O_DIRECT pass-through)
+#     preallocate: false             # Preallocate full disk.img blocks via fallocate on create/expand to avoid thin-provisioning ENOSPC
 #     readOnlyMode: mount            # mount (default: ro loop mount) | raw (isolated ro bind-mount of disk.img for unprivileged userspace image readers)
 #     trimOnUnmount: true            # FITRIM before unmount to punch holes
 #     trimMinLength: "1048576"
@@ -101,6 +103,7 @@ volumeAttributesClass:
 #     bytesPerInode: 0               # ext4 bytes-per-inode ratio (0 = mkfs.ext4 default, or 4096..67108864)
 #     reservedBlocksPercentage: 0    # ext4 reserved blocks percentage (0..50, default 0)
 #     allowLiveClone: false          # Allow PVC-to-PVC clone of a live RW volume via host-side freeze
+#     allowUnfrozenLiveCopy: false   # Opt-in escape hatch to continue live clone/snapshot when host freeze times out or volume is raw block (crash-consistent only)
 #     cloneStrategy: auto            # auto | reflink | copy
 #     encrypted: false               # LUKS2 encryption (requires nodePublishSecretName/Namespace)
 #     nodePublishSecretName: ""      # Secret with key "passphrase" or "encryptionKey" (read by kubelet, never by controller)
@@ -127,13 +130,43 @@ storageClasses: []
 #     # with FailedPrecondition and retried until the volume is unpublished
 #     # (atomic reflink and cephfs-snapdir snapshots still succeed).
 #     allowLiveCopy: false
+#     # Opt-in escape hatch to fall back to an unfrozen crash-consistent copy if
+#     # host-side FIFREEZE times out or the source volume is raw block mode.
+#     # Default false fails closed to protect data consistency.
+#     allowUnfrozenLiveCopy: false
 #     deletionPolicy: Delete         # Delete | Retain
 #     isDefaultClass: false          # snapshot.storage.k8s.io/is-default-class annotation
 snapshotClasses: []
 
 kubeletDir: /var/lib/kubelet
 leaseInterval: 10s
-leaseTTL: 45s
+# Must stay strictly greater than nbd.deadConnTimeout (default 60s) so an NBD
+# node plugin restart never lets another node seize a volume while the kernel
+# still holds /dev/nbdN paused for reconnect.
+leaseTTL: 90s
+# Soft-delete retention window for DeleteVolume (moves volumes into <pool>/.trash
+# and purges expired entries via controller GC; restore via `loop-csi inspect
+# --restore-trash`). "0" deletes immediately.
+trashRetention: "0"
+# Automatically self-fence active RW volumes (block NBD writes/flushes or
+# remount loop mounts read-only) when sustained lease renewal failures indicate
+# split-brain risk.
+selfFence: true
+# NBD data-plane safety and durability tuning (node mode).
+nbd:
+  # Kernel NBD_ATTR_DEAD_CONN_TIMEOUT during node plugin restart/upgrade.
+  # Empty or "0" automatically derives min(60s, 2/3 * leaseTTL) (60s at default
+  # leaseTTL=90s; 30s when upgrading with legacy leaseTTL=45s). Any explicit
+  # value must be strictly less than leaseTTL.
+  deadConnTimeout: ""
+  # Per-request kernel NBD timeout before aborting I/O (accommodates GPFS/NFS
+  # failover stalls without forcing filesystem remount-ro).
+  requestTimeout: 120s
+  # Global dirty write-coalescer memory cap across all NBD volumes on a node.
+  coalesceMemoryLimit: 128Mi
+  # Refuse falling back to legacy /dev/nbd0..15 ioctl mode when Generic Netlink
+  # is unavailable. Requires node.hostNetwork: true.
+  requireNetlink: false
 # CreateVolume from a snapshot and CreateSnapshot copy the image when the
 # underlying filesystem has no reflink.
 operationTimeout: 600s
@@ -216,6 +249,12 @@ metrics:
     enabled: false
     interval: 30s
     labels: {}
+  # Render a PrometheusRule (monitoring.coreos.com/v1) with core availability
+  # and data-safety alerts (requires Prometheus Operator CRDs).
+  prometheusRule:
+    enabled: false
+    labels: {}
+    poolLowSpaceThresholdPercent: 15
 
 # Controller containers (driver and sidecars) always run with seccomp
 # RuntimeDefault, allowPrivilegeEscalation: false, readOnlyRootFilesystem and
@@ -224,6 +263,7 @@ metrics:
 # Only the node DaemonSet's driver container is privileged.
 controller:
   replicas: 2
+  terminationGracePeriodSeconds: 60
   # Defaults to RollingUpdate when replicas > 1 and Recreate when replicas <= 1.
   strategy: {}
   # PodDisruptionBudget rendered when enabled and replicas > 1.
@@ -235,16 +275,20 @@ controller:
   tolerations: []
   # Defaults to soft podAntiAffinity (topologyKey: kubernetes.io/hostname) when empty.
   affinity: {}
+  topologySpreadConstraints: []
   resources:
     requests:
       cpu: 10m
       memory: 64Mi
     limits:
-      cpu: 500m
-      memory: 256Mi
+      cpu: "1"
+      memory: 512Mi
 
 node:
   priorityClassName: system-node-critical
+  # Allow enough time on pod shutdown/upgrade for parallel NBD write-coalescer
+  # flushes and graceful socket drain before kubelet sends SIGKILL.
+  terminationGracePeriodSeconds: 90
   # Set true when using ioBackend: nbd / auto to reach the host Linux Generic
   # Netlink "nbd" family (enables dynamic unlimited /dev/nbdN allocation,
   # zero-downtime upgrade reconnect via NBD_ATTR_DEAD_CONN_TIMEOUT, and online
@@ -270,11 +314,11 @@ node:
   affinity: {}
   resources:
     requests:
-      cpu: 10m
-      memory: 64Mi
+      cpu: 100m
+      memory: 128Mi
     limits:
-      cpu: 500m
-      memory: 256Mi
+      cpu: "2"
+      memory: 512Mi
 
 # Anchor DaemonSet settings for PVC-backed pools (pools[].pvc). Only rendered
 # when at least one pool specifies `pvc`.

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -119,7 +120,25 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	done = true
+	_ = syncDir(dir)
 	return nil
+}
+
+// syncDir flushes directory metadata after an atomic rename so crash/power-loss
+// durability holds on both local ext4/xfs state directories and shared pools.
+// Filesystems that do not support directory fsync (EINVAL/EROFS/EBADF) are
+// tolerated cleanly.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && (errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.EROFS) || errors.Is(syncErr, syscall.EBADF)) {
+		syncErr = nil
+	}
+	return errors.Join(syncErr, closeErr)
 }
 
 // readBootID identifies the current kernel boot. It is recorded in the lease

@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -129,36 +130,43 @@ func openNoFollowRegular(path string, flags int) (*os.File, error) {
 // readFileNoFollow reads up to maxMetadataBytes from a regular file without
 // following symlinks.
 func readFileNoFollow(path string) ([]byte, error) {
+	b, _, err := readFileNoFollowWithMtime(path)
+	return b, err
+}
+
+func readFileNoFollowWithMtime(path string) ([]byte, time.Time, error) {
 	f, err := openNoFollowRegular(path, os.O_RDONLY)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer func() { _ = f.Close() }()
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		return nil, err
+	info, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, err
 	}
-	if st.Size > maxMetadataBytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes (%d)", path, maxMetadataBytes, st.Size)
+	mtime := info.ModTime()
+	size := info.Size()
+	if size > maxMetadataBytes {
+		return nil, time.Time{}, fmt.Errorf("%s exceeds %d bytes (%d)", path, maxMetadataBytes, size)
 	}
-	if st.Size == 0 {
+	if size == 0 {
 		// Virtual filesystems (kernfs/cgroup2fs/procfs) report st_size == 0 even
 		// when read(2) yields data (e.g. /sys/fs/cgroup/cgroup.controllers).
 		b, readErr := io.ReadAll(io.LimitReader(f, maxMetadataBytes+1))
 		if readErr != nil {
-			return nil, readErr
+			return nil, time.Time{}, readErr
 		}
 		if int64(len(b)) > maxMetadataBytes {
-			return nil, fmt.Errorf("%s exceeds %d bytes", path, maxMetadataBytes)
+			return nil, time.Time{}, fmt.Errorf("%s exceeds %d bytes", path, maxMetadataBytes)
 		}
-		return b, nil
+		return b, mtime, nil
 	}
-	buf := make([]byte, st.Size)
+	buf := make([]byte, size)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return buf[:n], nil
+	return buf[:n], mtime, nil
 }
 
 // ensurePoolPathSafe verifies that every existing component from poolRoot down

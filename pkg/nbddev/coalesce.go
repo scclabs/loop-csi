@@ -17,21 +17,82 @@ limitations under the License.
 package nbddev
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 )
 
 const (
-	pageAlign          = 4096
-	smallBufSize       = 64 << 10
-	medBufSize         = 1 << 20
-	largeBufSize       = 4 << 20
-	coalesceBypassMax  = 64 << 10
-	coalesceIdleTick   = 25 * time.Millisecond
-	coalesceIdleExpire = 30 * time.Millisecond
+	pageAlign              = 4096
+	smallBufSize           = 64 << 10
+	medBufSize             = 1 << 20
+	largeBufSize           = 4 << 20
+	coalesceBypassMax      = 64 << 10
+	coalesceIdleTick       = 25 * time.Millisecond
+	coalesceIdleExpire     = 30 * time.Millisecond
+	coalesceSyncIdleTick   = 1 * time.Millisecond
+	coalesceSyncIdleExpire = 2 * time.Millisecond
+	coalesceMaxRetries     = 3
 )
+
+// coalesceBudget caps total dirty stripe bytes held in memory across all
+// writeCoalescer instances in a single node plugin process.
+type coalesceBudget struct {
+	limit atomic.Int64 // <= 0 means unlimited
+	used  atomic.Int64
+}
+
+func newCoalesceBudget(limitBytes int64) *coalesceBudget {
+	b := &coalesceBudget{}
+	b.limit.Store(limitBytes)
+	return b
+}
+
+func (b *coalesceBudget) setLimit(limitBytes int64) {
+	if b == nil {
+		return
+	}
+	b.limit.Store(limitBytes)
+}
+
+func (b *coalesceBudget) tryAcquire(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	lim := b.limit.Load()
+	if lim <= 0 {
+		return true
+	}
+	for {
+		cur := b.used.Load()
+		if cur+n > lim {
+			return false
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (b *coalesceBudget) release(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	for {
+		cur := b.used.Load()
+		next := max(cur-n, 0)
+		if b.used.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func isTransientIOErr(err error) bool {
+	return errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ESTALE)
+}
 
 // blockIO abstracts low-level file operations so writeCoalescer can be tested
 // portably on all platforms without needing a real Linux NBD device.
@@ -106,6 +167,7 @@ type coalesceSlot struct {
 	start     int64 // relative to blkIdx*stripeSize
 	end       int64
 	lastTouch time.Time
+	op        *flushOp
 }
 
 // writeCoalescer merges contiguous sub-stripe writes into full stripeSize
@@ -116,10 +178,16 @@ type coalesceSlot struct {
 //   - Any read, FUA write, full-stripe write, non-contiguous write, or trim
 //     overlapping a dirty or in-flight stripe waits for and evicts that stripe
 //     first (linearizable read-after-write coherence).
+//   - In syncCommit mode (CoalesceSync), write callers block on slot.op.done
+//     until the underlying pwrite completes, so zero unpersisted writes are
+//     ever acknowledged to the kernel.
 //   - flush() drains every dirty and in-flight stripe in parallel before
 //     fdatasync(), preserving NBD_CMD_FLUSH / ext4 journal / FIFREEZE ordering.
-//   - An idle timer flushes partial stripes after coalesceIdleExpire so dirty
-//     data never lingers in memory.
+//   - Failed background writebacks retry transient errors without discarding
+//     dirty buffers, latch the error per failed stripe so reads cannot return
+//     stale pre-write data, and surface the error on the next flush().
+//   - An idle timer flushes partial stripes after idleExpire so dirty data
+//     never lingers in memory.
 type flushOp struct {
 	done chan struct{}
 	err  error
@@ -130,19 +198,25 @@ type writeCoalescer struct {
 	stripeSize int64
 	maxSlots   int
 	pool       *alignedBufPool
+	budget     *coalesceBudget
+	syncCommit bool
+	idleTick   time.Duration
+	idleExpire time.Duration
 
 	// activeCount == len(slots) + len(flushing). When 0, reads and small
 	// random writes bypass mu completely.
 	activeCount atomic.Int32
 	// hasWriteErr tracks whether an asynchronous writeback failed since the
 	// last flush(), so NBD_CMD_FLUSH never falsely reports durability after a
-	// background or evicted stripe write fails.
+	// background or evicted stripe write fails and reads do not return stale
+	// pre-write bytes for failed stripes.
 	hasWriteErr atomic.Bool
 
-	mu       sync.Mutex
-	slots    map[int64]*coalesceSlot
-	flushing map[int64]*flushOp
-	writeErr error
+	mu         sync.Mutex
+	slots      map[int64]*coalesceSlot
+	flushing   map[int64]*flushOp
+	failedBlks map[int64]error
+	writeErr   error
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -150,19 +224,34 @@ type writeCoalescer struct {
 }
 
 func newWriteCoalescer(io blockIO, stripeSize int64, maxSlots int, pool *alignedBufPool) *writeCoalescer {
+	return newWriteCoalescerWithConfig(io, stripeSize, maxSlots, pool, nil, false)
+}
+
+func newWriteCoalescerWithConfig(io blockIO, stripeSize int64, maxSlots int, pool *alignedBufPool, budget *coalesceBudget, syncCommit bool) *writeCoalescer {
 	if maxSlots <= 0 {
 		maxSlots = DefaultCoalesceMaxSlots
 	}
 	if pool == nil {
 		pool = newAlignedBufPool()
 	}
+	idleTick := coalesceIdleTick
+	idleExpire := coalesceIdleExpire
+	if syncCommit {
+		idleTick = coalesceSyncIdleTick
+		idleExpire = coalesceSyncIdleExpire
+	}
 	c := &writeCoalescer{
 		io:         io,
 		stripeSize: stripeSize,
 		maxSlots:   maxSlots,
 		pool:       pool,
+		budget:     budget,
+		syncCommit: syncCommit,
+		idleTick:   idleTick,
+		idleExpire: idleExpire,
 		slots:      make(map[int64]*coalesceSlot),
 		flushing:   make(map[int64]*flushOp),
+		failedBlks: make(map[int64]error),
 		stopCh:     make(chan struct{}),
 	}
 	c.wg.Add(1)
@@ -187,7 +276,7 @@ type pendingFlush struct {
 
 func (c *writeCoalescer) bgFlushLoop() {
 	defer c.wg.Done()
-	t := time.NewTicker(coalesceIdleTick)
+	t := time.NewTicker(c.idleTick)
 	defer t.Stop()
 	for {
 		select {
@@ -200,11 +289,10 @@ func (c *writeCoalescer) bgFlushLoop() {
 			var stale []pendingFlush
 			c.mu.Lock()
 			for blk, sl := range c.slots {
-				if now.Sub(sl.lastTouch) >= coalesceIdleExpire {
+				if now.Sub(sl.lastTouch) >= c.idleExpire {
 					delete(c.slots, blk)
-					op := &flushOp{done: make(chan struct{})}
-					c.flushing[blk] = op
-					stale = append(stale, pendingFlush{sl: sl, op: op})
+					c.flushing[blk] = sl.op
+					stale = append(stale, pendingFlush{sl: sl, op: sl.op})
 				}
 			}
 			c.updateActiveLocked()
@@ -218,11 +306,24 @@ func (c *writeCoalescer) bgFlushLoop() {
 
 func (c *writeCoalescer) writeSlot(sl *coalesceSlot, op *flushOp) error {
 	base := sl.blkIdx * c.stripeSize
-	err := c.io.pwrite(sl.buf[sl.start:sl.end], base+sl.start)
+	var err error
+	for attempt := range coalesceMaxRetries {
+		err = c.io.pwrite(sl.buf[sl.start:sl.end], base+sl.start)
+		if err == nil || !isTransientIOErr(err) {
+			break
+		}
+		if attempt+1 < coalesceMaxRetries {
+			time.Sleep(time.Duration(10<<attempt) * time.Millisecond)
+		}
+	}
 	c.pool.put(sl.bp)
+	c.budget.release(c.stripeSize)
 	c.mu.Lock()
-	if err != nil && c.writeErr == nil {
-		c.writeErr = err
+	if err != nil {
+		if c.writeErr == nil {
+			c.writeErr = err
+		}
+		c.failedBlks[sl.blkIdx] = err
 		c.hasWriteErr.Store(true)
 	}
 	op.err = err
@@ -235,6 +336,20 @@ func (c *writeCoalescer) writeSlot(sl *coalesceSlot, op *flushOp) error {
 	return err
 }
 
+func (c *writeCoalescer) failedRangeErr(firstBlk, lastBlk int64) error {
+	if !c.hasWriteErr.Load() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for blk, err := range c.failedBlks {
+		if blk >= firstBlk && blk <= lastBlk {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *writeCoalescer) takeWriteErr() error {
 	if !c.hasWriteErr.Load() {
 		return nil
@@ -242,6 +357,7 @@ func (c *writeCoalescer) takeWriteErr() error {
 	c.mu.Lock()
 	err := c.writeErr
 	c.writeErr = nil
+	clear(c.failedBlks)
 	c.hasWriteErr.Store(false)
 	c.mu.Unlock()
 	return err
@@ -265,9 +381,8 @@ func (c *writeCoalescer) waitAndEvict(firstBlk, lastBlk int64) error {
 			for blk, sl := range c.slots {
 				if blk >= firstBlk && blk <= lastBlk {
 					delete(c.slots, blk)
-					op := &flushOp{done: make(chan struct{})}
-					c.flushing[blk] = op
-					toFlush = append(toFlush, pendingFlush{sl: sl, op: op})
+					c.flushing[blk] = sl.op
+					toFlush = append(toFlush, pendingFlush{sl: sl, op: sl.op})
 				}
 			}
 		}
@@ -298,12 +413,15 @@ func (c *writeCoalescer) read(dst []byte, off int64) error {
 	if len(dst) == 0 {
 		return nil
 	}
+	firstBlk := off / c.stripeSize
+	lastBlk := (off + int64(len(dst)) - 1) / c.stripeSize
 	if c.activeCount.Load() > 0 {
-		firstBlk := off / c.stripeSize
-		lastBlk := (off + int64(len(dst)) - 1) / c.stripeSize
 		if err := c.waitAndEvict(firstBlk, lastBlk); err != nil {
 			return err
 		}
+	}
+	if err := c.failedRangeErr(firstBlk, lastBlk); err != nil {
+		return err
 	}
 	return c.io.pread(dst, off)
 }
@@ -363,6 +481,22 @@ func (c *writeCoalescer) write(data []byte, off int64, fua bool) error {
 	return nil
 }
 
+func (c *writeCoalescer) evictOldestLocked() *coalesceSlot {
+	var oldBlk int64 = -1
+	var oldSl *coalesceSlot
+	for k, v := range c.slots {
+		if oldSl == nil || v.lastTouch.Before(oldSl.lastTouch) {
+			oldBlk, oldSl = k, v
+		}
+	}
+	if oldSl != nil {
+		delete(c.slots, oldBlk)
+		c.flushing[oldBlk] = oldSl.op
+		c.updateActiveLocked()
+	}
+	return oldSl
+}
+
 func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) error {
 	for {
 		c.mu.Lock()
@@ -384,52 +518,71 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 					sl.end = chunkEnd
 				}
 				sl.lastTouch = time.Now()
+				op := sl.op
 				if sl.start == 0 && sl.end == c.stripeSize {
 					delete(c.slots, blk)
-					op := &flushOp{done: make(chan struct{})}
 					c.flushing[blk] = op
 					c.updateActiveLocked()
 					c.mu.Unlock()
 					return c.writeSlot(sl, op)
 				}
 				c.mu.Unlock()
+				if c.syncCommit {
+					<-op.done
+					return op.err
+				}
 				return nil
 			}
 			// Disjoint write in same stripe: flush existing partial stripe first.
 			delete(c.slots, blk)
-			op := &flushOp{done: make(chan struct{})}
-			c.flushing[blk] = op
+			c.flushing[blk] = sl.op
 			c.updateActiveLocked()
 			c.mu.Unlock()
-			if err := c.writeSlot(sl, op); err != nil {
+			if err := c.writeSlot(sl, sl.op); err != nil {
 				return err
 			}
 			continue
 		}
 
 		if len(c.slots) >= c.maxSlots {
-			var oldBlk int64 = -1
-			var oldSl *coalesceSlot
-			for k, v := range c.slots {
-				if oldSl == nil || v.lastTouch.Before(oldSl.lastTouch) {
-					oldBlk, oldSl = k, v
-				}
-			}
-			if oldSl != nil {
-				delete(c.slots, oldBlk)
-				op := &flushOp{done: make(chan struct{})}
-				c.flushing[oldBlk] = op
-				c.updateActiveLocked()
+			if oldSl := c.evictOldestLocked(); oldSl != nil {
 				c.mu.Unlock()
-				if err := c.writeSlot(oldSl, op); err != nil {
+				if err := c.writeSlot(oldSl, oldSl.op); err != nil {
 					return err
 				}
 				continue
 			}
 		}
 
+		if !c.budget.tryAcquire(c.stripeSize) {
+			if oldSl := c.evictOldestLocked(); oldSl != nil {
+				c.mu.Unlock()
+				if err := c.writeSlot(oldSl, oldSl.op); err != nil {
+					return err
+				}
+				continue
+			}
+			// Node-wide dirty stripe budget exhausted by sibling volumes:
+			// serialize this stripe in c.flushing and write through directly.
+			op := &flushOp{done: make(chan struct{})}
+			c.flushing[blk] = op
+			c.updateActiveLocked()
+			c.mu.Unlock()
+			err := c.io.pwrite(src, blk*c.stripeSize+rel)
+			c.mu.Lock()
+			op.err = err
+			if cur, ok := c.flushing[blk]; ok && cur == op {
+				delete(c.flushing, blk)
+			}
+			close(op.done)
+			c.updateActiveLocked()
+			c.mu.Unlock()
+			return err
+		}
+
 		bp, buf := c.pool.get(int(c.stripeSize))
 		copy(buf[rel:chunkEnd], src)
+		op := &flushOp{done: make(chan struct{})}
 		sl := &coalesceSlot{
 			blkIdx:    blk,
 			bp:        bp,
@@ -437,9 +590,9 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 			start:     rel,
 			end:       chunkEnd,
 			lastTouch: time.Now(),
+			op:        op,
 		}
 		if sl.start == 0 && sl.end == c.stripeSize {
-			op := &flushOp{done: make(chan struct{})}
 			c.flushing[blk] = op
 			c.updateActiveLocked()
 			c.mu.Unlock()
@@ -448,6 +601,10 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 		c.slots[blk] = sl
 		c.updateActiveLocked()
 		c.mu.Unlock()
+		if c.syncCommit {
+			<-op.done
+			return op.err
+		}
 		return nil
 	}
 }
@@ -463,9 +620,8 @@ func (c *writeCoalescer) flushAll() error {
 		c.mu.Lock()
 		for blk, sl := range c.slots {
 			delete(c.slots, blk)
-			op := &flushOp{done: make(chan struct{})}
-			c.flushing[blk] = op
-			toFlush = append(toFlush, pendingFlush{sl: sl, op: op})
+			c.flushing[blk] = sl.op
+			toFlush = append(toFlush, pendingFlush{sl: sl, op: sl.op})
 		}
 		if len(toFlush) == 0 {
 			for _, op := range c.flushing {

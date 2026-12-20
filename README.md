@@ -49,20 +49,20 @@ flowchart TB
 
 * **双数据面后端（内核 `loop` + 多连接用户态 `nbd`）**：
   * **内核 `loop`（默认）**：强制 4 KiB 逻辑块大小并回读校验 `LO_FLAGS_DIRECT_IO`，通过 `statfs(0x47504653)` 保护拦截 GPFS 内核 `loop` `O_DIRECT` 防 `mmfs26 dioRdWr` 崩溃，并对读写 loop 自动应用块队列调优（`nomerges=0`、`wbt_lat_usec=0`、`nr_requests=256`）；
-  * **多连接用户态 `nbd`（`ioBackend: nbd` / `auto`，GPFS 强烈推荐）**：在用户态进程内以 **8 条 `AF_UNIX` socket × 16 workers** 安全执行 `O_DIRECT` I/O，内置 **4 MiB GPFS 对齐顺序写合并器**（单卷上限 32 MiB、随机 I/O 无锁旁路）；配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件重启 3–4 ms 零中断重连**。
-* **三层单写隔离（Fencing）**：
+  * **多连接用户态 `nbd`（`ioBackend: nbd` / `auto`，GPFS 强烈推荐）**：在用户态进程内以 **8 条 `AF_UNIX` socket × 16 workers** 安全执行 `O_DIRECT` I/O，内置 **4 MiB GPFS 对齐写合并器**（支持 `writeCoalesce: auto | sync | off`；全局节点脏内存预算上限默认 `128Mi`，写失败锁存防陈旧读，临时错误自动重试，遇 `ESTALE` 自动透明重开句柄）；配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件并行优雅刷盘 + 3–4 ms 零中断重连**（可配置 `--nbd-require-netlink` 禁止静默降级）。
+* **三层单写隔离（Fencing）与主动自隔离（Self-Fencing）**：
   1. 绑定到设备 fd 的内核分布式 **`F_OFD_SETLK`** 锁（跨 DaemonSet 重启持续生效）；
-  2. 静态卷声明 `disk.img.lease` + **每节点每池唯一聚合租约**（`.nodes/<node>.lease`，空闲共享存储 I/O 从每卷降为每节点一次小写入）；
+  2. 静态卷声明 `disk.img.lease` + **每节点每池唯一聚合租约**（`.nodes/<node>.lease`，默认 `leaseTTL: 90s > nbd.deadConnTimeout: 60s`，基于共享文件系统服务端时钟比对消除节点 NTP 漂移，持续续期失败时自动触发主动自隔离阻止脑裂写）；
   3. `ext4` 多挂载保护（`mmp`）。
-* **全形态卷能力与安全加固**：
-  * 支持 `ext4`（`bytesPerInode` / `reservedBlocksPercentage` / 进程内 ~1ms UUID+MMP 重写）、`xfs`、原始 `Block` 卷、`readOnlyMode: mount | raw`（单文件隔离只读 `disk.img` 供离线备份/巡检）与可选 CSI 内联临时卷；
-  * 支持 **LUKS2 卷级加密**（口令由 kubelet `node-publish-secret-*` 直传节点，控制器 `ClusterRole` **零 `secrets` RBAC**）、`mountOptions` 严格白名单与 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 路径安全防护。
-* **在线运维、快照克隆与空间回收**：
-  * 支持 `auto`（优先 `FICLONE` reflink，回退 16 MiB 分块稀疏拷贝）/ `reflink` / `copy` / `cephfs-snapdir` 快照与克隆；开启 `allowLiveCopy` / `allowLiveClone` 时由控制器经节点信箱自动协调 `FIFREEZE` / `FITHAW`；
-  * 支持卸载时及按 `trimInterval` 周期执行受控并发 `FITRIM`（`FALLOC_FL_PUNCH_HOLE` 归还后端稀疏块）、模板镜像池快速建卷、cgroup v2 `io.max` QoS 及 `VolumeAttributesClass` 动态调参。
+* **全形态卷能力与数据安全加固**：
+  * 支持 `ext4`（`bytesPerInode` / `reservedBlocksPercentage` / 进程内 ~1ms UUID+MMP 重写）、`xfs`（支持强制 shutdown 异常检测）、原始 `Block` 卷、预分配厚置备（`preallocate: true`，防超售 `ENOSPC`）、`readOnlyMode: mount | raw`（单文件隔离只读 `disk.img` 供离线备份/巡检）与可选 CSI 内联临时卷；
+  * 支持 **LUKS2 卷级加密**（口令由 kubelet `node-publish-secret-*` 直传节点，控制器 `ClusterRole` **零 `secrets` RBAC**；`.fs.initialized` 标记严防超级块损坏时误格式化）、`mountOptions` 严格白名单（禁止 `barrier=0`/`nobarrier`/`data=writeback`）与 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 路径安全防护。
+* **在线运维、快照克隆、回收站与空间回收**：
+  * 支持 `auto`（优先 `FICLONE` reflink，回退 16 MiB 分块稀疏拷贝）/ `reflink` / `copy` / `cephfs-snapdir` 快照与克隆；开启 `allowLiveCopy` / `allowLiveClone` 时由控制器经节点信箱自动协调 `FIFREEZE` / `FITHAW`（冻结超时默认 fail-closed 保护数据一致性，原始块卷无 reflink 时默认拒绝在线拷贝，均可通过 `allowUnfrozenLiveCopy: true` 显式放行）；
+  * 支持可选删除回收站（`--trash-retention` / `loop-csi inspect --restore-trash` 防误删）、卸载时及按 `trimInterval` 周期执行受控并发 `FITRIM`（`FALLOC_FL_PUNCH_HOLE` 归还后端稀疏块）、模板镜像池快速建卷、cgroup v2 `io.max` QoS 及 `VolumeAttributesClass` 动态调参。
 * **百万卷规模架构与高可用可观测性**：
   * 256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历 + 无锁 Singleflight 内存索引（百万卷翻页约 `1.26 µs`）、事件驱动零分配挂载表缓存与 `MountState` 快路径；
-  * 默认 2 副本高可用控制器 + `PodDisruptionBudget` + 拓扑/容量调度（`CSIStorageCapacity`），内置 Prometheus `/metrics` 与 `ServiceMonitor`。
+  * 默认 2 副本高可用控制器 + `PodDisruptionBudget` + `startupProbe`/`readinessProbe` + 拓扑/容量调度（`CSIStorageCapacity`），内置 Prometheus `/metrics`、`ServiceMonitor` 与可选 `PrometheusRule` 告警规则。
 
 ---
 
@@ -148,12 +148,16 @@ spec:
 # 在线扩容 PVC（支持 Filesystem 与 Raw Block 卷；NBD 模式在线扩容不中断活跃 socket）
 kubectl patch pvc build-cache-pvc -p '{"spec":{"resources":{"requests":{"storage":"200Gi"}}}}'
 
-# 巡检存储池健康状态、卷列表、锁/租约与孤儿临时文件清理
+# 巡检存储池健康状态、卷列表、回收站、锁/租约与孤儿临时文件清理
 kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
   loop-csi inspect --pool gpfs=/fs1/loop-csi --json
 
 kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
   loop-csi inspect --pool gpfs=/fs1/loop-csi --clean-temp
+
+# 从删除回收站恢复误删卷（需开启 trashRetention）
+kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
+  loop-csi inspect --pool gpfs=/fs1/loop-csi --restore-trash <trash-entry-name>
 ```
 
 ---

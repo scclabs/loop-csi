@@ -52,6 +52,7 @@ import (
 	"unicode"
 
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 const (
@@ -74,6 +75,10 @@ const (
 	EphemeralDir = ".ephemeral"
 	// AttrsFileName records mutable volume attributes inside a volume directory.
 	AttrsFileName = "attrs.json"
+	// FSInitMarkerName records that an encrypted volume's inner filesystem has
+	// been formatted or successfully mounted at least once, preventing
+	// destructive automatic reformatting if its primary superblock is later damaged.
+	FSInitMarkerName = ".fs.initialized"
 
 	// MinVolumeSize is the smallest image CreateVolume makes.
 	MinVolumeSize int64 = 1 << 30
@@ -90,31 +95,34 @@ const (
 
 // StorageClass and VolumeSnapshotClass parameters.
 const (
-	ParamPool              = "pool"
-	ParamDirectIO          = "directIO"
-	ParamTrimOnUnmount     = "trimOnUnmount"
-	ParamTrimMinLength     = "trimMinLength"
-	ParamMMP               = "mmp"
-	ParamReadOnlyMode      = "readOnlyMode"
-	ParamSnapshotStrategy  = "snapshotStrategy"
-	ParamAllowLiveCopy     = "allowLiveCopy"
-	ParamFsType            = "fsType"
-	ParamBytesPerInode     = "bytesPerInode"
-	ParamReservedBlocksPct = "reservedBlocksPercentage"
-	ParamTrimInterval      = "trimInterval"
-	ParamAllowLiveClone    = "allowLiveClone"
-	ParamCloneStrategy     = "cloneStrategy"
-	ParamEncrypted         = "encrypted"
-	ParamVolumeMode        = "volumeMode"
-	ParamAllowBlockMode    = "allowBlockMode"
-	ParamIOBackend         = "ioBackend"
-	ParamIOPSLimit         = "iopsLimit"
-	ParamReadIOPSLimit     = "readIopsLimit"
-	ParamWriteIOPSLimit    = "writeIopsLimit"
-	ParamBPSLimit          = "bpsLimit"
-	ParamReadBPSLimit      = "readBpsLimit"
-	ParamWriteBPSLimit     = "writeBpsLimit"
-	ParamEphemeralSize     = "size"
+	ParamPool                  = "pool"
+	ParamDirectIO              = "directIO"
+	ParamTrimOnUnmount         = "trimOnUnmount"
+	ParamTrimMinLength         = "trimMinLength"
+	ParamMMP                   = "mmp"
+	ParamReadOnlyMode          = "readOnlyMode"
+	ParamSnapshotStrategy      = "snapshotStrategy"
+	ParamAllowLiveCopy         = "allowLiveCopy"
+	ParamFsType                = "fsType"
+	ParamBytesPerInode         = "bytesPerInode"
+	ParamReservedBlocksPct     = "reservedBlocksPercentage"
+	ParamTrimInterval          = "trimInterval"
+	ParamAllowLiveClone        = "allowLiveClone"
+	ParamAllowUnfrozenLiveCopy = "allowUnfrozenLiveCopy"
+	ParamCloneStrategy         = "cloneStrategy"
+	ParamEncrypted             = "encrypted"
+	ParamVolumeMode            = "volumeMode"
+	ParamAllowBlockMode        = "allowBlockMode"
+	ParamIOBackend             = "ioBackend"
+	ParamWriteCoalesce         = "writeCoalesce"
+	ParamPreallocate           = "preallocate"
+	ParamIOPSLimit             = "iopsLimit"
+	ParamReadIOPSLimit         = "readIopsLimit"
+	ParamWriteIOPSLimit        = "writeIopsLimit"
+	ParamBPSLimit              = "bpsLimit"
+	ParamReadBPSLimit          = "readBpsLimit"
+	ParamWriteBPSLimit         = "writeBpsLimit"
+	ParamEphemeralSize         = "size"
 )
 
 const csiParamFsType = "csi.storage.k8s.io/fstype"
@@ -437,6 +445,21 @@ func ParseIOBackend(raw string) (IOBackend, error) {
 	return "", fmt.Errorf("ioBackend %q must be %q, %q or %q", raw, IOBackendLoop, IOBackendNBD, IOBackendAuto)
 }
 
+// ParseWriteCoalesce validates a writeCoalesce StorageClass parameter value.
+// Empty defaults to CoalesceAuto.
+func ParseWriteCoalesce(raw string) (nbddev.CoalesceMode, error) {
+	switch nbddev.CoalesceMode(strings.ToLower(raw)) {
+	case "", nbddev.CoalesceAuto:
+		return nbddev.CoalesceAuto, nil
+	case nbddev.CoalesceSync:
+		return nbddev.CoalesceSync, nil
+	case nbddev.CoalesceOff:
+		return nbddev.CoalesceOff, nil
+	}
+	return "", fmt.Errorf("writeCoalesce %q must be %q, %q or %q",
+		raw, nbddev.CoalesceAuto, nbddev.CoalesceSync, nbddev.CoalesceOff)
+}
+
 var byteRateSuffixes = []struct {
 	suffix string
 	mult   int64
@@ -524,11 +547,8 @@ var ext4AllowedFlags = map[string]struct{}{
 	"delalloc":          {},
 	"nodelalloc":        {},
 	"data=ordered":      {},
-	"data=writeback":    {},
 	"data=journal":      {},
-	"barrier=0":         {},
 	"barrier=1":         {},
-	"nobarrier":         {},
 	mountOptNodev:       {},
 	mountOptNosuid:      {},
 	mountOptNoexec:      {},
@@ -681,23 +701,26 @@ func ParseReadOnlyMode(raw string) (ReadOnlyMode, error) {
 // VolumeParams are the StorageClass parameters the node needs; they travel
 // in the volume context.
 type VolumeParams struct {
-	Pool              string
-	DirectIO          loopdev.DirectIOMode
-	TrimOnUnmount     bool
-	TrimMinLength     uint64
-	MMP               bool
-	ReadOnlyMode      ReadOnlyMode
-	FSType            FSType
-	BytesPerInode     uint64
-	ReservedBlocksPct int
-	TrimInterval      time.Duration
-	AllowLiveClone    bool
-	CloneStrategy     SnapshotStrategy
-	Encrypted         bool
-	VolumeMode        VolMode
-	AllowBlockMode    bool
-	IOBackend         IOBackend
-	QoS               QoSLimits
+	Pool                  string
+	DirectIO              loopdev.DirectIOMode
+	TrimOnUnmount         bool
+	TrimMinLength         uint64
+	MMP                   bool
+	ReadOnlyMode          ReadOnlyMode
+	FSType                FSType
+	BytesPerInode         uint64
+	ReservedBlocksPct     int
+	TrimInterval          time.Duration
+	AllowLiveClone        bool
+	AllowUnfrozenLiveCopy bool
+	CloneStrategy         SnapshotStrategy
+	Encrypted             bool
+	VolumeMode            VolMode
+	AllowBlockMode        bool
+	IOBackend             IOBackend
+	WriteCoalesce         nbddev.CoalesceMode
+	Preallocate           bool
+	QoS                   QoSLimits
 }
 
 // injectedParamPrefixes are key prefixes the CSI sidecars add to the volume
@@ -829,6 +852,8 @@ func applyVolumeParam(out *VolumeParams, k, v string, strict bool) error {
 		out.TrimInterval, err = parseTrimInterval(v)
 	case ParamAllowLiveClone:
 		out.AllowLiveClone, err = strconv.ParseBool(v)
+	case ParamAllowUnfrozenLiveCopy:
+		out.AllowUnfrozenLiveCopy, err = strconv.ParseBool(v)
 	case ParamCloneStrategy:
 		out.CloneStrategy, err = parseCloneStrategy(v)
 	case ParamEncrypted:
@@ -839,6 +864,10 @@ func applyVolumeParam(out *VolumeParams, k, v string, strict bool) error {
 		out.AllowBlockMode, err = strconv.ParseBool(v)
 	case ParamIOBackend:
 		out.IOBackend, err = ParseIOBackend(v)
+	case ParamWriteCoalesce:
+		out.WriteCoalesce, err = ParseWriteCoalesce(v)
+	case ParamPreallocate:
+		out.Preallocate, err = strconv.ParseBool(v)
 	default:
 		if strict && !isInjectedParam(k) {
 			err = fmt.Errorf("unknown parameter")
@@ -974,6 +1003,9 @@ func (p VolumeParams) Context() map[string]string {
 	if p.AllowLiveClone {
 		ctx[ParamAllowLiveClone] = strconv.FormatBool(true)
 	}
+	if p.AllowUnfrozenLiveCopy {
+		ctx[ParamAllowUnfrozenLiveCopy] = strconv.FormatBool(true)
+	}
 	if p.CloneStrategy != "" && p.CloneStrategy != StrategyAuto {
 		ctx[ParamCloneStrategy] = string(p.CloneStrategy)
 	}
@@ -988,6 +1020,12 @@ func (p VolumeParams) Context() map[string]string {
 	}
 	if p.IOBackend != "" && p.IOBackend != IOBackendLoop {
 		ctx[ParamIOBackend] = string(p.IOBackend)
+	}
+	if p.WriteCoalesce != "" && p.WriteCoalesce != nbddev.CoalesceAuto {
+		ctx[ParamWriteCoalesce] = string(p.WriteCoalesce)
+	}
+	if p.Preallocate {
+		ctx[ParamPreallocate] = strconv.FormatBool(true)
 	}
 	if p.QoS.ReadIOPS > 0 {
 		ctx[ParamReadIOPSLimit] = strconv.FormatInt(p.QoS.ReadIOPS, 10)
@@ -1067,6 +1105,11 @@ type SnapshotParams struct {
 	// read-write. The controller coordinates host-side FIFREEZE/FITHAW with
 	// the lease-holding node plugin around the copy.
 	AllowLiveCopy bool
+	// AllowUnfrozenLiveCopy permits falling back to an unfrozen live copy when
+	// host-side FIFREEZE cannot be acknowledged (e.g. raw block volumes with
+	// external application quiescing or legacy nodes). Default false (fail-closed)
+	// so live snapshots never silently produce torn images.
+	AllowUnfrozenLiveCopy bool
 }
 
 // ParseSnapshotParams validates VolumeSnapshotClass parameters.
@@ -1084,6 +1127,8 @@ func ParseSnapshotParams(in map[string]string) (SnapshotParams, error) {
 			}
 		case ParamAllowLiveCopy:
 			out.AllowLiveCopy, err = strconv.ParseBool(v)
+		case ParamAllowUnfrozenLiveCopy:
+			out.AllowUnfrozenLiveCopy, err = strconv.ParseBool(v)
 		default:
 			if !isInjectedParam(k) {
 				err = fmt.Errorf("unknown parameter")

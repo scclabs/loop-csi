@@ -159,6 +159,8 @@ metrics:
 | `volumeMode` | `filesystem` | `filesystem` 或 `block`（详见 [第 4 节](#4-原始块卷与日常运维命令)） |
 | `allowBlockMode` | `false` | 在 `volumeMode: filesystem` 类上是否允许同时供应 `spec.volumeMode: Block` 的 PVC |
 | `ioBackend` | `loop` | 块设备数据面后端：`loop`（内核 loop）、`nbd`（多连接用户态 NBD + `O_DIRECT` + GPFS 4 MiB 写合并器）或 `auto`（GPFS 自动选 `nbd`，其余用 `loop`） |
+| `writeCoalesce` | `auto` | NBD 写合并模式：`auto`（默认，4 MiB GPFS 顺序写合并）、`sync`（组提交且等待 `pwrite` 落盘后再 ACK，零未落盘窗口）或 `"off"`（关闭合并，严格直通 `O_DIRECT`） |
+| `preallocate` | `false` | 建卷与扩容时是否通过 `fallocate` 预分配完整底层物理块（防稀疏超售引发后端存储池 `ENOSPC`） |
 | `directIO` | `required` | `required \| preferred \| "off"`（GPFS 上 `ioBackend: loop` 会拦截 `required` 防崩溃；`ioBackend: nbd` 可安全启用 `required`） |
 | `readOnlyMode` | `mount` | `mount`（`ext4`: `ro,noload,noatime`；`xfs`: `ro,norecovery,nouuid,noatime`）或 `raw`（`F_RDLCK` 下经私有隔离目录单文件只读 bind-mount `disk.img`） |
 | `trimOnUnmount` | `true` | 卸载前执行分批 `FITRIM` 打洞返还底层空闲块 |
@@ -168,6 +170,7 @@ metrics:
 | `bytesPerInode` | `0` | `ext4` `-i` 每 Inode 字节数（`0` 为 `mkfs.ext4` 默认值，或 `4096`..`67108864`） |
 | `reservedBlocksPercentage` | `0` | `ext4` `-m` 预留块百分比（`0`..`50`，默认 `0` 不为 root 预留） |
 | `allowLiveClone` | `false` | 允许经控制器协调 `FIFREEZE`/`FITHAW` 对正在读写挂载的卷执行 PVC 克隆 |
+| `allowUnfrozenLiveCopy` | `false` | 显式放行：在线克隆冻结超时或源卷为原始块卷且无 reflink 时允许回退为非冻结崩溃一致性拷贝（默认 `false` 采取 fail-closed 保护） |
 | `cloneStrategy` | `auto` | 克隆拷贝策略：`auto`、`reflink` 或 `copy` |
 | `encrypted` | `false` | 通过 `cryptsetup` 将 `disk.img` 格式化并解锁为 LUKS2 加密卷 |
 | `nodePublishSecretName` / `Namespace` | `""` | 渲染为 `csi.storage.k8s.io/node-publish-secret-*`，由 kubelet 直接向节点下发 LUKS2 口令（Secret 须包含 `passphrase` 或 `encryptionKey` 键） |
@@ -184,6 +187,7 @@ metrics:
 | `name` | **必填** | `VolumeSnapshotClass` 名称 |
 | `strategy` | `auto` | `auto`（优先 `FICLONE` reflink，回退稀疏拷贝）、`reflink`、`copy` 或 `cephfs-snapdir` |
 | `allowLiveCopy` | `false` | 允许对正在读写挂载的卷创建快照（控制器自动经信箱协调宿主机侧 `FIFREEZE`/`FITHAW`） |
+| `allowUnfrozenLiveCopy` | `false` | 显式放行：在线快照冻结超时或源卷为原始块卷且无 reflink 时允许回退为非冻结崩溃一致性拷贝（默认 `false` 采取 fail-closed 保护） |
 | `deletionPolicy` | `Delete` | Kubernetes `VolumeSnapshotClass` `deletionPolicy`（`Delete` 或 `Retain`） |
 | `isDefaultClass` | `false` | 设置 `snapshot.storage.k8s.io/is-default-class` 注解 |
 
@@ -192,15 +196,21 @@ metrics:
 | 参数名 | 默认值 | 说明 |
 | :--- | :---: | :--- |
 | `controller.replicas` | `2` | 控制器 Deployment 副本数（`> 1` 默认 `RollingUpdate`，`1` 默认 `Recreate`） |
-| `controller.strategy` / `controller.affinity` | `{}` | 可选策略与亲和性覆盖（`affinity` 为空时默认按 `kubernetes.io/hostname` 软性 `podAntiAffinity`） |
+| `controller.terminationGracePeriodSeconds` | `60` | 控制器 Pod 优雅退出宽限期（秒） |
+| `controller.strategy` / `controller.affinity` / `controller.topologySpreadConstraints` | `{}` / `[]` | 可选策略、亲和性与跨故障域拓扑分散约束（`affinity` 为空时默认按 `kubernetes.io/hostname` 软性 `podAntiAffinity`） |
 | `controller.pdb` | `{enabled: true, minAvailable: 1}` | 当 `enabled` 且 `controller.replicas > 1` 时渲染 `PodDisruptionBudget` |
+| `node.terminationGracePeriodSeconds` | `90` | 节点 Pod 优雅退出宽限期（秒），确保升级时并行 NBD 写合并器刷盘与在途 socket 排空完成而不被 `SIGKILL` |
 | `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；高 IOPS / 多卷 NBD 并发场景建议提高 `node.resources.limits.cpu`（例如 `4`–`16` 核，避免 CFS 限流压制并发随机读）与 `node.resources.limits.memory`（`512Mi`–`1Gi`） |
+| `nbd.deadConnTimeout` / `nbd.requestTimeout` | `""`（自动：`min(60s, 2/3 × leaseTTL)`） / `120s` | 内核 NBD 断连重连宽限期（默认随 `leaseTTL=90s` 自动取 `60s`，旧版 `leaseTTL=45s` 自动降为 `30s` 防止脑裂与升级冲突；显式配置时必须严格小于 `leaseTTL`）与单次 NBD 请求超时（容忍底层存储瞬时抖动） |
+| `nbd.coalesceMemoryLimit` / `nbd.requireNetlink` | `128Mi` / `false` | 节点级 NBD 写合并器全局脏内存预算上限；`requireNetlink: true`（要求 `node.hostNetwork: true`）拒绝降级为传统 ioctl 模式 |
+| `selfFence` | `true` | 节点 `--self-fence`：当某存储池聚合租约持续续期失败逼近失效阈值时，自动阻塞该池活跃 NBD 写/Flush 或将 Loop 读写挂载降为只读，防止脑裂 |
+| `trashRetention` | `"0"` | 控制器 `--trash-retention`：`DeleteVolume` 软删除进入 `<pool>/.trash/` 的保留时长（如 `24h`）；`"0"` 表示立即物理删除 |
 | `node.healthPort` / `node.metricsPort` | `""`（继承顶层） | 节点 DaemonSet 独立的健康检查与指标端口覆盖，避免 `node.hostNetwork: true` 下与宿主机 9808/9809 端口冲突 |
 | `node.poolWaitTimeout` | `""`（有 PVC 池默认 `30s`，否则关闭） | 节点启动时等待存储池就绪的最长时间（`--pool-wait-timeout`），避免冷启动节点在 `pool-mounter` 完成 bind-mount 前丢失初始 CSI 拓扑上报 |
 | `poolMounter.*` | `hostRoot: /var/lib/loop-csi/pools`、`healthPort: 9810`、`maxUnavailable: 0, maxSurge: 1` | PVC 底座池的独立锚点 DaemonSet 配置（仅在至少一个池配置 `pools[].pvc` 时渲染）；可通过 `poolMounter.image.tag` 固定锚点镜像版本，使常规升级 `loop-csi` 时锚点 Pod 零重建 |
 | `node.updateStrategy` / `node.affinity` | `RollingUpdate (maxUnavailable: 1)` / `{}` | 节点 DaemonSet 更新策略与可选亲和性 |
 | `sidecars.resources.defaults` / `<container>` | `{requests: {cpu: 10m, memory: 32Mi}}` | 所有 CSI sidecar 默认资源配额，支持按容器名深度合并覆盖（`csi-provisioner`、`csi-resizer`、`csi-snapshotter`、`liveness-probe`、`node-driver-registrar`） |
-| `leaseInterval` / `leaseTTL` | `10s` / `45s` | 节点聚合租约续期间隔（每节点每池一次小写入）与失效判定 TTL |
+| `leaseInterval` / `leaseTTL` | `10s` / `90s` | 节点聚合租约续期间隔（每节点每池一次小写入）与失效判定 TTL（须严格大于 `nbd.deadConnTimeout`） |
 | `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | 在线冻结持有超时、等待 `freeze.ack` 超时与节点信箱轮询周期 |
 | `copyBandwidthLimit` | `"0"` | 控制器 `--copy-bandwidth-limit` 拷贝限速（`"0"` 不限速） |
 | `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | 控制器周期孤儿 GC 间隔与过期阈值（仅扫描 `.staging/` 与旧版位置，由 `.gc.lock` 持有者执行） |
@@ -212,6 +222,7 @@ metrics:
 | `operationTimeout` / `healthPort` | `600s` / `9808` | CSI sidecar 操作超时与 `livenessprobe` `/healthz` 端口 |
 | `metrics.enabled` / `metrics.port` | `true` / `9809` | 开启时传入 `--metrics-addr=:<port>` 并创建 `<fullname>-{controller,node}-metrics` Service |
 | `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | 创建 `monitoring.coreos.com/v1` `ServiceMonitor` |
+| `metrics.prometheusRule` | `{enabled: false, labels: {}, poolLowSpaceThresholdPercent: 15}` | 创建 `monitoring.coreos.com/v1` `PrometheusRule`（含自隔离、文件系统强制 shutdown、租约超期、存储池不可用/低空间、fsck 失败等告警） |
 | `logLevel` | `info` | 日志级别：`debug`、`info`、`warn`、`error` |
 
 ---
@@ -253,6 +264,10 @@ kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
 # 深度扫描卷/快照/临时卷目录并清理超过 --min-age（默认 1h）的孤儿临时文件
 kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
   loop-csi inspect --pool gpfs=/fs1/loop-csi --clean-temp
+
+# 从删除回收站（.trash/）恢复指定卷条目（需开启 trashRetention）
+kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
+  loop-csi inspect --pool gpfs=/fs1/loop-csi --restore-trash <trash-entry-name>
 ```
 
 ---
@@ -288,7 +303,7 @@ kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
 | `loop_csi_pool_bytes_available` | `pool` | Gauge | 存储池底层文件系统可用容量（字节） |
 | `loop_csi_pool_usable` | `pool` | Gauge | 存储池当前是否可用（`1` 可用 / `0` 共享挂载丢失或不可用） |
 | `loop_csi_node_published_volumes` | `mode` | Gauge | 当前节点已发布卷数量（按 `rw` / `ro` / `block` / `raw` 拆分） |
-| `loop_csi_node_abnormal_volumes` | `reason` | Gauge | 当前节点异常卷数量（如 ext4 只读重挂或节点租约超期） |
+| `loop_csi_node_abnormal_volumes` | `reason` | Gauge | 当前节点异常卷数量（`remount_ro`、`lease_expired`、`nbd_disconnected`、`self_fenced`、`fs_shutdown`） |
 | `loop_csi_node_lease_max_age_seconds` | — | Gauge | 节点读写卷距上次成功续期的最大秒数（核心健康度指标） |
 | `loop_csi_lease_renewal_failures_total` | — | Counter | 节点聚合租约续期失败累计次数 |
 | `loop_csi_lock_conflicts_total` | `role` | Counter | 控制器/节点遇到的 OFD 锁或租约冲突累计次数 |

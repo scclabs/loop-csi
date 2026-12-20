@@ -52,6 +52,7 @@ type PoolReport struct {
 	TotalBytes     int64          `json:"totalBytes"`
 	AvailableBytes int64          `json:"availableBytes"`
 	Volumes        []VolumeReport `json:"volumes"`
+	Trash          []TrashEntry   `json:"trash,omitempty"`
 }
 
 // VolumeReport summarizes on-disk size, lock state, lease, freeze state, and
@@ -143,6 +144,9 @@ func inspectOnePool(p Pool, leaseTTL time.Duration, allowUnshared bool, now time
 			continue
 		}
 		rep.Volumes = append(rep.Volumes, inspectVolume(p, cleanRoot, e.Name, leaseTTL, now, nlCache))
+	}
+	if trash, tErr := ListPoolTrash(p); tErr == nil && len(trash) > 0 {
+		rep.Trash = trash
 	}
 	return rep
 }
@@ -279,7 +283,7 @@ func fsTypeName(magic int64) string {
 // FormatInspectTable writes reports as human-readable aligned tables to w.
 func FormatInspectTable(w io.Writer, reports []PoolReport) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "POOL\tPATH\tFSTYPE\tUSABLE\tTOTAL\tAVAILABLE\tVOLUMES\tERROR"); err != nil {
+	if _, err := fmt.Fprintln(tw, "POOL\tPATH\tFSTYPE\tUSABLE\tTOTAL\tAVAILABLE\tVOLUMES\tTRASH\tERROR"); err != nil {
 		return err
 	}
 	var allVols []VolumeReport
@@ -292,8 +296,8 @@ func FormatInspectTable(w io.Writer, reports []PoolReport) error {
 		if errStr == "" {
 			errStr = inspectDash
 		}
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%d\t%d\t%d\t%s\n",
-			r.Pool, r.Path, fsType, r.Usable, r.TotalBytes, r.AvailableBytes, len(r.Volumes), errStr); err != nil {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%d\t%d\t%d\t%d\t%s\n",
+			r.Pool, r.Path, fsType, r.Usable, r.TotalBytes, r.AvailableBytes, len(r.Volumes), len(r.Trash), errStr); err != nil {
 			return err
 		}
 		allVols = append(allVols, r.Volumes...)

@@ -22,6 +22,7 @@ import (
 	"math/rand"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -465,5 +466,155 @@ func TestWriteCoalescerFlushAllDrainsPreExistingFlushingOnError(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("flushAll did not return after stripe 0 completed")
+	}
+}
+
+func TestWriteCoalescerSyncModeZeroUnpersistedAck(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescerWithConfig(mem, stripe, 4, newAlignedBufPool(), nil, true)
+	defer func() { _ = c.close() }()
+
+	// A partial write in sync mode MUST NOT return until pwrite completes.
+	payload := bytes.Repeat([]byte{0x33}, 256<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatalf("sync write: %v", err)
+	}
+	if mem.writeCalls.Load() != 1 {
+		t.Fatalf("sync write returned before pwrite completed (writeCalls=%d)", mem.writeCalls.Load())
+	}
+
+	// Four concurrent 256 KiB writes covering stripe 1 should coalesce while
+	// holding every caller until pwrite succeeds.
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	start := make(chan struct{})
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			buf := bytes.Repeat([]byte{byte(idx + 10)}, 256<<10)
+			errs[idx] = c.write(buf, stripe+int64(idx)*(256<<10), false)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent sync write %d failed: %v", i, err)
+		}
+	}
+	got := make([]byte, stripe)
+	if err := c.read(got, stripe); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if got[i*(256<<10)] != byte(i+10) {
+			t.Fatalf("segment %d corrupted", i)
+		}
+	}
+}
+
+func TestWriteCoalescerTransientRetryPreservesData(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	transient := error(syscall.EAGAIN)
+	mem.failNextPwrite.Store(&transient)
+
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	payload := bytes.Repeat([]byte{0x7E}, 256<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.flush(); err != nil {
+		t.Fatalf("flush after transient EAGAIN should succeed on retry, got %v", err)
+	}
+	out := make([]byte, 256<<10)
+	if err := c.read(out, 0); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(out, payload) {
+		t.Fatal("data lost after transient EAGAIN retry")
+	}
+}
+
+func TestWriteCoalescerFailedWriteBlocksStaleRead(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	injected := errors.New("simulated EIO")
+	mem.failNextPwrite.Store(&injected)
+	if err := c.write(bytes.Repeat([]byte{0x99}, 128<<10), 0, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for c.activeCount.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	buf := make([]byte, 4096)
+	if err := c.read(buf, 0); !errors.Is(err, injected) {
+		t.Fatalf("read after failed writeback = %v, want %v", err, injected)
+	}
+	// Reading a different unaffected stripe still succeeds.
+	if err := c.read(buf, stripe); err != nil {
+		t.Fatalf("read on unaffected stripe = %v, want nil", err)
+	}
+	// Flush consumes the latched error.
+	if err := c.flush(); !errors.Is(err, injected) {
+		t.Fatalf("flush = %v, want %v", err, injected)
+	}
+}
+
+func TestWriteCoalescerGlobalBudgetCapsMemory(t *testing.T) {
+	const stripe = 1 << 20
+	budget := newCoalesceBudget(stripe) // Allow only 1 stripe across ALL volumes
+	mem1 := newMemBlockIO(2 * stripe)
+	mem2 := newMemBlockIO(2 * stripe)
+	c1 := newWriteCoalescerWithConfig(mem1, stripe, 4, newAlignedBufPool(), budget, false)
+	c2 := newWriteCoalescerWithConfig(mem2, stripe, 4, newAlignedBufPool(), budget, false)
+	defer func() {
+		_ = c1.close()
+		_ = c2.close()
+	}()
+
+	p1 := bytes.Repeat([]byte{0x11}, 128<<10)
+	p2 := bytes.Repeat([]byte{0x22}, 128<<10)
+	if err := c1.write(p1, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != stripe {
+		t.Fatalf("budget used = %d, want %d", budget.used.Load(), stripe)
+	}
+	// Second volume exceeds node-wide budget; must write through directly without OOMing.
+	if err := c2.write(p2, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() > stripe {
+		t.Fatalf("budget exceeded limit: used=%d limit=%d", budget.used.Load(), stripe)
+	}
+	if mem2.writeCalls.Load() != 1 {
+		t.Fatalf("expected direct write-through on budget exhaustion, got %d pwrites", mem2.writeCalls.Load())
+	}
+	if err := c1.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != 0 {
+		t.Fatalf("budget leaked after flush: used=%d", budget.used.Load())
+	}
+	// Raising the budget dynamically lets both coalescers buffer simultaneously.
+	budget.setLimit(2 * stripe)
+	if err := c1.write(p1, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.write(p2, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != 2*stripe {
+		t.Fatalf("budget used after raising limit = %d, want %d", budget.used.Load(), 2*stripe)
 	}
 }

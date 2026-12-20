@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -377,6 +379,217 @@ func removeLockedVolumeDir(poolRoot, dir, label string, checkUnderLock func() er
 		return rErr
 	}
 	return os.RemoveAll(tomb)
+}
+
+// moveLockedVolumeDirToTrash atomically moves dir out of its canonical path
+// into <poolRoot>/.trash/<unixSec>-<volName>-<suffix> while holding an
+// exclusive OFD lock on its disk.img across check and rename, enabling
+// delayed purge and operator recovery of accidentally deleted volumes.
+func moveLockedVolumeDirToTrash(poolRoot, dir, volName string, now time.Time, checkUnderLock func() error) (string, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	img := filepath.Join(dir, ImageName)
+	f, err := openNoFollowRegular(img, os.O_RDWR)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if f != nil {
+		if lErr := lockFile(f, true); lErr != nil {
+			_ = f.Close()
+			return "", lErr
+		}
+	}
+	if checkUnderLock != nil {
+		if cErr := checkUnderLock(); cErr != nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			return "", cErr
+		}
+	}
+	td := trashDir(poolRoot)
+	if td == "" {
+		if f != nil {
+			_ = f.Close()
+		}
+		return "", fmt.Errorf("cannot prepare trash directory under %s", poolRoot)
+	}
+	entryName := fmt.Sprintf("%d-%s-%s", now.UTC().Unix(), volName, newFreezeID())
+	dst := filepath.Join(td, entryName)
+	rErr := os.Rename(dir, dst)
+	if f != nil {
+		_ = f.Close()
+	}
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", rErr
+	}
+	_ = syncDir(td)
+	_ = syncDir(filepath.Dir(dir))
+	return entryName, nil
+}
+
+// TrashEntry describes one soft-deleted volume waiting in <pool>/.trash.
+type TrashEntry struct {
+	EntryName  string    `json:"entryName"`
+	VolumeName string    `json:"volumeName"`
+	DeletedAt  time.Time `json:"deletedAt"`
+}
+
+func parseTrashEntryName(name string) (deletedAt time.Time, volName string, ok bool) {
+	tsStr, rest, found := strings.Cut(name, "-")
+	if !found {
+		return time.Time{}, "", false
+	}
+	lastDash := strings.LastIndexByte(rest, '-')
+	if lastDash <= 0 || lastDash >= len(rest)-1 {
+		return time.Time{}, "", false
+	}
+	sec, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, "", false
+	}
+	vol := rest[:lastDash]
+	if ValidateName(vol) != nil {
+		return time.Time{}, "", false
+	}
+	return time.Unix(sec, 0).UTC(), vol, true
+}
+
+// ListPoolTrash returns soft-deleted volumes currently retained in <pool>/.trash.
+func ListPoolTrash(pool Pool) ([]TrashEntry, error) {
+	root := filepath.Clean(pool.Path)
+	td := filepath.Join(root, TrashDir)
+	st, err := os.Lstat(td)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(td)
+	if err != nil {
+		return nil, err
+	}
+	var out []TrashEntry
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		deletedAt, volName, ok := parseTrashEntryName(e.Name())
+		if !ok {
+			continue
+		}
+		out = append(out, TrashEntry{
+			EntryName:  e.Name(),
+			VolumeName: volName,
+			DeletedAt:  deletedAt,
+		})
+	}
+	slices.SortFunc(out, func(a, b TrashEntry) int { return strings.Compare(a.EntryName, b.EntryName) })
+	return out, nil
+}
+
+// CleanPoolTrash permanently removes entries in <pool>/.trash older than
+// retention.
+func CleanPoolTrash(pool Pool, retention time.Duration, now time.Time) (int, error) {
+	if retention <= 0 {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	root := filepath.Clean(pool.Path)
+	td := filepath.Join(root, TrashDir)
+	st, err := os.Lstat(td)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(td)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(td, name)
+		if err := ensurePoolPathSafe(root, full); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		fst, sErr := os.Lstat(full)
+		if sErr != nil || !fst.IsDir() || fst.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		deletedAt, _, ok := parseTrashEntryName(name)
+		if !ok {
+			deletedAt = fst.ModTime()
+		}
+		if now.Sub(deletedAt) < retention {
+			continue
+		}
+		if rmErr := os.RemoveAll(full); rmErr != nil {
+			errs = append(errs, rmErr)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}
+
+// RestoreTrashEntry moves a soft-deleted volume entry from <pool>/.trash back
+// to its canonical sharded volume directory.
+func RestoreTrashEntry(pool Pool, entryName string) (VolumeID, error) {
+	if entryName == "" || strings.ContainsAny(entryName, "/\\\x00") || strings.Contains(entryName, "..") {
+		return VolumeID{}, fmt.Errorf("invalid trash entry name %q", entryName)
+	}
+	_, volName, ok := parseTrashEntryName(entryName)
+	if !ok {
+		return VolumeID{}, fmt.Errorf("unrecognized trash entry name %q", entryName)
+	}
+	root := filepath.Clean(pool.Path)
+	src := filepath.Join(root, TrashDir, entryName)
+	if err := ensurePoolPathSafe(root, src); err != nil {
+		return VolumeID{}, err
+	}
+	st, err := os.Lstat(src)
+	if err != nil {
+		return VolumeID{}, err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return VolumeID{}, fmt.Errorf("trash entry %q is not a directory", entryName)
+	}
+	dst := shardedPath(root, VolumesDir, volName)
+	if err := ensurePoolPathSafe(root, dst); err != nil {
+		return VolumeID{}, err
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		return VolumeID{}, fmt.Errorf("volume %s/%s already exists", pool.Name, volName)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return VolumeID{}, err
+	}
+	if err := mkdirShardParents(dst); err != nil {
+		return VolumeID{}, err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return VolumeID{}, err
+	}
+	_ = syncDir(filepath.Dir(dst))
+	_ = syncDir(filepath.Dir(src))
+	return VolumeID{Pool: pool.Name, Name: volName}, nil
 }
 
 func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, error) {

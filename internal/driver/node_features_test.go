@@ -1619,6 +1619,6 @@ func TestNodeMetricSnapshot(t *testing.T) {
 		`loop_csi_node_published_volumes{mode="rw"} 1`,
 		`loop_csi_node_abnormal_volumes{reason="lease_expired"} 2`,
 		`loop_csi_node_abnormal_volumes{reason="remount_ro"} 1`,
-		`loop_csi_node_lease_max_age_seconds 60`,
+		fmt.Sprintf("loop_csi_node_lease_max_age_seconds %.0f", (DefaultLeaseTTL + 15*time.Second).Seconds()),
 	})
 }

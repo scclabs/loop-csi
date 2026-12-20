@@ -36,13 +36,16 @@ import (
 type fakeNBDHost struct {
 	*fakeHost
 
-	nbdMu       sync.Mutex
-	nbdAvailErr error
-	nextNBD     int
-	nbdDevs     map[string]*fakeNBDEntry
-	reconnects  int
-	resizes     map[string]int64
-	closed      bool
+	nbdMu        sync.Mutex
+	nbdAvailErr  error
+	reconnectErr error
+	nextNBD      int
+	nbdDevs      map[string]*fakeNBDEntry
+	reconnects   int
+	resizes      map[string]int64
+	fenced       map[string]bool
+	memLimit     int64
+	closed       bool
 }
 
 type fakeNBDEntry struct {
@@ -57,6 +60,7 @@ func newFakeNBDHost() *fakeNBDHost {
 		fakeHost: newFakeHost(),
 		nbdDevs:  make(map[string]*fakeNBDEntry),
 		resizes:  make(map[string]int64),
+		fenced:   make(map[string]bool),
 	}
 }
 
@@ -97,6 +101,12 @@ func (h *fakeNBDHost) AttachNBD(f *os.File, opts nbddev.Options) (*nbddev.Device
 }
 
 func (h *fakeNBDHost) ReconnectNBD(devPath string, f *os.File, opts nbddev.Options) (*nbddev.Device, error) {
+	h.nbdMu.Lock()
+	rErr := h.reconnectErr
+	h.nbdMu.Unlock()
+	if rErr != nil {
+		return nil, rErr
+	}
 	fd, err := syscall.Dup(int(f.Fd()))
 	if err != nil {
 		return nil, err
@@ -163,6 +173,22 @@ func (h *fakeNBDHost) NBDMatches(devPath, image string) (bool, error) {
 	defer h.nbdMu.Unlock()
 	e := h.nbdDevs[devPath]
 	return e != nil && e.image == image, nil
+}
+
+func (h *fakeNBDHost) FenceNBD(devPath string) error {
+	h.nbdMu.Lock()
+	defer h.nbdMu.Unlock()
+	if h.fenced == nil {
+		h.fenced = make(map[string]bool)
+	}
+	h.fenced[devPath] = true
+	return nil
+}
+
+func (h *fakeNBDHost) SetNBDCoalesceMemoryLimit(limitBytes int64) {
+	h.nbdMu.Lock()
+	defer h.nbdMu.Unlock()
+	h.memLimit = limitBytes
 }
 
 func (h *fakeNBDHost) CloseNBD() {

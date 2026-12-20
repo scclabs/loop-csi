@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -94,21 +95,83 @@ func inboxAttrsPath(poolRoot, node, volName string) string {
 // readNodeLease returns (nil, nil) when the node has no lease in the pool or
 // the node name cannot name a lease file.
 func readNodeLease(poolRoot, node string) (*NodeLease, error) {
+	nl, _, err := readNodeLeaseWithMtime(poolRoot, node)
+	return nl, err
+}
+
+func readNodeLeaseWithMtime(poolRoot, node string) (*NodeLease, time.Time, error) {
 	if !validNodeName(node) {
-		return nil, nil
+		return nil, time.Time{}, nil
 	}
-	b, err := readFileNoFollow(nodeLeasePath(poolRoot, node))
+	path := nodeLeasePath(poolRoot, node)
+	b, mtime, err := readFileNoFollowWithMtime(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, time.Time{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	var l NodeLease
 	if err := json.Unmarshal(b, &l); err != nil {
-		return nil, fmt.Errorf("parse node lease %s: %w", nodeLeasePath(poolRoot, node), err)
+		return nil, time.Time{}, fmt.Errorf("parse node lease %s: %w", path, err)
 	}
-	return &l, nil
+	return &l, mtime, nil
+}
+
+type poolClockSample struct {
+	offset  time.Duration
+	sampled time.Time
+	valid   bool
+}
+
+var (
+	poolClockMu    sync.Mutex
+	poolClockCache = map[string]poolClockSample{}
+)
+
+const poolClockCacheTTL = 5 * time.Second
+
+// poolServerNow estimates the shared filesystem server's current clock by
+// probing the mtime of an ephemeral file under <pool>/.nodes (cached for 5s).
+// Comparing node-lease file mtime against serverNow eliminates cross-node NTP
+// clock skew (both forward and backward).
+func poolServerNow(poolRoot string) (time.Time, bool) {
+	clean := filepath.Clean(poolRoot)
+	now := time.Now()
+	poolClockMu.Lock()
+	if s, ok := poolClockCache[clean]; ok && now.Sub(s.sampled) < poolClockCacheTTL {
+		poolClockMu.Unlock()
+		if !s.valid {
+			return time.Time{}, false
+		}
+		return now.Add(s.offset), true
+	}
+	poolClockMu.Unlock()
+
+	dir := nodesDir(clean)
+	if ensurePoolPathSafe(clean, dir) != nil {
+		return time.Time{}, false
+	}
+	tmp, err := os.CreateTemp(dir, ".clock-probe-*")
+	if err != nil {
+		poolClockMu.Lock()
+		poolClockCache[clean] = poolClockSample{sampled: now, valid: false}
+		poolClockMu.Unlock()
+		return time.Time{}, false
+	}
+	name := tmp.Name()
+	st, statErr := tmp.Stat()
+	_ = tmp.Close()
+	_ = os.Remove(name)
+	if statErr != nil {
+		return time.Time{}, false
+	}
+	serverTime := st.ModTime()
+	offset := time.Until(serverTime)
+	poolClockMu.Lock()
+	poolClockCache[clean] = poolClockSample{offset: offset, sampled: now, valid: true}
+	poolClockMu.Unlock()
+	return serverTime, true
 }
 
 // ensureNodeDirs creates <pool>/.nodes and the node's inbox.
@@ -174,6 +237,7 @@ func removeNodeLease(poolRoot, node, bootID string) error {
 // the number of volumes.
 type nodeLeaseEntry struct {
 	lease *NodeLease
+	mtime time.Time
 	err   error
 }
 
@@ -181,36 +245,53 @@ type nodeLeaseCache map[string]nodeLeaseEntry
 
 // leaseAliveCached is leaseAlive backed by an optional per-request cache.
 func leaseAliveCached(poolRoot string, l *Lease, now time.Time, ttl time.Duration, cache nodeLeaseCache) bool {
+	return leaseAliveWithClock(poolRoot, l, now, ttl, cache, false)
+}
+
+// leaseAliveWithClock checks whether l's holder is alive. When useServerClock
+// is true (production callers without an injected fake clock), node-lease
+// freshness is evaluated against the shared filesystem's own server clock
+// (file mtime vs probe mtime), neutralizing arbitrary client NTP skew.
+func leaseAliveWithClock(poolRoot string, l *Lease, now time.Time, ttl time.Duration, cache nodeLeaseCache, useServerClock bool) bool {
 	if l == nil {
 		return false
 	}
-	if l.Fresh(now, ttl) {
-		return true
-	}
 	if l.Node == "" {
-		return false
+		return l.Fresh(now, ttl)
 	}
 	var nl *NodeLease
+	var nlMtime time.Time
 	var err error
 	if cache != nil {
 		key := poolRoot + "\x00" + l.Node
 		if entry, ok := cache[key]; ok {
-			nl, err = entry.lease, entry.err
+			nl, nlMtime, err = entry.lease, entry.mtime, entry.err
 		} else {
-			nl, err = readNodeLease(poolRoot, l.Node)
-			cache[key] = nodeLeaseEntry{lease: nl, err: err}
+			nl, nlMtime, err = readNodeLeaseWithMtime(poolRoot, l.Node)
+			cache[key] = nodeLeaseEntry{lease: nl, mtime: nlMtime, err: err}
 		}
 	} else {
-		nl, err = readNodeLease(poolRoot, l.Node)
+		nl, nlMtime, err = readNodeLeaseWithMtime(poolRoot, l.Node)
 	}
 	if err != nil {
 		// Unreadable is not proof of death: stay on the safe side.
 		return true
 	}
-	if nl == nil || now.Sub(nl.Heartbeat) >= ttl {
-		return false
+	if nl != nil {
+		if l.BootID != "" && nl.BootID != "" && l.BootID != nl.BootID {
+			return false
+		}
+		if useServerClock && !nlMtime.IsZero() {
+			if serverNow, ok := poolServerNow(poolRoot); ok {
+				return serverNow.Sub(nlMtime) < ttl
+			}
+		}
+		if now.Sub(nl.Heartbeat) < ttl {
+			return true
+		}
+		return l.Fresh(now, ttl)
 	}
-	return l.BootID == "" || nl.BootID == "" || l.BootID == nl.BootID
+	return l.Fresh(now, ttl)
 }
 
 // leaseAlive reports whether the holder of a per-volume lease is alive: the
@@ -218,7 +299,7 @@ func leaseAliveCached(poolRoot string, l *Lease, now time.Time, ttl time.Duratio
 // lease in the same pool was, and the holder has not rebooted since it
 // claimed the volume.
 func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) bool {
-	return leaseAliveCached(poolRoot, l, now, ttl, nil)
+	return leaseAliveWithClock(poolRoot, l, now, ttl, nil, false)
 }
 
 // openPoolLockFile opens (creating if needed) a lock file inside a pool

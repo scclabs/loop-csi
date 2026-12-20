@@ -74,5 +74,15 @@ type NBDHost interface {
 	DetachNBD(devPath string) error
 	DetachNBDMatching(devPath, image, backendID string) error
 	NBDMatches(devPath, image string) (bool, error)
+	FenceNBD(devPath string) error
+	SetNBDCoalesceMemoryLimit(limitBytes int64)
 	CloseNBD()
+}
+
+// SelfFenceHost is an optional Host extension implemented on Linux hosts to
+// enforce local read-only remounts on lease loss and detect forced XFS
+// filesystem shutdowns.
+type SelfFenceHost interface {
+	RemountReadOnly(target string) error
+	CheckFSHealth(path string, fsType FSType) error
 }

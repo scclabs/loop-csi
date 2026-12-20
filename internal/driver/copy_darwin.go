@@ -33,6 +33,22 @@ const (
 
 func reflink(_, _ *os.File) error { return errReflinkUnsupported }
 
+func preallocateFile(f *os.File, off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	store := &unix.Fstore_t{
+		Flags:   unix.F_ALLOCATEALL,
+		Posmode: unix.F_PEOFPOSMODE,
+		Offset:  0,
+		Length:  length,
+	}
+	if err := unix.FcntlFstore(f.Fd(), unix.F_PREALLOCATE, store); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EINVAL) {
+		return err
+	}
+	return f.Truncate(off + length)
+}
+
 func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {
 	if err := ctx.Err(); err != nil {
 		return err

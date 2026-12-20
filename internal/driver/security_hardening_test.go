@@ -270,7 +270,7 @@ func TestSecurityLCSI03FreezeTimeoutOnReadErrLocalTimerRecoveryAndLock(t *testin
 	hostA.mounts[rwMount] = "/dev/loop0"
 	hostA.mu.Unlock()
 	vRec := &nodeVolume{VolumeID: "shared/vrec", Mode: ModeReadWrite, Mount: rwMount}
-	dropped, err := nodeA.recoverModeState(t.Context(), vRec, []string{"/tgt"}, "", logr.Discard())
+	dropped, _, err := nodeA.recoverModeState(t.Context(), vRec, []string{"/tgt"}, "", logr.Discard())
 	if err != nil || dropped {
 		t.Fatalf("recoverModeState = (%v, %v), want (false, nil)", dropped, err)
 	}

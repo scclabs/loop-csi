@@ -186,7 +186,7 @@ func TestLease(t *testing.T) {
 		t.Error("claim with stale node lease treated as alive")
 	}
 	// A reboot of the holder voids its claims.
-	l.BootID = "boot-1"
+	l.BootID = testBootID1
 	if err := writeNodeLease(dir, &NodeLease{Node: "a", BootID: "boot-2", Heartbeat: now.Add(50 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
@@ -657,8 +657,8 @@ func TestValidateMountFlags(t *testing.T) {
 	}
 	ext4Flags := []string{
 		optNoatime, "relatime", "strictatime", "nodiratime", "discard", "nodiscard",
-		"delalloc", "nodelalloc", "data=ordered", "data=writeback", "data=journal",
-		"barrier=0", "barrier=1", "nobarrier", "commit=10", "nodev", "nosuid",
+		"delalloc", "nodelalloc", "data=ordered", "data=journal",
+		"barrier=1", "commit=10", "nodev", "nosuid",
 		"noexec", testFlagRO, "rw", "sync", "dirsync",
 	}
 	if got, err := ValidateMountFlags("", ext4Flags); err != nil || !slices.Equal(got, ext4Flags) {
@@ -687,6 +687,9 @@ func TestValidateMountFlags(t *testing.T) {
 		{string(FSTypeExt4), []string{"commit=0"}},
 		{string(FSTypeExt4), []string{"commit=-5"}},
 		{string(FSTypeExt4), []string{"commit=abc"}},
+		{string(FSTypeExt4), []string{"barrier=0"}},
+		{string(FSTypeExt4), []string{"nobarrier"}},
+		{string(FSTypeExt4), []string{"data=writeback"}},
 		{string(FSTypeExt4), []string{"inode64"}},
 		{string(FSTypeExt4), []string{"errors=panic"}},
 		{string(FSTypeXFS), []string{"strictatime"}},

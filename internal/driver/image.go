@@ -346,15 +346,17 @@ type CreateImageOptions struct {
 	BytesPerInode     uint64
 	ReservedBlocksPct int
 	SkipFormat        bool
+	Preallocate       bool
 	// StagingDir, when set, holds the temporary image while it is created
 	// (<pool>/.staging); otherwise it is created next to the image.
 	StagingDir string
 }
 
-// createImageWithOptions creates a sparse image of opts.Size bytes at path and
-// formats it unless SkipFormat is set. It is idempotent: an existing image is
-// kept (and grown if it is smaller). The image is built under a temporary name
-// and renamed into place, so a crash never leaves a half-formatted disk.img.
+// createImageWithOptions creates a sparse (or preallocated when opts.Preallocate
+// is set) image of opts.Size bytes at path and formats it unless SkipFormat is
+// set. It is idempotent: an existing image is kept (and grown if it is smaller).
+// The image is built under a temporary name and renamed into place, so a crash
+// never leaves a half-formatted disk.img.
 func createImageWithOptions(ctx context.Context, run Runner, path string, opts CreateImageOptions) error {
 	if opts.Size < 0 {
 		return fmt.Errorf("image size %d must not be negative", opts.Size)
@@ -363,12 +365,12 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 		f, err := openNoFollowRegular(path, os.O_RDONLY)
 		if err == nil {
 			_ = f.Close()
-			return growImage(path, opts.Size)
+			return growImageWithPrealloc(path, opts.Size, opts.Preallocate)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return createSparseTemp(path, opts.StagingDir, opts.Size, nil)
+		return createSparseTemp(path, opts.StagingDir, opts.Size, opts.Preallocate, nil)
 	}
 	fsType, err := ParseFSType(string(opts.FSType))
 	if err != nil {
@@ -384,14 +386,14 @@ func createImageWithOptions(ctx context.Context, run Runner, path string, opts C
 		if sb.FSType != fsType {
 			return fmt.Errorf("existing image %s has filesystem %s, want %s", path, sb.FSType, fsType)
 		}
-		return growImage(path, opts.Size)
+		return growImageWithPrealloc(path, opts.Size, opts.Preallocate)
 	} else if !errors.Is(err, errUnrecognizedFS) && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if run == nil {
 		run = ExecRunner{}
 	}
-	return createSparseTemp(path, opts.StagingDir, opts.Size, func(tmp string) error {
+	return createSparseTemp(path, opts.StagingDir, opts.Size, opts.Preallocate, func(tmp string) error {
 		return formatImage(ctx, run, tmp, fsType, opts)
 	})
 }
@@ -421,17 +423,17 @@ func formatImage(ctx context.Context, run Runner, tmp string, fsType FSType, opt
 // createSparseTemp builds the image under a temporary name in staging (or
 // next to path when staging is empty, or on another filesystem) and renames
 // it into place.
-func createSparseTemp(path, staging string, size int64, format func(tmp string) error) error {
+func createSparseTemp(path, staging string, size int64, preallocate bool, format func(tmp string) error) error {
 	if staging != "" {
-		err := createSparseTempIn(path, staging, size, format)
+		err := createSparseTempIn(path, staging, size, preallocate, format)
 		if !errors.Is(err, syscall.EXDEV) {
 			return err
 		}
 	}
-	return createSparseTempIn(path, "", size, format)
+	return createSparseTempIn(path, "", size, preallocate, format)
 }
 
-func createSparseTempIn(path, staging string, size int64, format func(tmp string) error) error {
+func createSparseTempIn(path, staging string, size int64, preallocate bool, format func(tmp string) error) error {
 	dir := filepath.Dir(path)
 	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s: %w", dir, ErrSymlink)
@@ -453,7 +455,11 @@ func createSparseTempIn(path, staging string, size int64, format func(tmp string
 			_ = os.Remove(tmp)
 		}
 	}()
-	if err := f.Truncate(size); err != nil {
+	if preallocate {
+		if err := preallocateFile(f, 0, size); err != nil {
+			return fmt.Errorf("preallocate %s (%d bytes): %w", tmp, size, err)
+		}
+	} else if err := f.Truncate(size); err != nil {
 		return fmt.Errorf("truncate %s: %w", tmp, err)
 	}
 	if format != nil {
@@ -468,6 +474,7 @@ func createSparseTempIn(path, staging string, size int64, format func(tmp string
 		return err
 	}
 	cleanupTmp = false
+	_ = syncDir(dir)
 	return nil
 }
 
@@ -523,6 +530,10 @@ func regenerateFSUUID(ctx context.Context, run Runner, path string, fsType FSTyp
 // symlink/TOCTOU races. The filesystem inside is grown by the node plugin
 // (resize2fs) on the next publish or expand.
 func growImage(path string, size int64) error {
+	return growImageWithPrealloc(path, size, false)
+}
+
+func growImageWithPrealloc(path string, size int64, preallocate bool) error {
 	f, err := openNoFollowRegular(path, os.O_RDWR)
 	if err != nil {
 		return err
@@ -532,13 +543,22 @@ func growImage(path string, size int64) error {
 	if err != nil {
 		return err
 	}
+	if preallocate {
+		// Ensure both existing sparse holes (e.g. restored from snapshot) and
+		// any newly grown range are physically allocated on disk.
+		targetSize := max(size, st.Size())
+		if err := preallocateFile(f, 0, targetSize); err != nil {
+			return fmt.Errorf("preallocate %s to %d: %w", path, targetSize, err)
+		}
+		return f.Sync()
+	}
 	if st.Size() >= size {
 		return nil
 	}
 	if err := f.Truncate(size); err != nil {
 		return fmt.Errorf("grow %s to %d: %w", path, size, err)
 	}
-	return nil
+	return f.Sync()
 }
 
 // CopyMethod reports how copyImage produced the destination.
@@ -683,6 +703,7 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 		return "", err
 	}
 	cleanupTmp = false
+	_ = syncDir(dstDir)
 	return method, nil
 }
 

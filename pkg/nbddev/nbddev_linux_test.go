@@ -106,11 +106,11 @@ func TestSessionDetachFlushesInFlightCoalescedWrites(t *testing.T) {
 		blockSize:   DefaultBlockSize,
 		conns:       1,
 		workers:     2,
-		fileFD:      dupFD,
+		curFD:       newFDRef(dupFD),
 		devFD:       -1,
-		coalescer:   newWriteCoalescer(fdBlockIO{fd: dupFD, pool: pool}, 1<<20, 4, pool),
 		pool:        pool,
 	}
+	s.coalescer = newWriteCoalescer(sessionBlockIO{s: s}, 1<<20, 4, pool)
 	s.startServers(uFDs)
 
 	// Send a partial-stripe write (128 KiB < 1 MiB stripe) so it sits buffered
@@ -211,5 +211,108 @@ func TestErrnoToNBDWireCodes(t *testing.T) {
 func TestResolveCoalesceStripeOverflow(t *testing.T) {
 	if got := resolveCoalesceStripe(-1, true, false, math.MaxInt64); got != MaxCoalesceStripeSize {
 		t.Fatalf("resolveCoalesceStripe(MaxInt64) = %d, want %d", got, MaxCoalesceStripeSize)
+	}
+}
+
+func TestSessionFenceBlocksWritesAndFlushes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(p, make([]byte, 2<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupFD, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := newAlignedBufPool()
+	mgr := NewManager()
+	s := &session{
+		devPath:     "/dev/nbd99",
+		backingPath: p,
+		blockSize:   DefaultBlockSize,
+		curFD:       newFDRef(dupFD),
+		devFD:       -1,
+		pool:        pool,
+	}
+	mgr.mu.Lock()
+	mgr.sessions[s.devPath] = s
+	mgr.mu.Unlock()
+	defer s.closeFD()
+
+	if err := mgr.Fence(s.devPath); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	rawIO := sessionBlockIO{s: s}
+	bp, data := pool.get(4096)
+	for i := range data {
+		data[i] = 0xAA
+	}
+	_, _, wErr := s.execReq(rawIO, nbdReq{cmd: nbdCmdWrite, from: 0, length: 4096, bp: bp, data: data})
+	if wErr != unix.EROFS {
+		t.Fatalf("write after Fence = %v, want EROFS", wErr)
+	}
+	_, _, fErr := s.execReq(rawIO, nbdReq{cmd: nbdCmdFlush})
+	if fErr != unix.EROFS {
+		t.Fatalf("flush after Fence = %v, want EROFS", fErr)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:4096], make([]byte, 4096)) {
+		t.Fatal("fenced session wrote to backing image")
+	}
+}
+
+func TestSessionReopenOnStale(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "disk.img")
+	want := bytes.Repeat([]byte{0x42}, 4096)
+	if err := os.WriteFile(p, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupFD, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := 0
+	s := &session{
+		backingPath: p,
+		blockSize:   DefaultBlockSize,
+		curFD:       newFDRef(dupFD),
+		devFD:       -1,
+		pool:        newAlignedBufPool(),
+		reopenBacking: func() (*os.File, error) {
+			reopened++
+			return os.OpenFile(p, os.O_RDWR, 0)
+		},
+	}
+	defer s.closeFD()
+
+	oldRef := s.acquireFD()
+	if !s.reopenOnStale(oldRef) {
+		t.Fatal("reopenOnStale returned false")
+	}
+	oldRef.release()
+	if reopened != 1 {
+		t.Fatalf("reopened = %d, want 1", reopened)
+	}
+	buf := make([]byte, 4096)
+	if err := (sessionBlockIO{s: s}).pread(buf, 0); err != nil {
+		t.Fatalf("pread after reopen: %v", err)
+	}
+	if !bytes.Equal(buf, want) {
+		t.Fatal("data mismatch after reopen")
 	}
 }
