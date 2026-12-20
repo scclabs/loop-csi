@@ -39,8 +39,6 @@ import (
 	"github.com/go-logr/logr/testr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-
-	"github.com/scclabs/loop-csi/pkg/loopdev"
 )
 
 const (
@@ -217,6 +215,8 @@ type e2eGRPCConfig struct {
 	poolReservePercent    int
 	overprovisionRatio    float64
 	imageTemplates        bool
+	trashRetention        time.Duration
+	selfFence             bool
 	orphanEphemeralGrace  time.Duration
 	orphanMinAge          time.Duration
 	orphanCleanupInterval time.Duration
@@ -281,6 +281,7 @@ func startE2EGRPCCluster(t *testing.T, cfg e2eGRPCConfig) *e2eGRPCCluster {
 		OrphanCleanupInterval: cfg.orphanCleanupInterval,
 		OrphanMinAge:          cfg.orphanMinAge,
 		OrphanEphemeralGrace:  cfg.orphanEphemeralGrace,
+		TrashRetention:        cfg.trashRetention,
 		ImageTemplates:        cfg.imageTemplates,
 		EnableTopology:        cfg.enableTopology,
 		Metrics:               ctrlMetrics,
@@ -305,6 +306,7 @@ func startE2EGRPCCluster(t *testing.T, cfg e2eGRPCConfig) *e2eGRPCCluster {
 			MaxVolumesPerNode:      cfg.maxVolumesPerNode,
 			MaxEphemeralVolumeSize: cfg.maxEphemeralSize,
 			PoolReservePercent:     cfg.poolReservePercent,
+			SelfFence:              cfg.selfFence,
 			Metrics:                m,
 			Log:                    log.WithName(id),
 			AllowUnsharedPools:     cfg.allowUnshared,
@@ -351,13 +353,13 @@ func startE2EGRPCCluster(t *testing.T, cfg e2eGRPCConfig) *e2eGRPCCluster {
 	go func() {
 		defer c.wg.Done()
 		_ = ServeWithOptions(logr.NewContext(ctx, log.WithName("nodeA-grpc")), "unix://"+nodeASock,
-			&IdentityServer{Name: driverName, Version: e2eVersion, Ready: loopdev.Available, EnableTopology: cfg.enableTopology},
+			&IdentityServer{Name: driverName, Version: e2eVersion, Ready: nodeASrv.Healthy, EnableTopology: cfg.enableTopology},
 			nil, nodeASrv, ServeOptions{Metrics: nodeAMetrics})
 	}()
 	go func() {
 		defer c.wg.Done()
 		_ = ServeWithOptions(logr.NewContext(ctx, log.WithName("nodeB-grpc")), "unix://"+nodeBSock,
-			&IdentityServer{Name: driverName, Version: e2eVersion, Ready: loopdev.Available, EnableTopology: cfg.enableTopology},
+			&IdentityServer{Name: driverName, Version: e2eVersion, Ready: nodeBSrv.Healthy, EnableTopology: cfg.enableTopology},
 			nil, nodeBSrv, ServeOptions{Metrics: nodeBMetrics})
 	}()
 	go func() {
@@ -507,6 +509,13 @@ func assertNoLeakedPoolArtifacts(t *testing.T, pd string) {
 	}
 	if snaps, err := enumerateLayout(pd, ShardSnapshotsDir); err == nil && len(snaps) > 0 {
 		t.Errorf("leaked snapshot directories in %s: %v", pd, snaps)
+	}
+	if trashEntries, err := os.ReadDir(trashDir(pd)); err == nil && len(trashEntries) > 0 {
+		names := make([]string, 0, len(trashEntries))
+		for _, te := range trashEntries {
+			names = append(names, te.Name())
+		}
+		t.Errorf("leaked trash entries in %s: %v", trashDir(pd), names)
 	}
 	nodesDir := filepath.Join(pd, NodesDir)
 	nodeEntries, err := os.ReadDir(nodesDir)
