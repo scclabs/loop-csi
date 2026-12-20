@@ -26,6 +26,8 @@ import (
 func validTestRunConfig() (*runConfig, *driver.NodeServer) {
 	cfg := &runConfig{
 		driverName:             driver.DefaultDriverName,
+		mode:                   modeNode,
+		stateDir:               "/var/lib/kubelet/plugins/" + driver.DefaultDriverName,
 		pools:                  poolFlags{{Name: "shared", Path: "/mnt/shared"}},
 		freezeTimeout:          driver.DefaultFreezeTimeout,
 		freezeWait:             driver.DefaultFreezeWait,
@@ -56,6 +58,18 @@ func TestValidateRunConfig(t *testing.T) {
 		name   string
 		mutate func(*runConfig, *driver.NodeServer)
 	}{
+		{"empty mode", func(c *runConfig, _ *driver.NodeServer) { c.mode = "" }},
+		{"invalid mode", func(c *runConfig, _ *driver.NodeServer) { c.mode = "worker" }},
+		{"relative state dir", func(c *runConfig, _ *driver.NodeServer) { c.stateDir = "relative/state" }},
+		{"root state dir", func(c *runConfig, _ *driver.NodeServer) { c.stateDir = "/" }},
+		{"sub-second nbd dead conn timeout", func(c *runConfig, _ *driver.NodeServer) {
+			c.nbdDeadConnTimeout = 500 * time.Millisecond
+		}},
+		{"auto nbd dead conn timeout with lease ttl <= 1s", func(c *runConfig, n *driver.NodeServer) {
+			c.nbdDeadConnTimeout = 0
+			n.LeaseInterval = 200 * time.Millisecond
+			n.LeaseTTL = time.Second
+		}},
 		{"empty driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = "" }},
 		{"dot driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = "." }},
 		{"dotdot driver name", func(c *runConfig, _ *driver.NodeServer) { c.driverName = ".." }},

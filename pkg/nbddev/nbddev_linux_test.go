@@ -21,9 +21,11 @@ package nbddev
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -54,7 +56,7 @@ func TestWriteZeroesFallbackZeroesFile(t *testing.T) {
 	defer func() { _ = f.Close() }()
 
 	pool := newAlignedBufPool()
-	if err := writeZeroesFallback(int(f.Fd()), pool, 64<<10, 128<<10); err != nil {
+	if err := writeZeroesFallback(int(f.Fd()), pool, nil, 64<<10, 128<<10); err != nil {
 		t.Fatalf("writeZeroesFallback: %v", err)
 	}
 	got, err := os.ReadFile(p)
@@ -314,5 +316,48 @@ func TestSessionReopenOnStale(t *testing.T) {
 	}
 	if !bytes.Equal(buf, want) {
 		t.Fatal("data mismatch after reopen")
+	}
+}
+
+func TestWriteZeroesFallbackStopsWhenFenced(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(p, bytes.Repeat([]byte{0xCC}, 2<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var fenced atomic.Bool
+	fenced.Store(true)
+	if err := writeZeroesFallback(int(f.Fd()), newAlignedBufPool(), &fenced, 0, 2<<20); !errors.Is(err, unix.EROFS) {
+		t.Fatalf("writeZeroesFallback while fenced = %v, want EROFS", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0] != 0xCC {
+		t.Fatal("fenced writeZeroesFallback modified backing file")
+	}
+}
+
+func TestManagerRejectsAttachAfterClose(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(p, make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	mgr := NewManager()
+	mgr.Close()
+	if _, err := mgr.AttachFile(f, Options{}); !errors.Is(err, ErrNBDUnavailable) {
+		t.Fatalf("AttachFile after Close = %v, want ErrNBDUnavailable", err)
 	}
 }

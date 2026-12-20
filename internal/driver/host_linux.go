@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -434,15 +435,35 @@ func (LinuxHost) Thaw(path string) error { return loopdev.Thaw(path) }
 func (LinuxHost) Trim(path string, minLen uint64) (uint64, error) { return loopdev.Trim(path, minLen) }
 
 // RemountReadOnly remounts an active filesystem mount read-only to self-fence
-// local writes after a node fails to renew its lease before TTL expiry.
+// local writes after a node fails to renew its lease before TTL expiry. When
+// open writable file descriptors cause MS_REMOUNT|MS_RDONLY to fail with EBUSY,
+// it falls back to FS_IOC_GOINGDOWN (NOLOGFLUSH) so active writers are fenced
+// immediately without waiting on unresponsive shared storage.
 func (LinuxHost) RemountReadOnly(target string) error {
 	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("remount target %s: %w", target, ErrSymlink)
 	}
-	if err := unix.Mount("", target, "", unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
-		return fmt.Errorf("remount %s read-only: %w", target, err)
+	err := unix.Mount("", target, "", unix.MS_REMOUNT|unix.MS_RDONLY, "")
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(err, unix.EBUSY) {
+		if shutErr := loopdev.EmergencyShutdown(target); shutErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("remount %s read-only: %w", target, err)
+}
+
+// FenceBlockDevice marks a validated loop or dm-crypt block device read-only
+// via BLKROSET so the kernel rejects further write bios on raw block or
+// filesystem-backed loop volumes during self-fencing.
+func (LinuxHost) FenceBlockDevice(devPath string) error {
+	resolved, err := resolveBlockOrLoopDevice(devPath)
+	if err != nil {
+		return err
+	}
+	return loopdev.SetBlockReadOnly(resolved)
 }
 
 // CheckFSHealth verifies that a mounted filesystem has not entered a silent
@@ -475,12 +496,30 @@ func (LinuxHost) Statfs(path string) (Usage, error) {
 		return Usage{}, err
 	}
 	bs := int64(s.Bsize) //nolint:unconvert // Bsize is int32 on some architectures.
+	if bs <= 0 {
+		return Usage{}, fmt.Errorf("statfs %s: invalid block size %d", path, bs)
+	}
+	var usedBlocks uint64
+	if s.Blocks > s.Bfree {
+		usedBlocks = s.Blocks - s.Bfree
+	}
+	var usedInodes uint64
+	if s.Files > s.Ffree {
+		usedInodes = s.Files - s.Ffree
+	}
 	return Usage{
-		TotalBytes:     int64(s.Blocks) * bs,
-		AvailableBytes: int64(s.Bavail) * bs,
-		UsedBytes:      int64(s.Blocks-s.Bfree) * bs,
-		TotalInodes:    int64(s.Files),
-		FreeInodes:     int64(s.Ffree),
-		UsedInodes:     int64(s.Files - s.Ffree),
+		TotalBytes:     clampMulBytes(s.Blocks, uint64(bs)),
+		AvailableBytes: clampMulBytes(s.Bavail, uint64(bs)),
+		UsedBytes:      clampMulBytes(usedBlocks, uint64(bs)),
+		TotalInodes:    clampUint64ToInt64(s.Files),
+		FreeInodes:     clampUint64ToInt64(s.Ffree),
+		UsedInodes:     clampUint64ToInt64(usedInodes),
 	}, nil
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }

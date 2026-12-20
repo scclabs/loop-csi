@@ -17,7 +17,7 @@
 # filesystem's own CSI driver on the same node: fio sequential and 4k random
 # I/O, and a small-file metadata workload (create, stat, delete).
 #
-#   NODE=gn-1 IMAGE=ghcr.io/scclabs/loop-csi:0.2.0 NATIVE_SC=shared-vast-cs \
+#   NODE=gn-1 IMAGE=ghcr.io/scclabs/loop-csi:0.3.0 NATIVE_SC=shared-vast-cs \
 #   POOL_DIR=/mnt/vast/loop-csi-bench ./hack/loop-csi-bench.sh
 #
 # Env:
@@ -206,13 +206,13 @@ fio_run() { # fio_run <kind> <name> <fio args...>
 }
 
 for kind in loop native; do
-	fio_run "$kind" seqwrite --rw=write --bs=1M --iodepth=16 --size="$SIZE" --end_fsync=1
-	fio_run "$kind" seqread --rw=read --bs=1M --iodepth=16 --size="$SIZE"
+	fio_run "$kind" seqwrite --filename=/data/seq.dat --rw=write --bs=1M --iodepth=16 --size="$SIZE" --end_fsync=1
+	fio_run "$kind" seqread --filename=/data/seq.dat --rw=read --bs=1M --iodepth=16 --size="$SIZE"
 	fio_run "$kind" randwrite --filename=/data/rand.dat --rw=randwrite --bs=4k --iodepth=32 --numjobs=4 --size=1G \
 		--runtime="$RUNTIME" --time_based
 	fio_run "$kind" randread --filename=/data/rand.dat --rw=randread --bs=4k --iodepth=32 --numjobs=4 --size=1G \
 		--runtime="$RUNTIME" --time_based
-	kc exec "bench-$kind" -- rm -f /data/seqwrite.0.0 /data/seqread.0.0 /data/rand.dat
+	kc exec "bench-$kind" -- rm -f /data/seq.dat /data/rand.dat
 	echo "-- $kind metadata ($FILES files)"
 	kc exec -i "bench-$kind" -- bash -s "$FILES" >"$RESULTS/$kind-meta.json" <<'SCRIPT'
 set -e
@@ -235,16 +235,16 @@ awk -v a="$t0" -v b="$t1" -v c="$t2" -v e="$t3" -v n="$files" \
 SCRIPT
 done
 
-python3 - "$RESULTS" "$POOL_NAME" "$NATIVE_SC" "$DIRECT_IO" "$NODE" "$SIZE" >"$OUT" <<'EOF'
+python3 - "$RESULTS" "$POOL_NAME" "$NATIVE_SC" "$IO_BACKEND" "$DIRECT_IO" "$NODE" "$SIZE" >"$OUT" <<'EOF'
 import json, sys, os
-d, pool, native, dio, node, size = sys.argv[1:]
+d, pool, native, backend, dio, node, size = sys.argv[1:]
 def fio(kind, name):
     j = json.load(open(os.path.join(d, f"{kind}-{name}.json")))["jobs"][0]
     side = j["read"] if j["read"]["io_bytes"] else j["write"]
     return side["bw_bytes"] / 2**20, side["iops"], side["clat_ns"]["mean"] / 1000
 def meta(kind):
     return json.load(open(os.path.join(d, f"{kind}-meta.json")))
-print(f"## {pool}: loop-csi (directIO={dio}) vs {native} on {node}\n")
+print(f"## {pool}: loop-csi (ioBackend={backend}, directIO={dio}) vs {native} on {node}\n")
 print("| test | loop-csi | native | loop/native |")
 print("| --- | --- | --- | --- |")
 for name, unit in [("seqwrite", "MiB/s"), ("seqread", "MiB/s"), ("randwrite", "IOPS"), ("randread", "IOPS")]:

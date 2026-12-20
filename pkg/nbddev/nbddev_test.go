@@ -122,11 +122,14 @@ func (m *memBlockIO) fdatasync() error {
 	return nil
 }
 
-func (m *memBlockIO) punchHole(off, length int64) error {
+func (m *memBlockIO) punchHole(off, length int64, fua bool) error {
 	m.mu.Lock()
 	clear(m.data[off : off+length])
 	m.mu.Unlock()
 	m.trimCalls.Add(1)
+	if fua {
+		m.syncCalls.Add(1)
+	}
 	return nil
 }
 
@@ -211,7 +214,7 @@ func TestWriteCoalescerReadAfterWriteFlushAndTrim(t *testing.T) {
 	if err := c.write(payload, stripe, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.trim(stripe, 256<<10); err != nil {
+	if err := c.trim(stripe, 256<<10, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.read(out, stripe); err != nil {
@@ -297,7 +300,7 @@ func TestWriteCoalescerConcurrentStress(t *testing.T) {
 						t.Errorf("flush: %v", err)
 					}
 				case 4:
-					if err := c.trim(off, int64(sz)); err != nil {
+					if err := c.trim(off, int64(sz), false); err != nil {
 						t.Errorf("trim: %v", err)
 					}
 				}
@@ -616,5 +619,134 @@ func TestWriteCoalescerGlobalBudgetCapsMemory(t *testing.T) {
 	}
 	if budget.used.Load() != 2*stripe {
 		t.Fatalf("budget used after raising limit = %d, want %d", budget.used.Load(), 2*stripe)
+	}
+}
+
+// TestWriteCoalescerFlushDoesNotLivelockUnderContinuousWrites verifies C-1:
+// flushAll() snapshots currently buffered/flushing stripes and completes
+// promptly even while concurrent writers continuously add new stripes.
+func TestWriteCoalescerFlushDoesNotLivelockUnderContinuousWrites(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(8 * stripe)
+	c := newWriteCoalescer(mem, stripe, 8, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	writerWG.Go(func() {
+		buf := bytes.Repeat([]byte{0x5A}, 128<<10)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			blk := int64(i % 8)
+			_ = c.write(buf, blk*stripe, false)
+		}
+	})
+
+	time.Sleep(15 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- c.flush() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("flush under continuous writes failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(stop)
+		writerWG.Wait()
+		t.Fatal("flush() livelocked under continuous concurrent writes")
+	}
+	close(stop)
+	writerWG.Wait()
+}
+
+// TestWriteCoalescerSyncModeFailureDoesNotPoisonReadsOrFlush verifies H-2:
+// when a CoalesceSync write fails, callers already received the error
+// synchronously, so subsequent reads and flushes are not falsely poisoned.
+func TestWriteCoalescerSyncModeFailureDoesNotPoisonReadsOrFlush(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	// Seed stripe 0 with committed data at offset 0.
+	seed := bytes.Repeat([]byte{0x44}, 4096)
+	if err := mem.pwrite(seed, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newWriteCoalescerWithConfig(mem, stripe, 4, newAlignedBufPool(), nil, true)
+	defer func() { _ = c.close() }()
+
+	enospc := error(syscall.ENOSPC)
+	mem.failNextPwrite.Store(&enospc)
+	if err := c.write(bytes.Repeat([]byte{0x55}, 128<<10), 64<<10, false); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("sync write = %v, want ENOSPC", err)
+	}
+
+	// Reading committed bytes in the same stripe must still succeed.
+	got := make([]byte, 4096)
+	if err := c.read(got, 0); err != nil {
+		t.Fatalf("read after failed sync write = %v, want nil", err)
+	}
+	if !bytes.Equal(got, seed) {
+		t.Fatal("seed data mismatch")
+	}
+	// Subsequent flush must not fail with a stale latched error.
+	if err := c.flush(); err != nil {
+		t.Fatalf("flush after failed sync write = %v, want nil", err)
+	}
+}
+
+// TestCoalesceBudgetUnlimitedToLimitedAccounting verifies L-1: transitioning
+// from unlimited (0) to finite limit still accounts for already-buffered slots.
+func TestCoalesceBudgetUnlimitedToLimitedAccounting(t *testing.T) {
+	const stripe = 1 << 20
+	budget := newCoalesceBudget(0) // unlimited initially
+	mem1 := newMemBlockIO(2 * stripe)
+	mem2 := newMemBlockIO(2 * stripe)
+	c1 := newWriteCoalescerWithConfig(mem1, stripe, 4, newAlignedBufPool(), budget, false)
+	c2 := newWriteCoalescerWithConfig(mem2, stripe, 4, newAlignedBufPool(), budget, false)
+	defer func() {
+		_ = c1.close()
+		_ = c2.close()
+	}()
+
+	p := bytes.Repeat([]byte{0x12}, 128<<10)
+	if err := c1.write(p, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != stripe {
+		t.Fatalf("budget used under unlimited = %d, want %d", budget.used.Load(), stripe)
+	}
+	budget.setLimit(stripe)
+	// c2 should hit the budget cap immediately because c1 already occupies 1 stripe.
+	if err := c2.write(p, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if mem2.writeCalls.Load() != 1 {
+		t.Fatalf("expected c2 to write through when budget saturated by c1, got %d pwrites", mem2.writeCalls.Load())
+	}
+	if err := c1.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != 0 {
+		t.Fatalf("budget used after flush = %d, want 0", budget.used.Load())
+	}
+}
+
+// TestWriteCoalescerTrimFUA verifies L-2: trim with FUA triggers fdatasync.
+func TestWriteCoalescerTrimFUA(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	before := mem.syncCalls.Load()
+	if err := c.trim(0, 64<<10, true); err != nil {
+		t.Fatal(err)
+	}
+	if mem.syncCalls.Load() != before+1 {
+		t.Fatalf("trim with FUA syncCalls = %d, want %d", mem.syncCalls.Load(), before+1)
 	}
 }

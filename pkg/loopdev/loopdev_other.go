@@ -78,3 +78,9 @@ func Trim(string, uint64) (uint64, error) { return 0, ErrUnsupported }
 
 // Freeze is not supported outside Linux.
 func Freeze(string) error { return ErrUnsupported }
+
+// EmergencyShutdown is not supported outside Linux.
+func EmergencyShutdown(string) error { return ErrUnsupported }
+
+// SetBlockReadOnly is not supported outside Linux.
+func SetBlockReadOnly(string) error { return ErrUnsupported }

@@ -78,6 +78,15 @@ func validateVolumeCapability(vc *csi.VolumeCapability, fsType FSType, nodeSide 
 		}
 		effFS = capFS
 	}
+	if effFS == "" {
+		// Controller-side call where fsType is omitted (e.g. inherited from a
+		// snapshot/volume source or GetCapacity): accept flags valid for any
+		// supported filesystem; exact-FS validation runs once fsType is known.
+		if _, err := validateAnyFSMountFlags(m.GetMountFlags()); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		return nil
+	}
 	if _, err := ValidateMountFlags(string(effFS), m.GetMountFlags()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}

@@ -315,11 +315,24 @@ func (c *ControllerServer) holderInbox(pool Pool, volName string) string {
 	if err != nil || l == nil || !validNodeName(l.Node) {
 		return ""
 	}
-	nl, err := readNodeLease(pool.Path, l.Node)
-	if err != nil || nl == nil || c.now().Sub(nl.Heartbeat) >= c.leaseTTL() {
+	nl, nlMtime, err := readNodeLeaseWithMtime(pool.Path, l.Node)
+	if err != nil || nl == nil {
 		return ""
 	}
 	if l.BootID != "" && nl.BootID != "" && l.BootID != nl.BootID {
+		return ""
+	}
+	alive := false
+	if c.Now == nil && !nlMtime.IsZero() {
+		if serverNow, ok := poolServerNow(pool.Path); ok {
+			alive = serverNow.Sub(nlMtime) < c.leaseTTL()
+		} else {
+			alive = c.now().Sub(nl.Heartbeat) < c.leaseTTL()
+		}
+	} else {
+		alive = c.now().Sub(nl.Heartbeat) < c.leaseTTL()
+	}
+	if !alive {
 		return ""
 	}
 	d := nodeInboxDir(pool.Path, l.Node)
@@ -456,6 +469,25 @@ func readFreezeRequest(activeID, activePath, inboxPath, reqPath string, legacyAc
 	return nil, "", nil
 }
 
+func removeFreezeReqIfID(path, wantID string) {
+	if path == "" || wantID == "" {
+		return
+	}
+	var buf [512]byte
+	if req, err := readFreezeReqBuf(path, buf[:]); err == nil && req != nil && req.ID == wantID {
+		_ = os.Remove(path)
+	}
+}
+
+func removeFreezeAckIfID(path, wantID string) {
+	if path == "" || wantID == "" {
+		return
+	}
+	if ack, err := readFreezeAck(path); err == nil && ack != nil && ack.ID == wantID {
+		_ = os.Remove(path)
+	}
+}
+
 // forceThawTimeout is invoked by the independent local time.AfterFunc safety
 // timer if the freeze has not been thawed before maxHold elapses.
 func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID string) {
@@ -478,12 +510,8 @@ func (n *NodeServer) forceThawTimeout(v *nodeVolume, w *freezeWatcher, freezeID 
 	}
 	w.opMu.Unlock()
 
-	if reqPath != "" {
-		_ = os.Remove(reqPath)
-	}
-	if ackPath != "" {
-		_ = os.Remove(ackPath)
-	}
+	removeFreezeReqIfID(reqPath, freezeID)
+	removeFreezeAckIfID(ackPath, freezeID)
 }
 
 // pollFreeze runs on each freeze-poll tick of a read-write volume's heartbeat
@@ -525,7 +553,9 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 
 	// Enforce maxHold BEFORE reading shared storage so transient ESTALE/EIO
 	// errors on freeze.req can never leave a volume permanently frozen.
+	timedOutID := ""
 	if timedOut {
+		timedOutID = activeID
 		if thawErr := n.Host.Thaw(v.Mount); thawErr != nil {
 			n.Log.Error(thawErr, "Failed to thaw volume after freeze timeout", "volumeID", v.VolumeID, "freezeID", activeID)
 		}
@@ -535,10 +565,8 @@ func (n *NodeServer) pollFreeze(v *nodeVolume, w *freezeWatcher) {
 	w.opMu.Unlock()
 
 	if timedOut {
-		if timedOutPath != "" {
-			_ = os.Remove(timedOutPath)
-		}
-		_ = os.Remove(ackPath)
+		removeFreezeReqIfID(timedOutPath, timedOutID)
+		removeFreezeAckIfID(ackPath, timedOutID)
 	}
 
 	req, reqPath, err := readFreezeRequest(activeID, activePath, inboxPath, reqPathCfg, legacyNow)
@@ -579,7 +607,7 @@ func (n *NodeServer) thawIfActive(v *nodeVolume, w *freezeWatcher, activeID, ack
 	}
 	w.opMu.Unlock()
 	if stillActive {
-		_ = os.Remove(ackPath)
+		removeFreezeAckIfID(ackPath, activeID)
 	}
 }
 

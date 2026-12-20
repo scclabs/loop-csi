@@ -83,17 +83,29 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		&& printf '%s\n' "$$out" | grep -q -- '--self-fence=true' \
 		&& printf '%s\n' "$$out" | grep -q 'writeCoalesce: "sync"' \
 		&& printf '%s\n' "$$out" | grep -q 'preallocate: "true"' \
+		&& printf '%s\n' "$$out" | grep -q 'and (loop_csi_pool_usable == 1)' \
 		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+'
 	@out=$$(printf '%s\n' \
 		'image: {tag: 0.2}' \
 		'pools: [{name: gpfs, path: /fs1/loop-csi}]' \
+		'allowUnsharedPools: "false"' \
+		'imageTemplates: "false"' \
+		'storageCapacity: "false"' \
+		'poolReservePercent: ""' \
 		'copyBandwidthLimit: 104857600' \
 		'maxVolumesPerNode: 1000000' \
 		'maxEphemeralVolumeSize: 1073741824' \
 		'maxConcurrentTrims: 1000000' \
-		'node: {updateStrategy: {type: OnDelete}}' \
+		'node: {hostNetwork: "false", updateStrategy: {type: OnDelete}}' \
+		'storageClasses: [{name: sc-off, pool: gpfs, ioBackend: nbd, writeCoalesce: off}]' \
 		| helm template loop-csi charts/loop-csi -f -); \
 	test -n "$$out" \
+		&& printf '%s\n' "$$out" | grep -q 'writeCoalesce: "off"' \
+		&& printf '%s\n' "$$out" | grep -q -- '--image-templates=false' \
+		&& printf '%s\n' "$$out" | grep -q -- '--pool-reserve-percent=0' \
+		&& ! printf '%s\n' "$$out" | grep -q -- '--allow-unshared-pools' \
+		&& ! printf '%s\n' "$$out" | grep -q -- '--enable-capacity' \
+		&& ! printf '%s\n' "$$out" | grep -q 'hostNetwork: true' \
 		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+|%!s\(' \
 		&& ! printf '%s\n' "$$out" | grep -q 'rollingUpdate:'
 	helm lint charts/loop-csi \

@@ -10,9 +10,9 @@
 
 | 维度 | 直接使用共享并行文件系统 CSI | 独立部署分布式块存储（Ceph RBD 等） | `loop-csi` (`loop.csi.scclabs.dev`) |
 | :--- | :--- | :--- | :--- |
-| **小文件元数据性能** | 每次 `create / stat / unlink` 往返远程 MDS，构建缓存、容器沙箱与依赖安装瓶颈显著 | 本地 `ext4`/`xfs` 元数据性能优异，但需要额外存储硬件与运维 | **本地 `ext4`/`xfs` 零 MDS 往返**：2 万小文件创建快 **11–12×**、删除快 **23–79×**，整卷删除 O(1) |
+| **小文件元数据性能** | 每次 `create / stat / unlink` 往返远程 MDS，构建缓存、容器沙箱与依赖安装瓶颈显著 | 本地 `ext4`/`xfs` 元数据性能优异，但需要额外存储硬件与运维 | **本地 `ext4`/`xfs` 零 MDS 往返**：2 万小文件创建快 **6–25×**、删除快 **24–101×**，整卷删除 O(1) |
 | **POSIX 与容器语义** | 常缺失 `RENAME_WHITEOUT`、`trusted.*` xattr 等语义，无法直接充当 `overlayfs upperdir` 或嵌入式数据库盘 | 完整块设备 + 本地文件系统语义 | **100% 原生 `ext4`/`xfs` 与 Raw Block 语义**，同时业务 Pod 零特权、不可见宿主机块设备 |
-| **GPFS 并发随机读与吞吐** | 原生并发高，但 1M 首次稀疏写受 4 MiB 块 RMW 惩罚（仅 ~151 MiB/s） | 全闪 NVMe 集群随机 IOPS 高，但需独立采购与扩容 | **`ioBackend: nbd` 多连接 NBD + `O_DIRECT` + 4 MiB 写合并器**：4K 并发随机读达原生 GPFS **98%**（50k IOPS，42× 缓冲 loop），顺序覆写达原生 **1.57×** |
+| **GPFS 并发随机读与吞吐** | 原生并发高，但 1M 首次稀疏写受 4 MiB 块 RMW 惩罚（仅 ~165.6 MiB/s） | 全闪 NVMe 集群随机 IOPS 高，但需独立采购与扩容 | **`ioBackend: nbd` 多连接 NBD + `O_DIRECT` + 4 MiB 写合并器**：4K 并发随机读达 **49,835 IOPS**（原生 GPFS **1.24×**，Raw Block **28.6×** 缓冲 loop），顺序覆写达原生 **1.53×** |
 | **容量、Inode 与安全隔离** | 缺乏独立文件系统级硬配额与 Inode 隔离，单目录易打爆集群 MDS | 独立块设备隔离，但受限于外部存储集群与单节点挂载上限 | **每卷独立镜像文件**：硬容量与 Inode 配额、LUKS2 卷级加密（控制器零 Secret RBAC）、cgroup v2 `io.max` QoS |
 | **部署架构与资源开销** | 依赖外部并行存储服务 | 需部署并运维完整 OSD / Mon / Mgr 集群，硬件与运维成本高 | **零外部数据库、零新增硬件**：单一轻量 Go 二进制（Controller HA + Node DaemonSet），256×256 分片目录支撑百万卷 |
 
@@ -61,8 +61,8 @@ flowchart TB
   * 支持 `auto`（优先 `FICLONE` reflink，回退 16 MiB 分块稀疏拷贝）/ `reflink` / `copy` / `cephfs-snapdir` 快照与克隆；开启 `allowLiveCopy` / `allowLiveClone` 时由控制器经节点信箱自动协调 `FIFREEZE` / `FITHAW`（冻结超时默认 fail-closed 保护数据一致性，原始块卷无 reflink 时默认拒绝在线拷贝，均可通过 `allowUnfrozenLiveCopy: true` 显式放行）；
   * 支持可选删除回收站（`--trash-retention` / `loop-csi inspect --restore-trash` 防误删）、卸载时及按 `trimInterval` 周期执行受控并发 `FITRIM`（`FALLOC_FL_PUNCH_HOLE` 归还后端稀疏块）、模板镜像池快速建卷、cgroup v2 `io.max` QoS 及 `VolumeAttributesClass` 动态调参。
 * **百万卷规模架构与高可用可观测性**：
-  * 256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历 + 无锁 Singleflight 内存索引（百万卷翻页约 `1.26 µs`）、事件驱动零分配挂载表缓存与 `MountState` 快路径；
-  * 默认 2 副本高可用控制器 + `PodDisruptionBudget` + `startupProbe`/`readinessProbe` + 拓扑/容量调度（`CSIStorageCapacity`），内置 Prometheus `/metrics`、`ServiceMonitor` 与可选 `PrometheusRule` 告警规则。
+  * 256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历 + 无锁 Singleflight 内存索引（百万卷翻页约 `1.55 µs`）、事件驱动零分配挂载表缓存与 `MountState` 快路径；
+  * 默认 2 副本高可用控制器 + `PodDisruptionBudget` + 控制器 `livenessProbe`/`readinessProbe` 与节点 `startupProbe`/`livenessProbe`/`readinessProbe` + 拓扑/容量调度（`CSIStorageCapacity`），内置 Prometheus `/metrics`、`ServiceMonitor` 与可选 `PrometheusRule` 告警规则。
 
 ---
 

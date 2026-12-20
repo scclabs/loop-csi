@@ -80,9 +80,10 @@ type NBDHost interface {
 }
 
 // SelfFenceHost is an optional Host extension implemented on Linux hosts to
-// enforce local read-only remounts on lease loss and detect forced XFS
-// filesystem shutdowns.
+// enforce local read-only remounts / emergency shutdowns / block read-only
+// fencing on lease loss and detect forced XFS filesystem shutdowns.
 type SelfFenceHost interface {
 	RemountReadOnly(target string) error
+	FenceBlockDevice(devPath string) error
 	CheckFSHealth(path string, fsType FSType) error
 }

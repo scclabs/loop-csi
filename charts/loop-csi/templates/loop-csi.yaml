@@ -34,7 +34,19 @@
 {{- if and (hasKey $nbd "requireNetlink") (ne (kindOf $nbd.requireNetlink) "invalid") (ne (toString $nbd.requireNetlink) "") }}
 {{- $nbdRequireNetlink = eq (include "loop-csi.boolParam" $nbd.requireNetlink) "true" }}
 {{- end }}
-{{- if and $nbdRequireNetlink (not (and .Values.node .Values.node.hostNetwork)) }}
+{{- $allowUnsharedPools := false }}
+{{- if and (hasKey .Values "allowUnsharedPools") (ne (kindOf .Values.allowUnsharedPools) "invalid") (ne (toString .Values.allowUnsharedPools) "") }}
+{{- $allowUnsharedPools = eq (include "loop-csi.boolParam" .Values.allowUnsharedPools) "true" }}
+{{- end }}
+{{- $imageTemplates := true }}
+{{- if and (hasKey .Values "imageTemplates") (ne (kindOf .Values.imageTemplates) "invalid") (ne (toString .Values.imageTemplates) "") }}
+{{- $imageTemplates = eq (include "loop-csi.boolParam" .Values.imageTemplates) "true" }}
+{{- end }}
+{{- $nodeHostNetwork := false }}
+{{- if and .Values.node (hasKey .Values.node "hostNetwork") (ne (kindOf .Values.node.hostNetwork) "invalid") (ne (toString .Values.node.hostNetwork) "") }}
+{{- $nodeHostNetwork = eq (include "loop-csi.boolParam" .Values.node.hostNetwork) "true" }}
+{{- end }}
+{{- if and $nbdRequireNetlink (not $nodeHostNetwork) }}
 {{- fail "nbd.requireNetlink=true requires node.hostNetwork=true so the node plugin can reach the host Linux Generic Netlink nbd family" }}
 {{- end }}
 {{- $ctrlGrace := 60 }}
@@ -120,16 +132,16 @@
 {{- $poolWaitTimeout = "30s" }}
 {{- end }}
 {{- $podInfoOnMount := true }}
-{{- if hasKey .Values "podInfoOnMount" }}
-{{- $podInfoOnMount = .Values.podInfoOnMount }}
+{{- if and (hasKey .Values "podInfoOnMount") (ne (kindOf .Values.podInfoOnMount) "invalid") (ne (toString .Values.podInfoOnMount) "") }}
+{{- $podInfoOnMount = eq (include "loop-csi.boolParam" .Values.podInfoOnMount) "true" }}
 {{- end }}
 {{- $storageCapacity := true }}
-{{- if hasKey .Values "storageCapacity" }}
-{{- $storageCapacity = .Values.storageCapacity }}
+{{- if and (hasKey .Values "storageCapacity") (ne (kindOf .Values.storageCapacity) "invalid") (ne (toString .Values.storageCapacity) "") }}
+{{- $storageCapacity = eq (include "loop-csi.boolParam" .Values.storageCapacity) "true" }}
 {{- end }}
 {{- $enableTopology := true }}
-{{- if hasKey .Values "enableTopology" }}
-{{- $enableTopology = .Values.enableTopology }}
+{{- if and (hasKey .Values "enableTopology") (ne (kindOf .Values.enableTopology) "invalid") (ne (toString .Values.enableTopology) "") }}
+{{- $enableTopology = eq (include "loop-csi.boolParam" .Values.enableTopology) "true" }}
 {{- end }}
 {{- $ctrlReplicas := 2 }}
 {{- if .Values.controller }}
@@ -137,13 +149,17 @@
 {{- $ctrlReplicas = int .Values.controller.replicas }}
 {{- end }}
 {{- end }}
-{{- $vacEnabled := false }}
-{{- if .Values.volumeAttributesClass }}
-{{- $vacEnabled = .Values.volumeAttributesClass.enabled }}
+{{- $ctrlPdbEnabled := false }}
+{{- if and .Values.controller .Values.controller.pdb (hasKey .Values.controller.pdb "enabled") (ne (kindOf .Values.controller.pdb.enabled) "invalid") (ne (toString .Values.controller.pdb.enabled) "") }}
+{{- $ctrlPdbEnabled = eq (include "loop-csi.boolParam" .Values.controller.pdb.enabled) "true" }}
 {{- end }}
-{{- $poolReservePercent := 0 }}
-{{- if hasKey .Values "poolReservePercent" }}
-{{- $poolReservePercent = .Values.poolReservePercent }}
+{{- $vacEnabled := false }}
+{{- if and .Values.volumeAttributesClass (hasKey .Values.volumeAttributesClass "enabled") (ne (kindOf .Values.volumeAttributesClass.enabled) "invalid") (ne (toString .Values.volumeAttributesClass.enabled) "") }}
+{{- $vacEnabled = eq (include "loop-csi.boolParam" .Values.volumeAttributesClass.enabled) "true" }}
+{{- end }}
+{{- $poolReservePercent := "0" }}
+{{- if and (hasKey .Values "poolReservePercent") (ne (kindOf .Values.poolReservePercent) "invalid") (ne (toString .Values.poolReservePercent) "") }}
+{{- $poolReservePercent = include "loop-csi.numOrStr" .Values.poolReservePercent }}
 {{- end }}
 {{- $overprovisionRatio := "1.0" }}
 {{- if and (hasKey .Values "overprovisionRatio") (ne (toString .Values.overprovisionRatio) "") }}
@@ -183,9 +199,10 @@
 {{- $smEnabled := false }}
 {{- $prEnabled := false }}
 {{- $prLowSpacePct := 15 }}
+{{- $prLeaseAgeSec := 30 }}
 {{- if .Values.metrics }}
-{{- if hasKey .Values.metrics "enabled" }}
-{{- $metricsEnabled = .Values.metrics.enabled }}
+{{- if and (hasKey .Values.metrics "enabled") (ne (kindOf .Values.metrics.enabled) "invalid") (ne (toString .Values.metrics.enabled) "") }}
+{{- $metricsEnabled = eq (include "loop-csi.boolParam" .Values.metrics.enabled) "true" }}
 {{- else }}
 {{- $metricsEnabled = true }}
 {{- end }}
@@ -193,13 +210,18 @@
 {{- $metricsPort = int . }}
 {{- $nodeMetricsPort = int . }}
 {{- end }}
-{{- if .Values.metrics.serviceMonitor }}
-{{- $smEnabled = .Values.metrics.serviceMonitor.enabled }}
+{{- if and .Values.metrics.serviceMonitor (hasKey .Values.metrics.serviceMonitor "enabled") (ne (kindOf .Values.metrics.serviceMonitor.enabled) "invalid") (ne (toString .Values.metrics.serviceMonitor.enabled) "") }}
+{{- $smEnabled = eq (include "loop-csi.boolParam" .Values.metrics.serviceMonitor.enabled) "true" }}
 {{- end }}
 {{- if .Values.metrics.prometheusRule }}
-{{- $prEnabled = .Values.metrics.prometheusRule.enabled }}
+{{- if and (hasKey .Values.metrics.prometheusRule "enabled") (ne (kindOf .Values.metrics.prometheusRule.enabled) "invalid") (ne (toString .Values.metrics.prometheusRule.enabled) "") }}
+{{- $prEnabled = eq (include "loop-csi.boolParam" .Values.metrics.prometheusRule.enabled) "true" }}
+{{- end }}
 {{- if and (hasKey .Values.metrics.prometheusRule "poolLowSpaceThresholdPercent") (ne (kindOf .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent) "invalid") (ne (toString .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent) "") }}
 {{- $prLowSpacePct = int .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent }}
+{{- end }}
+{{- if and (hasKey .Values.metrics.prometheusRule "leaseAgeThresholdSeconds") (ne (kindOf .Values.metrics.prometheusRule.leaseAgeThresholdSeconds) "invalid") (ne (toString .Values.metrics.prometheusRule.leaseAgeThresholdSeconds) "") }}
+{{- $prLeaseAgeSec = int .Values.metrics.prometheusRule.leaseAgeThresholdSeconds }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -412,11 +434,11 @@ spec:
             - --orphan-min-age={{ $orphanMinAge }}
             - --orphan-ephemeral-grace={{ $orphanEphemeralGrace }}
             - --trash-retention={{ $trashRetention }}
-            - --image-templates={{ ne .Values.imageTemplates false }}
+            - --image-templates={{ $imageTemplates }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             {{- end }}
-            {{- if .Values.allowUnsharedPools }}
+            {{- if $allowUnsharedPools }}
             - --allow-unshared-pools
             {{- end }}
           ports:
@@ -616,8 +638,7 @@ spec:
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-{{- if .Values.controller.pdb }}
-{{- if and .Values.controller.pdb.enabled (gt $ctrlReplicas 1) }}
+{{- if and $ctrlPdbEnabled (gt $ctrlReplicas 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -637,7 +658,6 @@ spec:
     matchLabels:
       app.kubernetes.io/component: controller
       {{- include "loop-csi.selectorLabels" . | nindent 6 }}
-{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -674,7 +694,7 @@ spec:
       serviceAccountName: {{ $name }}-node
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $nodeGrace }}
-      {{- if .Values.node.hostNetwork }}
+      {{- if $nodeHostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
@@ -703,7 +723,7 @@ spec:
             - --enable-topology={{ $enableTopology }}
             - --max-volumes-per-node={{ $maxVolumesPerNode }}
             - --max-ephemeral-volume-size={{ $maxEphemeralVolumeSize }}
-            - --pool-reserve-percent={{ .Values.poolReservePercent | default 0 }}
+            - --pool-reserve-percent={{ $poolReservePercent }}
             - --freeze-poll-interval={{ .Values.freezePollInterval | default "100ms" }}
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
@@ -719,7 +739,7 @@ spec:
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
             {{- end }}
-            {{- if .Values.allowUnsharedPools }}
+            {{- if $allowUnsharedPools }}
             - --allow-unshared-pools
             {{- end }}
           env:
@@ -930,10 +950,10 @@ spec:
 {{- $pmNodeSelector := .pvc.nodeSelector | default ($pm.nodeSelector | default $.Values.node.nodeSelector) }}
 {{- $pmAffinity := .pvc.affinity | default ($pm.affinity | default $.Values.node.affinity) }}
 {{- $pmTolerations := $.Values.node.tolerations }}
-{{- if hasKey $pm "tolerations" }}
+{{- if $pm.tolerations }}
 {{- $pmTolerations = $pm.tolerations }}
 {{- end }}
-{{- if hasKey .pvc "tolerations" }}
+{{- if .pvc.tolerations }}
 {{- $pmTolerations = .pvc.tolerations }}
 {{- end }}
 ---
@@ -994,7 +1014,7 @@ spec:
             - --check-interval={{ $pmCheckInterval }}
             - --health-addr=:{{ $pmHealthPort }}
             - --log-level={{ $logLevel }}
-            {{- if $.Values.allowUnsharedPools }}
+            {{- if $allowUnsharedPools }}
             - --allow-unshared-pools
             {{- end }}
           ports:
@@ -1159,7 +1179,7 @@ spec:
             summary: "loop-csi node has abnormal volume(s)"
             description: "Node pod {{ `{{ $labels.pod }}` }} has {{ `{{ $value }}` }} abnormal volume(s) (reason={{ `{{ $labels.reason }}` }})."
         - alert: LoopCSINodeLeaseAgeHigh
-          expr: loop_csi_node_lease_max_age_seconds > 30
+          expr: loop_csi_node_lease_max_age_seconds > {{ $prLeaseAgeSec }}
           for: 1m
           labels:
             severity: warning
@@ -1183,7 +1203,7 @@ spec:
             summary: "loop-csi storage pool is unusable"
             description: "Pool {{ `{{ $labels.pool }}` }} reported unusable by {{ `{{ $labels.pod }}` }}."
         - alert: LoopCSIPoolLowSpace
-          expr: (loop_csi_pool_bytes_available / clamp_min(loop_csi_pool_bytes_total, 1)) * 100 < {{ $prLowSpacePct }}
+          expr: ((loop_csi_pool_bytes_available / clamp_min(loop_csi_pool_bytes_total, 1)) * 100 < {{ $prLowSpacePct }}) and (loop_csi_pool_usable == 1)
           for: 5m
           labels:
             severity: warning
@@ -1239,8 +1259,15 @@ parameters:
   {{- with .ioBackend }}
   ioBackend: {{ toString . | lower | quote }}
   {{- end }}
-  {{- with .writeCoalesce }}
-  writeCoalesce: {{ toString . | lower | quote }}
+  {{- if hasKey . "writeCoalesce" }}
+  {{- if eq (kindOf .writeCoalesce) "bool" }}
+  {{- if .writeCoalesce }}
+  {{- fail "storageClasses[].writeCoalesce boolean true is invalid (expected auto, sync, or off)" }}
+  {{- end }}
+  writeCoalesce: "off"
+  {{- else if .writeCoalesce }}
+  writeCoalesce: {{ toString .writeCoalesce | lower | quote }}
+  {{- end }}
   {{- end }}
   {{- if hasKey . "preallocate" }}
   {{- if and (ne (kindOf .preallocate) "invalid") (ne (toString .preallocate) "") }}

@@ -42,6 +42,7 @@ type Lease struct {
 	Device    string    `json:"device,omitempty"`
 	Acquired  time.Time `json:"acquired"`
 	Heartbeat time.Time `json:"heartbeat"`
+	mtime     time.Time // filesystem mtime recorded by readLease; never serialized
 }
 
 // Fresh reports whether the lease holder heartbeated within ttl. Lease times
@@ -53,7 +54,7 @@ func (l *Lease) Fresh(now time.Time, ttl time.Duration) bool {
 
 // readLease returns nil without error when there is no lease.
 func readLease(path string) (*Lease, error) {
-	b, err := readFileNoFollow(path)
+	b, mtime, err := readFileNoFollowWithMtime(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -64,6 +65,7 @@ func readLease(path string) (*Lease, error) {
 	if err := json.Unmarshal(b, &l); err != nil {
 		return nil, fmt.Errorf("parse lease %s: %w", path, err)
 	}
+	l.mtime = mtime
 	return &l, nil
 }
 

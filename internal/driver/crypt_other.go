@@ -54,6 +54,10 @@ func (unsupportedCryptManager) Open(context.Context, string, string, []byte, boo
 	return "", ErrCryptUnsupported
 }
 
+func (unsupportedCryptManager) VerifyPassphrase(context.Context, string, []byte) error {
+	return ErrCryptUnsupported
+}
+
 func (unsupportedCryptManager) Close(context.Context, string) error {
 	return ErrCryptUnsupported
 }

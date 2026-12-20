@@ -165,20 +165,22 @@ func (h *featureHost) releaseLoop(dev string) {
 }
 
 type fakeCrypt struct {
-	mu        sync.Mutex
-	host      *featureHost
-	formatted map[string]bool
-	opened    map[string]string // mapperName -> loopPath
-	calls     []string
-	openErr   error
-	closeErr  error
-	onEvent   func(ev string)
+	mu          sync.Mutex
+	host        *featureHost
+	formatted   map[string]bool
+	passphrases map[string]string
+	opened      map[string]string // mapperName -> loopPath
+	calls       []string
+	openErr     error
+	closeErr    error
+	onEvent     func(ev string)
 }
 
 func newFakeCrypt() *fakeCrypt {
 	return &fakeCrypt{
-		formatted: map[string]bool{},
-		opened:    map[string]string{},
+		formatted:   map[string]bool{},
+		passphrases: map[string]string{},
+		opened:      map[string]string{},
 	}
 }
 
@@ -233,6 +235,10 @@ func (c *fakeCrypt) Format(_ context.Context, devPath string, passphrase []byte)
 	c.record("format " + devPath)
 	c.mu.Lock()
 	c.formatted[devPath] = true
+	if c.passphrases == nil {
+		c.passphrases = map[string]string{}
+	}
+	c.passphrases[devPath] = string(passphrase)
 	c.mu.Unlock()
 	return nil
 }
@@ -256,6 +262,14 @@ func (c *fakeCrypt) Open(_ context.Context, devPath, mapperName string, passphra
 		c.mu.Unlock()
 		return "", fmt.Errorf("%s is not a LUKS device", devPath)
 	}
+	if want, ok := c.passphrases[devPath]; ok && want != string(passphrase) {
+		c.mu.Unlock()
+		return "", errors.New("wrong passphrase")
+	}
+	if c.passphrases == nil {
+		c.passphrases = map[string]string{}
+	}
+	c.passphrases[devPath] = string(passphrase)
 	c.opened[mapperName] = devPath
 	host := c.host
 	c.mu.Unlock()
@@ -263,6 +277,22 @@ func (c *fakeCrypt) Open(_ context.Context, devPath, mapperName string, passphra
 		host.holdLoop(devPath)
 	}
 	return mapperDevicePath(mapperName), nil
+}
+
+func (c *fakeCrypt) VerifyPassphrase(_ context.Context, devPath string, passphrase []byte) error {
+	if len(passphrase) == 0 {
+		return errors.New("passphrase empty")
+	}
+	c.record("verify " + devPath)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.formatted[devPath] {
+		return fmt.Errorf("%s is not a LUKS device", devPath)
+	}
+	if want, ok := c.passphrases[devPath]; ok && want != string(passphrase) {
+		return errors.New("wrong passphrase")
+	}
+	return nil
 }
 
 func (c *fakeCrypt) Close(_ context.Context, mapperName string) error {
