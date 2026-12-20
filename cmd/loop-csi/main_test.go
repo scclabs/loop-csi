@@ -70,6 +70,7 @@ func TestValidateRunConfig(t *testing.T) {
 		{"non-positive freeze poll", func(_ *runConfig, n *driver.NodeServer) { n.FreezePollInterval = 0 }},
 		{"reserve > 95", func(c *runConfig, _ *driver.NodeServer) { c.poolReservePercent = 96 }},
 		{"overprovision < 1", func(c *runConfig, _ *driver.NodeServer) { c.overprovisionRatio = 0.5 }},
+		{"negative pool wait timeout", func(c *runConfig, _ *driver.NodeServer) { c.poolWaitTimeout = -time.Second }},
 	}
 	for _, tc := range cases {
 		c, n := validTestRunConfig()
@@ -87,5 +88,40 @@ func TestValidateRunConfig(t *testing.T) {
 	n.LeaseTTL = 8 * time.Second
 	if _, err := validateRunConfig(c, n); err != nil {
 		t.Fatalf("controller mode with leaseTTL=8s unexpectedly failed: %v", err)
+	}
+}
+
+func TestParsePoolMounterArgs(t *testing.T) {
+	const (
+		flagPool   = "--pool=gpfs"
+		flagSource = "--source=/mnt/pvc"
+		flagTarget = "--target=/var/lib/loop-csi/pools/gpfs"
+	)
+	cfg, logLevel, err := parsePoolMounterArgs([]string{
+		flagPool,
+		flagSource,
+		flagTarget,
+		"--check-interval=15s",
+		"--health-addr=:9810",
+		"--log-level=debug",
+	})
+	if err != nil {
+		t.Fatalf("parsePoolMounterArgs valid failed: %v", err)
+	}
+	if cfg.PoolName != "gpfs" || cfg.Source != "/mnt/pvc" || cfg.Target != "/var/lib/loop-csi/pools/gpfs" ||
+		cfg.CheckInterval != 15*time.Second || cfg.HealthAddr != ":9810" || cfg.UnmountOnExit || logLevel != "debug" {
+		t.Fatalf("unexpected parsed config: %+v logLevel=%q", cfg, logLevel)
+	}
+
+	bad := [][]string{
+		{flagSource, flagTarget},
+		{flagPool, "--source=rel/path", flagTarget},
+		{flagPool, flagSource, "--target=/mnt/pvc"},
+		{flagPool, flagSource, flagTarget, "--check-interval=-1s"},
+	}
+	for _, args := range bad {
+		if _, _, err := parsePoolMounterArgs(args); err == nil {
+			t.Errorf("parsePoolMounterArgs(%v) unexpectedly succeeded", args)
+		}
 	}
 }

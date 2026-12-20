@@ -25,7 +25,12 @@
 
 ## 2. 存储池磁盘布局（百万卷分片架构）
 
-每个配置的存储池（`--pool=<name>=<path>`）必须在所有控制器 Pod 与所有节点 DaemonSet 宿主机上挂载到**完全相同的路径**。对象按名称 SHA-256 的前两个字节（十六进制 `<h0>/<h1>`）分散到两级 256 分片目录中：
+每个配置的存储池（`--pool=<name>=<path>`）在控制器 Pod 与所有节点 DaemonSet 中映射至**完全相同的路径**，支持两种接入模式（可在同一集群内混用）：
+
+* **宿主机预挂载模式（`pools[].path`）**：由宿主机运维层提前挂载共享文件系统至固定路径，Controller 与 Node 均通过 `hostPath`（`HostToContainer`）接入。
+* **K8s RWX PVC 锚点挂载模式（`pools[].pvc`，免宿主机手工配置）**：由 Helm Chart 基于集群现有内核共享文件系统 StorageClass（GPFS / NFS / `ceph.ko` / Lustre）创建或复用 RWX 底座 PVC；Controller（非特权无块设备）直接挂载该 PVC 至 `<poolMounter.hostRoot>/<pool>`，节点侧由独立的轻量锚点 DaemonSet（`<fullname>-pool-mounter-<pool>`，运行 `loop-csi pool-mounter`，默认 `maxUnavailable: 0, maxSurge: 1`，退出时不卸载宿主机挂载点）挂载该 PVC 并以 `MS_BIND` + `MS_PRIVATE` 绑定到宿主机 `<poolMounter.hostRoot>/<pool>`。`loop-csi-node` 仅以 `HostToContainer` 挂载父目录 `<poolMounter.hostRoot>`，从而彻底解耦 `loop-csi-node` 升级/崩溃与底层 PVC 卸载生命周期，100% 保留内核 `loop`、`nbd` 毫秒级重连、`readOnlyMode: raw` 与多池按节点拓扑自动发现能力。
+
+对象按名称 SHA-256 的前两个字节（十六进制 `<h0>/<h1>`）分散到两级 256 分片目录中：
 
 ```text
 <pool_root>/                                       # 共享并行文件系统目录（GPFS / NFS / CephFS / Lustre）

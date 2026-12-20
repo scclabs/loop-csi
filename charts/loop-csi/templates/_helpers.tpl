@@ -80,3 +80,43 @@ false
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Cap a Kubernetes DNS-label object name at 63 chars with a deterministic
+     hash suffix when truncation is required so distinct pool names never collide. */}}
+{{- define "loop-csi.safeName" -}}
+{{- $s := toString . -}}
+{{- if le (len $s) 63 -}}
+{{- $s -}}
+{{- else -}}
+{{- $hash := sha256sum $s | trunc 8 -}}
+{{- printf "%s-%s" ($s | trunc 54 | trimSuffix "-") $hash -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Backing PVC name for a PVC-backed pool. Call with (dict "root" $ "pool" .). */}}
+{{- define "loop-csi.poolPvcName" -}}
+{{- if and .pool.pvc .pool.pvc.existingClaim -}}
+{{- toString .pool.pvc.existingClaim -}}
+{{- else -}}
+{{- $full := include "loop-csi.fullname" .root -}}
+{{- include "loop-csi.safeName" (printf "%s-pool-%s" $full .pool.name) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Pool-mounter DaemonSet name for a PVC-backed pool. Call with (dict "root" $ "pool" .). */}}
+{{- define "loop-csi.poolMounterName" -}}
+{{- $full := include "loop-csi.fullname" .root -}}
+{{- include "loop-csi.safeName" (printf "%s-pool-mounter-%s" $full .pool.name) -}}
+{{- end -}}
+
+{{/* Resolved filesystem path for a pool (explicit path or <hostRoot>/<name> for PVC pools).
+     Call with (dict "root" $ "pool" .). */}}
+{{- define "loop-csi.poolPath" -}}
+{{- if and (hasKey .pool "pvc") (kindIs "map" .pool.pvc) (gt (len .pool.pvc) 0) -}}
+{{- $pm := .root.Values.poolMounter | default dict -}}
+{{- $hostRoot := ($pm.hostRoot | default "/var/lib/loop-csi/pools") | trimSuffix "/" -}}
+{{- printf "%s/%s" $hostRoot .pool.name -}}
+{{- else -}}
+{{- toString .pool.path | trimSuffix "/" -}}
+{{- end -}}
+{{- end -}}

@@ -93,15 +93,25 @@ type runConfig struct {
 	imageTemplates        bool
 	maxConcurrentTrims    int
 	cgroupRoot            string
+	poolWaitTimeout       time.Duration
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "inspect" {
-		if err := runInspect(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "inspect: %v\n", err)
-			os.Exit(1)
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "inspect":
+			if err := runInspect(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "inspect: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "pool-mounter":
+			if err := runPoolMounter(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "pool-mounter: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		}
-		return
 	}
 
 	var (
@@ -187,6 +197,53 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 		"Maximum concurrent periodic FITRIM operations on a node.")
 	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
 		"Cgroup v2 filesystem root used for per-pod block I/O QoS limits.")
+	flag.DurationVar(&cfg.poolWaitTimeout, "pool-wait-timeout", 0,
+		"How long node mode waits for configured pools to become usable before starting "+
+			"(useful with PVC pool-mounter anchors; 0 disables waiting).")
+}
+
+func parsePoolMounterArgs(args []string) (driver.PoolMounterConfig, string, error) {
+	fs := flag.NewFlagSet("pool-mounter", flag.ContinueOnError)
+	var (
+		cfg      driver.PoolMounterConfig
+		logLevel string
+	)
+	fs.StringVar(&cfg.PoolName, "pool", "", "Pool name.")
+	fs.StringVar(&cfg.Source, "source", "", "Backing PVC mount directory inside the container.")
+	fs.StringVar(&cfg.Target, "target", "", "Host bind-mount target directory (under a Bidirectional hostPath).")
+	fs.BoolVar(&cfg.AllowUnsharedPools, "allow-unshared-pools", false,
+		"Accept pools that are not on a shared filesystem (tests and single-node clusters only).")
+	fs.DurationVar(&cfg.CheckInterval, "check-interval", driver.DefaultPoolMounterCheckInterval,
+		"How often to verify the host bind-mount remains present and healthy.")
+	fs.StringVar(&cfg.HealthAddr, "health-addr", ":9810",
+		"HTTP listen address for /healthz and /readyz probes (empty disables).")
+	fs.BoolVar(&cfg.UnmountOnExit, "unmount-on-exit", false,
+		"Unmount target on exit (keep false in production so upgrades never disrupt active volumes).")
+	fs.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error.")
+	if err := fs.Parse(args); err != nil {
+		return driver.PoolMounterConfig{}, "", err
+	}
+	if err := cfg.Validate(); err != nil {
+		return driver.PoolMounterConfig{}, "", err
+	}
+	return cfg, logLevel, nil
+}
+
+func runPoolMounter(args []string) error {
+	cfg, logLevel, err := parsePoolMounterArgs(args)
+	if err != nil {
+		return err
+	}
+	log, cleanup, err := newLogger(logLevel)
+	if err != nil {
+		return fmt.Errorf("invalid --log-level: %w", err)
+	}
+	defer cleanup()
+	log = log.WithValues("mode", "pool-mounter")
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+	return driver.RunPoolMounter(ctx, cfg, log)
 }
 
 func runInspect(args []string) error {
@@ -321,6 +378,9 @@ func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
 	if cfg.maxConcurrentTrims < 0 {
 		return 0, fmt.Errorf("--max-concurrent-trims must not be negative")
 	}
+	if cfg.poolWaitTimeout < 0 {
+		return 0, fmt.Errorf("--pool-wait-timeout must not be negative")
+	}
 	return copyBW, nil
 }
 
@@ -333,6 +393,12 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	pools, err := driver.NewPools(cfg.pools)
 	if err != nil {
 		return err
+	}
+	if cfg.mode == "node" && cfg.poolWaitTimeout > 0 {
+		driver.WaitForPools(ctx, pools, cfg.allowLocal, cfg.poolWaitTimeout, log)
+		if ctx.Err() != nil {
+			return nil
+		}
 	}
 	// A pool that is not mounted yet is reported, not fatal: every operation
 	// on it re-checks and is refused until the mount appears, and the other

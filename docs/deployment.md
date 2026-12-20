@@ -27,8 +27,18 @@ helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
 
 ```yaml
 pools:
+  # 方式 1（纯 K8s RWX PVC 底座，免宿主机手工挂载）：
+  # Controller 直接挂载底座 PVC；独立的 pool-mounter 锚点 DaemonSet 将 PVC
+  # bind-mount 至宿主机 /var/lib/loop-csi/pools/<name>，使 loop-csi-node 升级或重启
+  # 与底层 PVC 生命周期完全解耦（要求底层 StorageClass 为内核态 GPFS/NFS/CephFS/Lustre CSI）
   - name: gpfs
-    path: /fs1/loop-csi
+    pvc:
+      storageClassName: shared-gpfs
+      size: 10Ti
+      # existingClaim: ""        # 可选：复用 release 命名空间内已有 RWX PVC
+      # keepOnUninstall: true    # 默认 true，为 Chart 创建的 PVC 加上 helm.sh/resource-policy: keep
+      # nodeSelector: {}         # 可选：按节点标签控制该池的 pool-mounter 调度范围
+  # 方式 2（宿主机已预先挂载的共享目录，可与方式 1 混用）：
   - name: vast
     path: /mnt/vast/loop-csi
 
@@ -125,7 +135,7 @@ metrics:
 
 | 参数名 | 默认值 | 说明 |
 | :--- | :---: | :--- |
-| `pools` | `[]` | **必填**。共享存储（`nfs`、`gpfs`、`ceph`、`lustre`）上的 `{name, path}` 目录列表，控制器与所有节点须挂载至完全相同路径 |
+| `pools` | `[]` | **必填**。共享存储池列表（底层须为内核态 `nfs`、`gpfs`、`ceph`、`lustre`）。每项二选一配置 `path`（宿主机预挂载路径，控制器与所有节点路径一致）或 `pvc`（`{storageClassName, size}` / `{existingClaim}`，由 Chart 创建或复用 RWX PVC，Controller 直挂，节点经独立 `pool-mounter` 锚点 DaemonSet bind-mount 至 `<poolMounter.hostRoot>/<name>`） |
 | `allowUnsharedPools` | `false` | 允许在本地文件系统上配置存储池（仅用于测试或单节点集群） |
 | `fsGroupPolicy` | `File` | `CSIDriver.spec.fsGroupPolicy`；`File` 会将 Pod 的 `fsGroup` 应用至读写卷 |
 | `podInfoOnMount` | `true` | `CSIDriver.spec.podInfoOnMount`；向 `NodePublishVolume` 传递 Pod 元数据（cgroup v2 QoS 与内联临时卷必需） |
@@ -184,8 +194,10 @@ metrics:
 | `controller.replicas` | `2` | 控制器 Deployment 副本数（`> 1` 默认 `RollingUpdate`，`1` 默认 `Recreate`） |
 | `controller.strategy` / `controller.affinity` | `{}` | 可选策略与亲和性覆盖（`affinity` 为空时默认按 `kubernetes.io/hostname` 软性 `podAntiAffinity`） |
 | `controller.pdb` | `{enabled: true, minAvailable: 1}` | 当 `enabled` 且 `controller.replicas > 1` 时渲染 `PodDisruptionBudget` |
-| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；多卷 NBD 并发写场景建议提高 `node.resources.limits.memory`（如 `512Mi`–`1Gi`） |
+| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；高 IOPS / 多卷 NBD 并发场景建议提高 `node.resources.limits.cpu`（例如 `4`–`16` 核，避免 CFS 限流压制并发随机读）与 `node.resources.limits.memory`（`512Mi`–`1Gi`） |
 | `node.healthPort` / `node.metricsPort` | `""`（继承顶层） | 节点 DaemonSet 独立的健康检查与指标端口覆盖，避免 `node.hostNetwork: true` 下与宿主机 9808/9809 端口冲突 |
+| `node.poolWaitTimeout` | `""`（有 PVC 池默认 `30s`，否则关闭） | 节点启动时等待存储池就绪的最长时间（`--pool-wait-timeout`），避免冷启动节点在 `pool-mounter` 完成 bind-mount 前丢失初始 CSI 拓扑上报 |
+| `poolMounter.*` | `hostRoot: /var/lib/loop-csi/pools`、`healthPort: 9810`、`maxUnavailable: 0, maxSurge: 1` | PVC 底座池的独立锚点 DaemonSet 配置（仅在至少一个池配置 `pools[].pvc` 时渲染）；可通过 `poolMounter.image.tag` 固定锚点镜像版本，使常规升级 `loop-csi` 时锚点 Pod 零重建 |
 | `node.updateStrategy` / `node.affinity` | `RollingUpdate (maxUnavailable: 1)` / `{}` | 节点 DaemonSet 更新策略与可选亲和性 |
 | `sidecars.resources.defaults` / `<container>` | `{requests: {cpu: 10m, memory: 32Mi}}` | 所有 CSI sidecar 默认资源配额，支持按容器名深度合并覆盖（`csi-provisioner`、`csi-resizer`、`csi-snapshotter`、`liveness-probe`、`node-driver-registrar`） |
 | `leaseInterval` / `leaseTTL` | `10s` / `45s` | 节点聚合租约续期间隔（每节点每池一次小写入）与失效判定 TTL |

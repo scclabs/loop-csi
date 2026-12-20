@@ -76,7 +76,19 @@ flowchart TB
 * **容器镜像**：`ghcr.io/scclabs/loop-csi:<version>`
 
 ```bash
-# 场景 A：部署在 IBM Storage Scale (GPFS) 集群（推荐开启 node.hostNetwork + ioBackend: nbd）
+# 场景 A：纯 K8s RWX PVC 底座部署（免宿主机手工挂载，推荐在已有共享文件 CSI 的集群使用）
+helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
+  --namespace loop-csi-system --create-namespace \
+  --set pools[0].name=gpfs \
+  --set pools[0].pvc.storageClassName=shared-gpfs \
+  --set pools[0].pvc.size=10Ti \
+  --set node.hostNetwork=true \
+  --set storageClasses[0].name=shared-loop-gpfs-nbd \
+  --set storageClasses[0].pool=gpfs \
+  --set storageClasses[0].ioBackend=nbd \
+  --set storageClasses[0].directIO=required
+
+# 场景 B：宿主机已预挂载共享目录（IBM Storage Scale / GPFS，推荐开启 node.hostNetwork + ioBackend: nbd）
 helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
   --namespace loop-csi-system --create-namespace \
   --set pools[0].name=gpfs \
@@ -87,7 +99,7 @@ helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
   --set storageClasses[0].ioBackend=nbd \
   --set storageClasses[0].directIO=required
 
-# 场景 B：部署在 VAST Data NFS / CephFS 集群（默认内核 loop + O_DIRECT）
+# 场景 C：宿主机已预挂载 VAST Data NFS / CephFS（默认内核 loop + O_DIRECT）
 helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
   --namespace loop-csi-system --create-namespace \
   --set pools[0].name=vast \
@@ -146,23 +158,23 @@ kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
 
 ---
 
-## 实测性能对比（原生 GPFS vs loop-csi 优化前后 vs Ceph RBD 全闪 vs VAST Block）
+## 实测性能对比（2026-12-20 复测：原生 GPFS vs loop-csi Loop/NBD vs Ceph RBD 全闪 vs VAST Block）
 
-在 `bz1-dev1` 集群同节点（`gn-10-243-145-106`，Kubernetes `1.32.5`，Linux `5.15.0-94-generic`，128 vCPU）上，对 10 块 20 GiB 卷进行**全预填充**（消除稀疏空洞读失真）对照压测（完整测试方法、QD1/p99 尾延迟、优化前 Loop 队列调优对照、VAST NFSv3 数据及 Go 控制面微基准详见 [docs/testing.md](docs/testing.md)）：
+在 `bz1-dev1` 集群同节点（`gn-10-243-145-106`，Kubernetes `1.32.5`，Linux `5.15.0-94-generic`，128 vCPU）上，对 12 块 20 GiB 卷进行**全预填充**（消除稀疏空洞读失真）同台复测；同时验证 `pools[].pvc` + `pool-mounter` 锚点挂载与宿主机 `hostPath` 零性能损耗（完整 PVC vs `hostPath` A/B 对照、QD1/p99 尾延迟、节点 CPU 限流影响、VAST NFSv3 95–101× 元数据加速及 Go 控制面微基准详见 [docs/testing.md](docs/testing.md)）：
 
-| 场景 / 指标 | 原生 GPFS (`shared-gpfs`) | loop-csi 基线 (`loop`, `directIO: off`) | **loop-csi 优化 NBD (`ioBackend: nbd`)** | Ceph RBD 全闪 (`block-nvme`) | VAST Block (`block-vast-cs`) |
+| 场景 / 指标 | 原生 GPFS (`shared-gpfs`) | loop-csi 优化 Loop (`loop`, `directIO: off`) | **loop-csi 优化 NBD (`ioBackend: nbd`, PVC 底座)** | Ceph RBD 全闪 (`block-nvme`) | VAST Block (`block-vast-cs`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **FS 4K 随机读** (`4×QD32`) | 51,213 IOPS *(p99 9.8ms)* | 4,304 IOPS *(p99 71.8ms)* | **50,179 IOPS *(p99 7.4ms)*** *(11.7× 基线 · 98% 原生)* | 73,802 IOPS *(p99 3.5ms)* | 155,828 IOPS *(p99 2.4ms)* |
-| **FS 4K 混合 70R/30W** (`4×QD32`) | 38,298 IOPS | 7,414 IOPS | **30,366 IOPS** *(4.10× 基线 · 79% 原生)* | 62,866 IOPS | 49,920 IOPS |
-| **FS 4K 随机写** (`4×QD32`) | 36,693 IOPS *(p99 27.1ms)* | 6,062 IOPS *(p99 223.3ms)* | **12,496 IOPS *(p99 70.8ms)*** *(2.06× 基线)* | 63,671 IOPS *(p99 4.4ms)* | 36,351 IOPS *(p99 11.9ms)* |
-| **FS 1M 顺序覆写** (已分配 2G, QD16) | 870.7 MiB/s | 685.6 MiB/s | **1,363.5 MiB/s** *(1.99× 基线 · 1.57× 原生 · 超 RBD)* | 1,205.4 MiB/s | 2,039.8 MiB/s |
-| **FS 1M 首次稀疏写** (4G, QD16) | 150.8 MiB/s | 488.5 MiB/s | **466.1 MiB/s** *(3.09× 原生 GPFS)* | 1,319.2 MiB/s | 2,022.7 MiB/s |
-| **2 万小文件创建 / 删除** (含 `sync`) | 637 / 1,556 /s | 7,151 / 43,831 /s | **7,265 / 35,528 /s** *(11.4× / 22.8× 原生 · 领先 VAST)* | 8,186 / 51,698 /s | 4,859 / 31,247 /s |
-| **Raw Block 4K 随机读** (`4×QD32`) | — | 1,084 IOPS *(p99 164.6ms)* | **45,497 IOPS *(p99 11.3ms)*** *(**42.0× 基线**)* | 78,783 IOPS *(p99 3.4ms)* | 144,599 IOPS *(p99 4.0ms)* |
-| **Raw Block 4K 混合 70R/30W** (`4×QD32`) | — | 780 IOPS | **19,955 IOPS** *(**25.6× 基线**)* | 70,904 IOPS | 45,664 IOPS |
-| **Raw Block 1M 顺序写** (已分配 4G, QD16) | — | 1,628.6 MiB/s | **1,635.8 MiB/s** *(1.26× RBD · 1.81× VAST)* | 1,295.8 MiB/s | 903.0 MiB/s |
+| **FS 4K 随机读** (`4×QD32`) | 40,327 IOPS *(p99 8.8ms)* | 249,288 IOPS\* *(命中宿主缓存)* | **49,835 IOPS *(p99 11.9ms)*** *(1.24× 同轮原生)* | 75,681 IOPS *(p99 3.9ms)* | 158,840 IOPS *(p99 3.9ms)* |
+| **FS 4K 混合 70R/30W** (`4×QD32`) | 28,319 IOPS | 10,471 IOPS | **36,791 IOPS** *(3.51× Loop · 1.30× 原生)* | 62,888 IOPS | 49,179 IOPS |
+| **FS 4K 随机写** (`4×QD32`) | 22,588 IOPS *(p99 100.1ms)* | 8,773 IOPS *(p99 191.9ms)* | **19,935 IOPS *(p99 50.6ms)*** *(2.27× Loop · p99 减半)* | 58,593 IOPS *(p99 4.9ms)* | 43,024 IOPS *(p99 10.3ms)* |
+| **FS 1M 顺序覆写** (已分配 2G, QD16) | 903.4 MiB/s | 599.4 MiB/s | **1,384.7 MiB/s** *(2.31× Loop · 1.53× 原生 · 超 RBD)* | 1,225.6 MiB/s | 1,990.3 MiB/s |
+| **FS 1M 首次稀疏写** (4G, QD16) | 165.6 MiB/s | 513.0 MiB/s | **488.4 MiB/s** *(2.95× 原生 GPFS)* | 1,369.9 MiB/s | 2,239.5 MiB/s |
+| **2 万小文件创建 / 删除** (含 `sync`) | 697 / 1,761 /s | 32,834 / 37,202 /s | **16,735 / 43,909 /s** *(24.0× / 24.9× 原生 · 领先 VAST)* | 18,477 / 56,910 /s | 7,856 / 39,776 /s |
+| **Raw Block 4K 随机读** (`4×QD32`) | — | 1,233 IOPS *(p99 143.7ms)* | **35,276 IOPS *(p99 16.1ms)*** *(**28.6× Loop · p99 -89%**)* | 76,855 IOPS *(p99 3.3ms)* | 160,997 IOPS *(p99 2.7ms)* |
+| **Raw Block 4K 混合 70R/30W** (`4×QD32`) | — | 914 IOPS | **23,878 IOPS** *(**26.1× Loop**)* | 66,723 IOPS | 47,095 IOPS |
+| **Raw Block 1M 顺序写** (已分配 4G, QD16) | — | 1,243.9 MiB/s | **1,447.9 MiB/s** *(1.16× Loop · 超 RBD)* | 1,430.2 MiB/s | 2,537.8 MiB/s |
 
-> 对比结论：`ioBackend: nbd` 彻底消除了 GPFS 上缓冲 `loop` 的单线程随机读瓶颈（Raw Block 4K 随机读 **42.0×**、混合读写 **25.6×**，Filesystem 4K 随机读达原生 GPFS **98.0%** 且 p99 延迟更低），同时通过 4 MiB 对齐顺序写合并器将 2 GiB 缓冲写回 + `umount` 耗时由 `273s` 缩短至 `5.38s`（**51×**），已分配 1M 顺序覆写超越原生 GPFS 与 Ceph RBD `block-nvme`，并完整保留对原生 GPFS **11–23×** 的小文件元数据优势。
+> 对比结论：`ioBackend: nbd` 配合 `pools[].pvc` 锚点底座与宿主机 `hostPath` 底座性能持平（首次稀疏写同为 `488.4 MiB/s`，并发 4K 随机读达 `49,835` vs `44,833 IOPS`），彻底消除了 GPFS 上缓冲 `loop` 的单线程冷读瓶颈（Raw Block 4K 随机读 **28.6×**、混合读写 **26.1×**），已分配 1M 顺序覆写超越原生 GPFS 与 Ceph RBD `block-nvme`，并完整保留对原生 GPFS **24–25×**（以及 VAST NFSv3 **95–101×**）的小文件元数据优势。\* 注：缓冲 `loop` 2G 预填充后立即读会命中宿主机 GPFS 页缓存，真实冷读见 Raw Block `1,233 IOPS`。
 
 ---
 
