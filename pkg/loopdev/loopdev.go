@@ -37,6 +37,8 @@ package loopdev
 import (
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 )
 
 // DefaultBlockSize is the logical block size of every attached device. It
@@ -110,16 +112,29 @@ var ErrGPFSDirectIOUnsafe = errors.New("direct I/O on a loop device over GPFS is
 
 // IsLoopDevicePath reports whether devPath has the canonical form /dev/loopN.
 func IsLoopDevicePath(devPath string) bool {
+	_, ok := parseLoopIndex(devPath)
+	return ok
+}
+
+func parseLoopIndex(devPath string) (int, bool) {
 	const prefix = "/dev/loop"
 	if len(devPath) <= len(prefix) || devPath[:len(prefix)] != prefix {
-		return false
+		return 0, false
 	}
-	for i := len(prefix); i < len(devPath); i++ {
-		if devPath[i] < '0' || devPath[i] > '9' {
-			return false
+	numStr := devPath[len(prefix):]
+	if len(numStr) > 1 && numStr[0] == '0' {
+		return 0, false
+	}
+	for i := range len(numStr) {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return 0, false
 		}
 	}
-	return true
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 0 || n > math.MaxInt32 {
+		return 0, false
+	}
+	return n, true
 }
 
 // validateGPFSDirectIOMode enforces the GPFS safety invariant: never attach a

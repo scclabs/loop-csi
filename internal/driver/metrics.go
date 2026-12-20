@@ -32,6 +32,11 @@ import (
 
 const (
 	metricsReadHeaderTimeout = 10 * time.Second
+	metricsReadTimeout       = 30 * time.Second
+	metricsWriteTimeout      = 30 * time.Second
+	metricsIdleTimeout       = 60 * time.Second
+	metricsHandlerTimeout    = 25 * time.Second
+	metricsMaxInFlight       = 4
 	metricsShutdownTimeout   = 5 * time.Second
 
 	labelMethod = "method"
@@ -367,7 +372,10 @@ func newMetricsHandler(reg *prometheus.Registry) http.Handler {
 		reg = prometheus.NewRegistry()
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+		MaxRequestsInFlight: metricsMaxInFlight,
+		Timeout:             metricsHandlerTimeout,
+	}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -384,6 +392,9 @@ func ServeMetrics(ctx context.Context, addr string, reg *prometheus.Registry) er
 		Addr:              addr,
 		Handler:           newMetricsHandler(reg),
 		ReadHeaderTimeout: metricsReadHeaderTimeout,
+		ReadTimeout:       metricsReadTimeout,
+		WriteTimeout:      metricsWriteTimeout,
+		IdleTimeout:       metricsIdleTimeout,
 	}
 
 	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)

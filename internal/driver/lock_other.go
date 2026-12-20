@@ -52,10 +52,14 @@ func probeLock(path string) (held, exclusive bool, err error) {
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		return false, false, nil
+	} else if !errors.Is(err, unix.EWOULDBLOCK) {
+		return false, false, fmt.Errorf("flock %s: %w", path, err)
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); err == nil {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		return true, false, nil
+	} else if !errors.Is(err, unix.EWOULDBLOCK) {
+		return false, false, fmt.Errorf("flock %s: %w", path, err)
 	}
 	return true, true, nil
 }

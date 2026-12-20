@@ -17,7 +17,7 @@
 # filesystem's own CSI driver on the same node: fio sequential and 4k random
 # I/O, and a small-file metadata workload (create, stat, delete).
 #
-#   NODE=gn-1 IMAGE=ghcr.io/scclabs/loop-csi:v0.1.0 NATIVE_SC=shared-vast-cs \
+#   NODE=gn-1 IMAGE=ghcr.io/scclabs/loop-csi:0.2.0 NATIVE_SC=shared-vast-cs \
 #   POOL_DIR=/mnt/vast/loop-csi-bench ./hack/loop-csi-bench.sh
 #
 # Env:
@@ -29,6 +29,8 @@
 #   DIRECT_IO        directIO StorageClass parameter (default: required)
 #   IO_BACKEND       ioBackend StorageClass parameter (default: loop; set nbd for GPFS)
 #   HOST_NETWORK     enable node.hostNetwork (default: false; recommended true with nbd)
+#   NODE_HEALTH_PORT node liveness port override (default: 19808 when HOST_NETWORK=true)
+#   NODE_METRICS_PORT node metrics port override (default: 19809 when HOST_NETWORK=true)
 #   DRIVER           isolated CSI driver name (default: bench.loop.csi.scclabs.dev)
 #   FIO_IMAGE        image with bash and apt-get / fio (default: ubuntu:22.04)
 #   SIZE             sequential file size (default: 4G)
@@ -48,6 +50,13 @@ POOL_DIR=${POOL_DIR:-/mnt/loop-csi-bench}
 DIRECT_IO=${DIRECT_IO:-required}
 IO_BACKEND=${IO_BACKEND:-loop}
 HOST_NETWORK=${HOST_NETWORK:-false}
+if [[ $HOST_NETWORK == true ]]; then
+	NODE_HEALTH_PORT=${NODE_HEALTH_PORT:-19808}
+	NODE_METRICS_PORT=${NODE_METRICS_PORT:-19809}
+else
+	NODE_HEALTH_PORT=${NODE_HEALTH_PORT:-}
+	NODE_METRICS_PORT=${NODE_METRICS_PORT:-}
+fi
 FIO_IMAGE=${FIO_IMAGE:-ubuntu:22.04}
 SIZE=${SIZE:-4G}
 RUNTIME=${RUNTIME:-30}
@@ -136,8 +145,16 @@ image: {repository: $IMG_REPO, tag: $IMG_TAG}
 pools: [{name: $POOL_NAME, path: $POOL_DIR}]
 storageClasses: [{name: $SC, pool: $POOL_NAME, ioBackend: "$IO_BACKEND", directIO: "$DIRECT_IO"}]
 controller: {nodeSelector: {$LABEL_KEY: "true"}}
-node: {hostNetwork: $HOST_NETWORK, nodeSelector: {$LABEL_KEY: "true"}}
+node:
+  hostNetwork: $HOST_NETWORK
+  nodeSelector: {$LABEL_KEY: "true"}
 EOF
+if [[ -n $NODE_HEALTH_PORT ]]; then
+	echo "  healthPort: $NODE_HEALTH_PORT" >>"$RESULTS/values.yaml"
+fi
+if [[ -n $NODE_METRICS_PORT ]]; then
+	echo "  metricsPort: $NODE_METRICS_PORT" >>"$RESULTS/values.yaml"
+fi
 if [[ -n $PULL_SECRET_SRC ]]; then
 	echo "imagePullSecrets: [{name: $PULL_SECRET}]" >>"$RESULTS/values.yaml"
 fi

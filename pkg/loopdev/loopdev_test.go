@@ -80,3 +80,16 @@ func TestValidateGPFSDirectIOMode(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLoopDevicePath(t *testing.T) {
+	for _, valid := range []string{"/dev/loop0", "/dev/loop1", "/dev/loop255"} {
+		if !IsLoopDevicePath(valid) {
+			t.Errorf("IsLoopDevicePath(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", "/dev/loop", "/dev/loop00", "/dev/loop01", "/dev/loop4294967296", "/dev/loop-1", "/dev/loop0p1"} {
+		if IsLoopDevicePath(invalid) {
+			t.Errorf("IsLoopDevicePath(%q) = true, want false", invalid)
+		}
+	}
+}

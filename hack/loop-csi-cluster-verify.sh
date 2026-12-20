@@ -25,7 +25,7 @@
 # needs that mount; use a pool path that is not on the node's local disk.
 #
 #   NODE_A=gn-1 NODE_B=gn-2 \
-#   IMAGE=ghcr.io/scclabs/loop-csi:v0.1.0 \
+#   IMAGE=ghcr.io/scclabs/loop-csi:0.2.0 \
 #   POOL_DIR=/mnt/vast/loop-csi-pool ./hack/loop-csi-cluster-verify.sh
 #
 # Env:
@@ -472,8 +472,7 @@ snapshotClasses:
   - name: $SC_NAME-snap
     strategy: auto
     allowLiveCopy: false
-  # For copies of mounted volumes (the test cannot freeze the filesystem, but
-  # it syncs and stops writing first).
+  # Copies of mounted volumes via automatic controller/node inbox FIFREEZE/FITHAW.
   - name: $SC_NAME-live
     strategy: auto
     allowLiveCopy: true

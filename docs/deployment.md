@@ -141,6 +141,8 @@ metrics:
 
 | 参数名 | 默认值 | 说明 |
 | :--- | :---: | :--- |
+| `name` | **必填** | `StorageClass` 名称 |
+| `pool` | 单池可省略 | 存储池名称（配置多个池时必填） |
 | `volumeBindingMode` | `Immediate` | Kubernetes StorageClass 绑定模式（`Immediate` 或 `WaitForFirstConsumer`） |
 | `mountOptions` | `[]` | 挂载选项列表（按 `fsType` 执行 `ValidateMountFlags` 严格白名单校验） |
 | `fsType` | `ext4` | `disk.img` 内部格式化文件系统：`ext4` 或 `xfs` |
@@ -190,13 +192,13 @@ metrics:
 | `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | 在线冻结持有超时、等待 `freeze.ack` 超时与节点信箱轮询周期 |
 | `copyBandwidthLimit` | `"0"` | 控制器 `--copy-bandwidth-limit` 拷贝限速（`"0"` 不限速） |
 | `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | 控制器周期孤儿 GC 间隔与过期阈值（仅扫描 `.staging/` 与旧版位置，由 `.gc.lock` 持有者执行） |
-| `orphanEphemeralGrace` | `1h` | 失联节点的 CSI 临时卷自动回收宽限期；负值禁用 |
+| `orphanEphemeralGrace` | `1h` | 失联节点的 CSI 临时卷自动回收宽限期；负 Go 时长（如 `"-1s"`）禁用 |
 | `imageTemplates` | `true` | 控制器 `--image-templates`：缓存预格式化模板（`<pool>/.templates/`）加速建卷 |
-| `legacyFreezeWindow` | `10m` | 节点启动后兼容轮询旧版按卷 `freeze.req` 的滚动升级过渡窗口；负值禁用 |
+| `legacyFreezeWindow` | `10m` | 节点启动后兼容轮询旧版按卷 `freeze.req` 的滚动升级过渡窗口；负 Go 时长（如 `"-1s"`）禁用 |
 | `maxVolumesPerNode` | `0` | 节点 `--max-volumes-per-node` 上限；`0` 表示不限制 |
 | `maxConcurrentTrims` | `2` | 节点 `--max-concurrent-trims` `FITRIM` 并发上限 |
 | `operationTimeout` / `healthPort` | `600s` / `9808` | CSI sidecar 操作超时与 `livenessprobe` `/healthz` 端口 |
-| `metrics.enabled` / `metrics.port` | `true` / `9809` | 开启时传入 `--metrics-addr=:<port>` 并创建 `<release>-{controller,node}-metrics` Service |
+| `metrics.enabled` / `metrics.port` | `true` / `9809` | 开启时传入 `--metrics-addr=:<port>` 并创建 `<fullname>-{controller,node}-metrics` Service |
 | `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | 创建 `monitoring.coreos.com/v1` `ServiceMonitor` |
 | `logLevel` | `info` | 日志级别：`debug`、`info`、`warn`、`error` |
 
@@ -245,11 +247,12 @@ kubectl -n loop-csi-system exec deploy/loop-csi-controller -c driver -- \
 
 ## 5. 控制器最小权限 RBAC 与安全边界
 
-控制器 `ClusterRole` 始终仅授予 sidecar 操作 PV、PVC、Event、StorageClass、CSINode、VolumeAttributesClass 与 VolumeSnapshot/Content 所需的最小权限，其余权限按开关条件授予：
+控制器 `ClusterRole` 始终仅授予 sidecar 操作 PV、PVC、Event、StorageClass、CSINode 与 VolumeSnapshot/Content 所需的最小权限，其余权限按开关条件授予：
 
 | 权限 | 作用域 | 授予条件 |
 | :--- | :---: | :--- |
 | `nodes` (`get/list/watch`) | ClusterRole | `enableTopology: true` 或 `storageCapacity: true` |
+| `volumeattributesclasses` (`get/list/watch`) | ClusterRole | `volumeAttributesClass.enabled: true` |
 | `csistoragecapacities` (`get/list/watch/create/update/patch/delete`) | Role（Release 命名空间） | `storageCapacity: true` |
 | `pods` (`get`)、`apps` `replicasets`/`deployments`/`statefulsets` (`get`) | Role（Release 命名空间） | `storageCapacity: true`（供 `--capacity-ownerref-level=2` 查询属主） |
 | `coordination.k8s.io` `leases`（sidecar 选主） | Role（Release 命名空间） | 始终授予 |

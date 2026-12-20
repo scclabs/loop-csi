@@ -21,6 +21,7 @@ package loopdev
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -239,6 +240,48 @@ func tuneLoopQueue(num int) {
 	}
 }
 
+func parseSysfsDev(raw string) (maj, minor uint32, ok bool) {
+	majStr, minStr, found := strings.Cut(strings.TrimSpace(raw), ":")
+	if !found {
+		return 0, 0, false
+	}
+	majV, err1 := strconv.ParseUint(majStr, 10, 32)
+	minV, err2 := strconv.ParseUint(minStr, 10, 32)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return uint32(majV), uint32(minV), true
+}
+
+func sysfsLoopRdev(sysBlockDir string, num int) (uint64, bool) {
+	b, err := os.ReadFile(filepath.Join(sysBlockDir, fmt.Sprintf("loop%d", num), "dev"))
+	if err != nil {
+		return 0, false
+	}
+	maj, minor, ok := parseSysfsDev(string(b))
+	if !ok || maj != loopMajor {
+		return 0, false
+	}
+	return unix.Mkdev(maj, minor), true
+}
+
+// expectedLoopRdev resolves the kernel major:minor of /dev/loop<num>, honoring
+// hosts configured with loop.max_part > 0 (where disk->first_minor = num << fls(max_part)).
+func expectedLoopRdev(sysBlockDir, maxPartPath string, num int) uint64 {
+	if rdev, ok := sysfsLoopRdev(sysBlockDir, num); ok {
+		return rdev
+	}
+	if b, err := os.ReadFile(maxPartPath); err == nil {
+		if mp, pErr := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 32); pErr == nil && mp > 0 {
+			shift := bits.Len(uint(mp))
+			if shift < 32 {
+				return unix.Mkdev(loopMajor, uint32(num)<<shift)
+			}
+		}
+	}
+	return unix.Mkdev(loopMajor, uint32(num))
+}
+
 // openLoop opens /dev/loopN, creating the node when the plugin's /dev view
 // lacks it (devtmpfs inside a container does not always follow the host).
 func openLoop(num int, readOnly bool) (*os.File, error) {
@@ -246,13 +289,14 @@ func openLoop(num int, readOnly bool) (*os.File, error) {
 		return nil, fmt.Errorf("invalid loop device number %d", num)
 	}
 	path := fmt.Sprintf("/dev/loop%d", num)
+	rdev := expectedLoopRdev("/sys/block", "/sys/module/loop/parameters/max_part", num)
 	flags := os.O_RDWR
 	if readOnly {
 		flags = os.O_RDONLY
 	}
 	f, err := os.OpenFile(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := unix.Mknod(path, unix.S_IFBLK|0o660, int(unix.Mkdev(loopMajor, uint32(num)))); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		if mkErr := unix.Mknod(path, unix.S_IFBLK|0o660, int(rdev)); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return nil, fmt.Errorf("mknod %s: %w", path, mkErr)
 		}
 		f, err = os.OpenFile(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
@@ -265,9 +309,9 @@ func openLoop(num int, readOnly bool) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("fstat %s: %w", path, err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != unix.Mkdev(loopMajor, uint32(num)) {
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != rdev {
 		_ = f.Close()
-		return nil, fmt.Errorf("%s is not loop block device %d:%d", path, loopMajor, num)
+		return nil, fmt.Errorf("%s is not loop block device %d:%d", path, unix.Major(rdev), unix.Minor(rdev))
 	}
 	return f, nil
 }
@@ -317,10 +361,20 @@ func setFileName(info *unix.LoopInfo64, name string) {
 }
 
 func openLoopDeviceRO(devPath string) (*os.File, error) {
-	if !IsLoopDevicePath(devPath) {
+	num, ok := parseLoopIndex(devPath)
+	if !ok {
 		return nil, fmt.Errorf("invalid loop device path %q", devPath)
 	}
 	f, err := os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		// If the kernel device still exists in sysfs after a container restart
+		// with a fresh /dev, recreate the node so Detach/SetCapacity/Find work.
+		if rdev, exists := sysfsLoopRdev("/sys/block", num); exists {
+			if mkErr := unix.Mknod(devPath, unix.S_IFBLK|0o660, int(rdev)); mkErr == nil || errors.Is(mkErr, os.ErrExist) {
+				f, err = os.OpenFile(devPath, os.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -44,13 +44,14 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 	helm template loop-csi charts/loop-csi \
 		--set pools[0].name=shared --set pools[0].path=/mnt/shared/loop-csi \
 		--set storageClasses[0].name=shared-loop --set storageClasses[0].pool=shared >/dev/null
-	helm template loop-csi charts/loop-csi \
+	@out=$$(helm template loop-csi charts/loop-csi \
 		--set pools[0].name=gpfs --set pools[0].path=/fs1/loop-csi \
 		--set controller.replicas=1 \
 		--set storageCapacity=false --set enableTopology=false \
 		--set volumeAttributesClass.enabled=true \
 		--set orphanCleanupInterval=0 --set orphanMinAge=0 \
 		--set copyBandwidthLimit=104857600 --set maxVolumesPerNode=1000000 \
+		--set maxEphemeralVolumeSize=1073741824 --set maxConcurrentTrims=1000000 \
 		--set node.hostNetwork=true --set node.healthPort=19808 --set node.metricsPort=19809 \
 		--set metrics.serviceMonitor.enabled=true \
 		--set sidecars.resources.csi-provisioner.limits.memory=256Mi \
@@ -63,8 +64,20 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		--set storageClasses[0].bpsLimit=104857600 \
 		--set storageClasses[1].name=gpfs-blk --set storageClasses[1].pool=gpfs \
 		--set storageClasses[1].volumeMode=block \
-		--set snapshotClasses[0].name=gpfs-snap --set snapshotClasses[0].allowLiveCopy=true \
-		| { ! grep -E 'e\+0[0-9]' ; }
+		--set snapshotClasses[0].name=gpfs-snap --set snapshotClasses[0].allowLiveCopy=true); \
+	test -n "$$out" && ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+'
+	@out=$$(printf '%s\n' \
+		'image: {tag: 0.2}' \
+		'pools: [{name: gpfs, path: /fs1/loop-csi}]' \
+		'copyBandwidthLimit: 104857600' \
+		'maxVolumesPerNode: 1000000' \
+		'maxEphemeralVolumeSize: 1073741824' \
+		'maxConcurrentTrims: 1000000' \
+		'node: {updateStrategy: {type: OnDelete}}' \
+		| helm template loop-csi charts/loop-csi -f -); \
+	test -n "$$out" \
+		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+|%!s\(' \
+		&& ! printf '%s\n' "$$out" | grep -q 'rollingUpdate:'
 
 .PHONY: test-e2e-linux
 test-e2e-linux: ## Run privileged Linux kernel loop E2E tests in Docker.

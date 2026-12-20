@@ -26,7 +26,7 @@
   * `e2fsprogs`：`mkfs.ext4`、`e2fsck`、`resize2fs`、`tune2fs`
   * `xfsprogs`：`mkfs.xfs`、`xfs_growfs`、`xfs_admin`
   * `cryptsetup-bin` / `dmsetup`：LUKS2 加密卷格式化/解锁与在线扩容
-* **特权内核 E2E 容器（[hack/loop-csi-e2e.sh](../hack/loop-csi-e2e.sh)）**：执行 `E2E|Linux` 测试前自动校验 `mkfs.ext4`、`debugfs`、`mkfs.xfs` 与 `cryptsetup` 可用性，并需要 `/dev/loop-control` 与支持 `O_DIRECT` + `FALLOC_FL_PUNCH_HOLE` 的底层文件系统。
+* **特权内核 E2E 容器（[hack/loop-csi-e2e.sh](../hack/loop-csi-e2e.sh)）**：执行 `E2E|Linux` 测试前自动校验 `mkfs.ext4`、`debugfs`、`mkfs.xfs`、`cryptsetup` 与 `dmsetup` 可用性，并需要 `/dev/loop-control` 与支持 `O_DIRECT` + `FALLOC_FL_PUNCH_HOLE` 的底层文件系统。
 * **Helm Chart 渲染矩阵**：`make helm-lint` 覆盖默认 HA（`controller.replicas=2`）、单副本（`controller.replicas=1`）、`node.hostNetwork`、`metrics.serviceMonitor.enabled=true`、`storageCapacity`/`enableTopology` 条件 RBAC、`snapshotClasses`、`sidecars.resources` 深度合并以及 `ioBackend`、`volumeBindingMode`、`mountOptions`、`fsType`、`volumeMode`、`encrypted`、`iopsLimit` 等 StorageClass 参数组合。
 
 ---

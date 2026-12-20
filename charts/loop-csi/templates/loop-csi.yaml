@@ -11,7 +11,7 @@
 {{- $leaseTTL := .Values.leaseTTL | default "45s" }}
 {{- $logLevel := .Values.logLevel | default "info" }}
 {{- $opTimeout := .Values.operationTimeout | default "600s" }}
-{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- $image := printf "%s:%s" .Values.image.repository (toString (default .Chart.AppVersion .Values.image.tag)) }}
 {{- if not .Values.pools }}
 {{- fail "pools must list at least one pool (name and path)" }}
 {{- end }}
@@ -69,9 +69,13 @@
 {{- if and (hasKey .Values "orphanEphemeralGrace") (ne (toString .Values.orphanEphemeralGrace) "") }}
 {{- $orphanEphemeralGrace = include "loop-csi.numOrStr" .Values.orphanEphemeralGrace }}
 {{- end }}
-{{- $maxConcurrentTrims := 2 }}
-{{- if hasKey .Values "maxConcurrentTrims" }}
-{{- $maxConcurrentTrims = .Values.maxConcurrentTrims }}
+{{- $maxEphemeralVolumeSize := "10Gi" }}
+{{- if and (hasKey .Values "maxEphemeralVolumeSize") (ne (toString .Values.maxEphemeralVolumeSize) "") }}
+{{- $maxEphemeralVolumeSize = include "loop-csi.numOrStr" .Values.maxEphemeralVolumeSize }}
+{{- end }}
+{{- $maxConcurrentTrims := "2" }}
+{{- if and (hasKey .Values "maxConcurrentTrims") (ne (toString .Values.maxConcurrentTrims) "") }}
+{{- $maxConcurrentTrims = include "loop-csi.numOrStr" .Values.maxConcurrentTrims }}
 {{- end }}
 {{- $metricsEnabled := false }}
 {{- $metricsPort := 9809 }}
@@ -519,7 +523,11 @@ spec:
       {{- include "loop-csi.selectorLabels" . | nindent 6 }}
   updateStrategy:
     {{- if .Values.node.updateStrategy }}
+    {{- if eq (toString .Values.node.updateStrategy.type) "OnDelete" }}
+    type: OnDelete
+    {{- else }}
     {{- toYaml .Values.node.updateStrategy | nindent 4 }}
+    {{- end }}
     {{- else }}
     type: RollingUpdate
     rollingUpdate:
@@ -561,7 +569,7 @@ spec:
             {{- end }}
             - --enable-topology={{ $enableTopology }}
             - --max-volumes-per-node={{ $maxVolumesPerNode }}
-            - --max-ephemeral-volume-size={{ .Values.maxEphemeralVolumeSize | default "10Gi" }}
+            - --max-ephemeral-volume-size={{ $maxEphemeralVolumeSize }}
             - --pool-reserve-percent={{ .Values.poolReservePercent | default 0 }}
             - --freeze-poll-interval={{ .Values.freezePollInterval | default "100ms" }}
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}

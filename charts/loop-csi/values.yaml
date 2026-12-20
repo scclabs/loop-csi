@@ -144,7 +144,8 @@ overprovisionRatio: 1.0
 orphanCleanupInterval: 1h
 orphanMinAge: 1h
 # CSI ephemeral volumes whose node is gone (no lock, stale volume and node
-# lease) for this long are deleted by the controller GC leader.
+# lease) for this long are deleted by the controller GC leader. A negative Go
+# duration (e.g. "-1s") disables orphan ephemeral cleanup.
 orphanEphemeralGrace: 1h
 
 # Format each distinct filesystem/size/mkfs-option combination once into
@@ -154,7 +155,8 @@ imageTemplates: true
 
 # After a node plugin starts it also polls the v0.x per-volume freeze.req
 # files for this long, so a not yet upgraded controller can still take live
-# snapshots during a rolling upgrade. Negative disables.
+# snapshots during a rolling upgrade. A negative Go duration (e.g. "-1s")
+# disables legacy polling.
 legacyFreezeWindow: 10m
 
 # Maximum concurrent FITRIM operations on a single node.
@@ -236,10 +238,8 @@ node:
   # Optional node-only overrides (default to top-level healthPort / metrics.port).
   healthPort: ""
   metricsPort: ""
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
+  # Defaults to RollingUpdate (maxUnavailable: 1) when empty.
+  updateStrategy: {}
   nodeSelector: {}
   tolerations:
     - operator: Exists

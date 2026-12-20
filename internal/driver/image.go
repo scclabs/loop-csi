@@ -557,27 +557,47 @@ const (
 // files.
 var errReflinkUnsupported = errors.New("reflink is not supported by this filesystem")
 
+type copyImageOptions struct {
+	lockSrc   bool
+	verifySrc func() error
+	postCopy  func(tmp string) error
+}
+
 // copyImageWithContext copies src to dst through a temporary file (in
 // staging when set) that is atomically renamed into place, respecting ctx
 // cancellation and rateLimitBytesPerSec bandwidth pacing (> 0).
 func copyImageWithContext(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64) (CopyMethod, error) {
-	return copyImageWithHook(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, nil)
+	return copyImageWithOptions(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, copyImageOptions{})
 }
 
-// copyImageWithHook copies src to dst like copyImageWithContext, invoking
-// postCopy on the closed temporary file before renaming it to dst. If postCopy
-// fails, dst is never created.
+// copyImageLocked copies src to dst like copyImageWithContext while holding a
+// shared OFD lock on src for the entire duration of the copy and invoking
+// verifySrc under that lock before transferring any bytes.
+func copyImageLocked(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, verifySrc func() error) (CopyMethod, error) {
+	return copyImageWithOptions(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, copyImageOptions{
+		lockSrc:   true,
+		verifySrc: verifySrc,
+	})
+}
+
+// copyImageWithHook copies src to dst like copyImageWithContext, syncing out
+// and invoking postCopy on the OFD-locked temporary file before renaming it
+// to dst. If postCopy fails, dst is never created.
 func copyImageWithHook(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
+	return copyImageWithOptions(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, copyImageOptions{postCopy: postCopy})
+}
+
+func copyImageWithOptions(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, opts copyImageOptions) (CopyMethod, error) {
 	if staging != "" {
-		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, postCopy)
+		method, err := copyImageIn(ctx, src, dst, staging, strategy, rateLimitBytesPerSec, opts)
 		if !errors.Is(err, syscall.EXDEV) {
 			return method, err
 		}
 	}
-	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec, postCopy)
+	return copyImageIn(ctx, src, dst, "", strategy, rateLimitBytesPerSec, opts)
 }
 
-func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, postCopy func(tmp string) error) (CopyMethod, error) {
+func copyImageIn(ctx context.Context, src, dst, staging string, strategy SnapshotStrategy, rateLimitBytesPerSec int64, opts copyImageOptions) (CopyMethod, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -589,6 +609,16 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
+	if opts.lockSrc {
+		if err := lockFile(in, false); err != nil {
+			return "", err
+		}
+		if opts.verifySrc != nil {
+			if err := opts.verifySrc(); err != nil {
+				return "", err
+			}
+		}
+	}
 	dstDir := filepath.Dir(dst)
 	if st, lErr := os.Lstat(dstDir); lErr == nil && st.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%s: %w", dstDir, ErrSymlink)
@@ -632,16 +662,19 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if postCopy != nil {
-		if err := postCopy(tmp); err != nil {
+	if err := out.Sync(); err != nil {
+		return "", err
+	}
+	if opts.postCopy != nil {
+		if err := opts.postCopy(tmp); err != nil {
 			return "", err
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-	}
-	if err := out.Sync(); err != nil {
-		return "", err
+		if err := out.Sync(); err != nil {
+			return "", err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

@@ -29,6 +29,7 @@ package nbddev
 
 import (
 	"errors"
+	"math"
 	"strconv"
 )
 
@@ -109,13 +110,16 @@ func ParseNBDIndex(devPath string) (int, bool) {
 		return 0, false
 	}
 	numStr := devPath[len(prefix):]
+	if len(numStr) > 1 && numStr[0] == '0' {
+		return 0, false
+	}
 	for i := range len(numStr) {
 		if numStr[i] < '0' || numStr[i] > '9' {
 			return 0, false
 		}
 	}
 	n, err := strconv.Atoi(numStr)
-	if err != nil || n < 0 {
+	if err != nil || n < 0 || n > math.MaxInt32 {
 		return 0, false
 	}
 	return n, true

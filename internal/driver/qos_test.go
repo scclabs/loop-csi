@@ -161,7 +161,7 @@ func TestFindPodCgroupDirAndApplyClear(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			gotDir, err := findPodCgroupDir(root, podUID)
+			gotDir, err := findPodCgroupDir(root, podUID, true)
 			if err != nil {
 				t.Fatalf("findPodCgroupDir = %v", err)
 			}
@@ -316,7 +316,7 @@ func TestPodCgroupCacheRevalidates(t *testing.T) {
 		t.Fatal(err)
 	}
 	var c podCgroupCache
-	got, err := c.find(root, uid)
+	got, err := c.find(root, uid, true)
 	if err != nil || got != podDir {
 		t.Fatalf("find = %q, %v", got, err)
 	}
@@ -328,7 +328,7 @@ func TestPodCgroupCacheRevalidates(t *testing.T) {
 	if err := os.MkdirAll(moved, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.find(root, uid); err != nil || got != moved {
+	if got, err := c.find(root, uid, true); err != nil || got != moved {
 		t.Fatalf("find after move = %q, %v; want %q", got, err, moved)
 	}
 }

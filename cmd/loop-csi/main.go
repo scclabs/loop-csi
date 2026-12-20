@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -342,14 +343,21 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 		}
 	}
 
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
 	metrics := driver.NewMetrics()
 	if cfg.metricsAddr != "" {
-		go func() {
-			mErr := driver.ServeMetrics(ctx, cfg.metricsAddr, metrics.Registry())
+		bgWG.Go(func() {
+			mErr := driver.ServeMetrics(bgCtx, cfg.metricsAddr, metrics.Registry())
 			if mErr != nil && !errors.Is(mErr, context.Canceled) {
 				log.Error(mErr, "Metrics server failed", "addr", cfg.metricsAddr)
 			}
-		}()
+		})
 	}
 
 	identity := &driver.IdentityServer{
@@ -378,7 +386,9 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 			AllowUnsharedPools:    cfg.allowLocal,
 		}
 		metrics.RegisterPoolCollector(ctrl.PoolMetricSamples)
-		go ctrl.StartGC(ctx)
+		bgWG.Go(func() {
+			ctrl.StartGC(bgCtx)
+		})
 		return driver.ServeWithOptions(ctx, cfg.endpoint, identity, ctrl, nil,
 			driver.ServeOptions{Metrics: metrics})
 	case "node":
@@ -427,7 +437,10 @@ func runNodeMode(
 	node.StateDir = cfg.stateDir
 	node.Host = host
 	node.Log = log.WithName("node")
-	if err := node.Start(ctx); err != nil {
+	// Keep node heartbeats and the lease agent alive across SIGTERM while
+	// ServeWithOptions drains in-flight RPCs in GracefulStop; defer node.Close()
+	// stops them cleanly once the gRPC server exits.
+	if err := node.Start(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("recover node state: %w", err)
 	}
 	defer node.Close()

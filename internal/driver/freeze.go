@@ -201,6 +201,7 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 	if timeout <= 0 {
 		timeout = DefaultFreezeTimeout
 	}
+	timeout = min(timeout, MaxFreezeTimeout)
 	wait := c.FreezeWait
 	if wait <= 0 {
 		wait = DefaultFreezeWait
@@ -600,6 +601,11 @@ func (n *NodeServer) applyFreezeRequest(v *nodeVolume, w *freezeWatcher, req *fr
 	}
 	if b, mErr := json.Marshal(ack); mErr == nil {
 		_ = writeFileAtomic(ackPath, b)
+		// Re-check after writing ack: forceThawTimeout may have thawed and
+		// unlinked ackPath concurrently between isFrozenID and writeFileAtomic.
+		if freezeErr == nil && !w.isFrozenID(req.ID) {
+			_ = os.Remove(ackPath)
+		}
 	}
 }
 
@@ -611,7 +617,6 @@ func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
 	w.stopped = true
 	activeID := w.id
 	activePath := w.activePath
-	inboxPath := w.inboxPath
 	if w.thawTimer != nil {
 		w.thawTimer.Stop()
 		w.thawTimer = nil
@@ -635,7 +640,7 @@ func (n *NodeServer) thawActive(v *nodeVolume, w *freezeWatcher) {
 		ackPath = freezeAckPath(filepath.Dir(v.Lease))
 	}
 	_ = os.Remove(ackPath)
-	if activePath != "" && activePath == inboxPath {
+	if activePath != "" {
 		_ = os.Remove(activePath)
 	}
 }

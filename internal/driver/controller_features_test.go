@@ -240,6 +240,13 @@ func TestGetCapacityAndTopology(t *testing.T) {
 		t.Fatalf("topology mismatch GetCapacity = %+v, %v; want 0", mismatch, err)
 	}
 
+	// Block capability on default filesystem StorageClass is rejected just like CreateVolume.
+	_, err = ctrl.GetCapacity(ctx, &csi.GetCapacityRequest{
+		Parameters:         map[string]string{ParamPool: ctrlTestPoolAlpha},
+		VolumeCapabilities: []*csi.VolumeCapability{newBlockCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)},
+	})
+	wantCode(t, err, codes.InvalidArgument, "block capability without volumeMode=block or allowBlockMode")
+
 	// Matching topology -> positive capacity scaled by reserve and overprovision ratio.
 	totalBytes, availBytes, err := statfsCapacity(p1.Path)
 	if err != nil {
@@ -247,7 +254,7 @@ func TestGetCapacityAndTopology(t *testing.T) {
 	}
 	wantAvail := int64(float64(max(availBytes-poolReserveBytes(totalBytes, 10), 0)) * 2.0)
 	matchResp, err := ctrl.GetCapacity(ctx, &csi.GetCapacityRequest{
-		Parameters: map[string]string{ParamPool: ctrlTestPoolAlpha},
+		Parameters: map[string]string{ParamPool: ctrlTestPoolAlpha, ParamVolumeMode: string(VolModeBlock)},
 		AccessibleTopology: &csi.Topology{
 			Segments: map[string]string{TopologyKey(ctrl.DriverName, ctrlTestPoolAlpha): testBoolTrue},
 		},

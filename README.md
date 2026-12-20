@@ -35,7 +35,7 @@ flowchart TB
     end
 
     subgraph Pool["现有共享并行文件系统存储池 (GPFS / VAST NFS / CephFS / Lustre)"]
-        IMG["256x256 分片目录 (volumes / snapshots / ephemeral / .templates)\ndisk.img (F_OFD_SETLK 锁) · disk.img.lease · volume.json · attrs.json\n.nodes/node.lease (每节点每池单一心跳) · .nodes/node/inbox/"]
+        IMG["256x256 分片目录 (volumes / snapshots / ephemeral) + .templates 模板缓存\ndisk.img (F_OFD_SETLK 锁) · disk.img.lease · volume.json · attrs.json\n.nodes/node.lease (每节点每池单一心跳) · .nodes/node/inbox/"]
     end
 
     POD1 & POD2 <==>|"bind-mount / 块设备直通 (业务 Pod 零特权)"| NODE
