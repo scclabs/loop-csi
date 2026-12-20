@@ -129,6 +129,9 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		&& printf '%s\n' "$$out" | grep -q 'name: loop-csi-pool-mounter-gpfs' \
 		&& printf '%s\n' "$$out" | grep -q 'name: loop-csi-pool-mounter-vast' \
 		&& printf '%s\n' "$$out" | grep -q -- '--pool-wait-timeout=30s' \
+		&& printf '%s\n' "$$out" | grep -q -- '--wait-pool=gpfs' \
+		&& printf '%s\n' "$$out" | grep -q -- '--wait-pool=vast' \
+		&& ! printf '%s\n' "$$out" | grep -q -- '--wait-pool=legacy' \
 		&& printf '%s\n' "$$out" | grep -q 'helm.sh/resource-policy: keep' \
 		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+|%!s\('
 

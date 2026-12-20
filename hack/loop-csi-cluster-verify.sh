@@ -25,7 +25,7 @@
 # needs that mount; use a pool path that is not on the node's local disk.
 #
 #   NODE_A=gn-1 NODE_B=gn-2 \
-#   IMAGE=ghcr.io/scclabs/loop-csi:0.3.0 \
+#   IMAGE=ghcr.io/scclabs/loop-csi:0.4.0 \
 #   POOL_DIR=/mnt/vast/loop-csi-pool ./hack/loop-csi-cluster-verify.sh
 #
 # Env:
@@ -49,6 +49,9 @@
 #   NODE_HEALTH_PORT optional node healthPort override (default: chart 9808)
 #   NODE_METRICS_PORT optional node metricsPort override (default: chart 9809)
 #   VERIFY_NBD       set 1 to run V15 multi-connection NBD backend verification
+#   VERIFY_V04       set 1 to run V16 v0.4.0 hardening/trash/coalesce/preallocate checks
+#   VERIFY_PVC_POOL_SC RWX StorageClass name (e.g. shared-gpfs) to also verify PVC-backed
+#                    pool-mounter anchor in V16 (requires VERIFY_V04=1)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -78,6 +81,9 @@ NODE_HEALTH_PORT=${NODE_HEALTH_PORT:-}
 NODE_METRICS_PORT=${NODE_METRICS_PORT:-}
 NODE_METRICS_PORT_EFF=${NODE_METRICS_PORT:-9809}
 VERIFY_NBD=${VERIFY_NBD:-0}
+VERIFY_V04=${VERIFY_V04:-0}
+VERIFY_PVC_POOL_SC=${VERIFY_PVC_POOL_SC:-}
+PVC_POOL_HOST_ROOT=/var/lib/loop-csi-verify-pools
 if [[ $TOLERATE_TAINTS == 1 ]]; then
 	POD_TOLERATIONS="[{operator: Exists}]"
 else
@@ -319,12 +325,27 @@ cleanup() {
 	section "cleanup"
 	kc delete pod -l '!app.kubernetes.io/name,app.kubernetes.io/component!=verify-shell' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	kc delete volumesnapshot --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
-	kc delete pvc --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	kc delete pvc -l 'app.kubernetes.io/component!=pool-storage' --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	# The driver has to outlive the snapshots and volumes: their finalizers are
 	# only released once DeleteSnapshot and DeleteVolume have run.
 	wait_for 120 "snapshots and PVCs to be deleted" bash -c "
-		[[ -z \$(kubectl -n $NS get volumesnapshot,pvc -o name 2>/dev/null) ]]" ||
+		[[ -z \$(kubectl -n $NS get volumesnapshot -o name 2>/dev/null) &&
+		   -z \$(kubectl -n $NS get pvc -l 'app.kubernetes.io/component!=pool-storage' -o name 2>/dev/null) ]]" ||
 		note "snapshots or PVCs still present; deleting the driver anyway"
+	# If the cluster runs voltrash, purge test TrashedVolumes and restore
+	# Delete reclaimPolicy on Released verify PVs so csi-provisioner calls
+	# DeleteVolume cleanly instead of holding them in Retain.
+	if kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+		kc delete trashedvolume --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+		kubectl get pv -o json 2>/dev/null |
+			python3 -c '
+import json, sys
+for pv in json.load(sys.stdin).get("items") or []:
+    sc = (pv.get("spec") or {}).get("storageClassName", "")
+    if (sc == sys.argv[1] or sc.startswith(sys.argv[1] + "-")) and (pv.get("spec") or {}).get("persistentVolumeReclaimPolicy") == "Retain":
+        print(pv["metadata"]["name"])
+' "$SC_NAME" | xargs -r -I{} kubectl patch pv {} -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+	fi
 	# DeleteVolume is refused while a volume is still published, so this also
 	# waits for kubelet to unpublish volumes of force-deleted pods.
 	wait_for 300 "PVs to be deleted" bash -c "
@@ -333,6 +354,32 @@ cleanup() {
 	kc delete daemonset,deployment,pdb,service -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	if kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
 		kc delete servicemonitor -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	fi
+	if kubectl get crd prometheusrules.monitoring.coreos.com >/dev/null 2>&1; then
+		kc delete prometheusrule -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	fi
+	if [[ -n $VERIFY_PVC_POOL_SC ]]; then
+		wait_for 90 "pool-mounter and controller pods to terminate" bash -c "
+			[[ -z \$(kubectl -n $NS get pod -l app.kubernetes.io/name=loop-csi -o name 2>/dev/null) ]]" || true
+		for n in "$NODE_A" "$NODE_B"; do
+			if on_node "$n" mountpoint -q "$PVC_POOL_HOST_ROOT/pvcpool" 2>/dev/null; then
+				on_node "$n" umount "$PVC_POOL_HOST_ROOT/pvcpool" >/dev/null 2>&1 ||
+					on_node "$n" umount -l "$PVC_POOL_HOST_ROOT/pvcpool" >/dev/null 2>&1 || true
+			fi
+			if on_node "$n" test -d "$PVC_POOL_HOST_ROOT" && ! on_node "$n" mountpoint -q "$PVC_POOL_HOST_ROOT" 2>/dev/null &&
+				! on_node "$n" mountpoint -q "$PVC_POOL_HOST_ROOT/pvcpool" 2>/dev/null; then
+				on_node "$n" rm -rf "$PVC_POOL_HOST_ROOT" >/dev/null 2>&1 || true
+			fi
+		done
+		POOL_STORAGE_PVS=$(kc get pvc -l app.kubernetes.io/component=pool-storage -o jsonpath='{range .items[*]}{.spec.volumeName}{"\n"}{end}' 2>/dev/null || true)
+		kc delete pvc -l app.kubernetes.io/component=pool-storage --ignore-not-found --wait=false >/dev/null 2>&1 || true
+		if [[ -n $POOL_STORAGE_PVS ]] && kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+			sleep 3
+			kc delete trashedvolume --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+			for pspv in $POOL_STORAGE_PVS; do
+				kubectl patch pv "$pspv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+			done
+		fi
 	fi
 	kc delete secret verify-luks-secret verify-nbd-luks-secret --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
@@ -343,6 +390,7 @@ cleanup() {
 		"$SC_NAME-xfs" "$SC_NAME-luks" "$SC_NAME-qos" \
 		"$SC_NAME-nbd" "$SC_NAME-nbd-block" "$SC_NAME-nbd-auto" "$SC_NAME-nbd-luks" \
 		"$SC_NAME-gpfs-loop-dio" \
+		"$SC_NAME-pvcpool" "$SC_NAME-nbd-sync" "$SC_NAME-nbd-off" "$SC_NAME-bad-barrier" \
 		--ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" "$SC_NAME-live" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete clusterrole,clusterrolebinding loop-verify-loop-csi-controller loop-verify-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
@@ -473,6 +521,17 @@ pools:
     path: $POOL_DIR
   - name: local
     path: $LOCAL_DIR
+EOF
+if [[ $VERIFY_V04 == 1 && -n $VERIFY_PVC_POOL_SC ]]; then
+	cat >>"$VERIFY_TMP/values.yaml" <<EOF
+  - name: pvcpool
+    pvc:
+      storageClassName: $VERIFY_PVC_POOL_SC
+      size: 10Gi
+      keepOnUninstall: false
+EOF
+fi
+cat >>"$VERIFY_TMP/values.yaml" <<EOF
 storageClasses:
   - name: $SC_NAME
     pool: $POOL_NAME
@@ -489,6 +548,55 @@ storageClasses:
     volumeMode: block
   - name: $SC_NAME-local
     pool: local
+EOF
+if [[ $VERIFY_V04 == 1 && -n $VERIFY_PVC_POOL_SC ]]; then
+	if [[ $VERIFY_NBD == 1 ]]; then
+		cat >>"$VERIFY_TMP/values.yaml" <<EOF
+  - name: $SC_NAME-pvcpool
+    pool: pvcpool
+    ioBackend: nbd
+    directIO: required
+    trimOnUnmount: true
+EOF
+	else
+		cat >>"$VERIFY_TMP/values.yaml" <<EOF
+  - name: $SC_NAME-pvcpool
+    pool: pvcpool
+    directIO: "$DIRECT_IO"
+    trimOnUnmount: true
+EOF
+	fi
+fi
+if [[ $VERIFY_V04 == 1 ]]; then
+	HAS_PR_CRD=0
+	kubectl get crd prometheusrules.monitoring.coreos.com >/dev/null 2>&1 && HAS_PR_CRD=1
+	NBD_REQ_NL=false
+	[[ $NODE_HOST_NETWORK == true ]] && NBD_REQ_NL=true
+	cat >>"$VERIFY_TMP/values.yaml" <<EOF
+trashRetention: 24h
+selfFence: true
+nbd:
+  requestTimeout: 120s
+  coalesceMemoryLimit: 128Mi
+  requireNetlink: $NBD_REQ_NL
+EOF
+	if [[ $HAS_PR_CRD == 1 ]]; then
+		cat >>"$VERIFY_TMP/values.yaml" <<EOF
+metrics:
+  enabled: true
+  prometheusRule:
+    enabled: true
+EOF
+	fi
+	if [[ -n $VERIFY_PVC_POOL_SC ]]; then
+		cat >>"$VERIFY_TMP/values.yaml" <<EOF
+poolMounter:
+  hostRoot: $PVC_POOL_HOST_ROOT
+  healthPort: 19810
+EOF
+	fi
+fi
+cat >>"$VERIFY_TMP/values.yaml" <<EOF
 snapshotClasses:
   - name: $SC_NAME-snap
     strategy: auto
@@ -1734,7 +1842,7 @@ EOF
 			note "V15 skipping NBD zero-downtime Netlink reconnect check because NODE_HOST_NETWORK!=true"
 		fi
 		V15_DU_BEFORE=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
-		kc exec verify-v15-fs-a -- sh -c 'rm -rf /data/scratch /data/io && sync' >/dev/null
+		kc exec verify-v15-fs-a -- sh -c 'rm -rf /data/scratch /data/io && sync' >/dev/null 2>&1 || true
 		kc delete pod verify-v15-fs-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
 		wait_for 120 "V15 NBD FS unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V15_FS_VOL" || true
 		V15_DU_AFTER=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
@@ -1884,6 +1992,334 @@ EOF
 		del_pod verify-v15-gpfs-dio-a
 		kc delete pvc verify-v15-gpfs-dio --wait=true --ignore-not-found >/dev/null 2>&1 || true
 	fi
+fi
+
+if [[ $VERIFY_V04 == 1 ]]; then
+	section "V16 v0.4.0 hardening, durability, trash restore, and PVC pool-mounter"
+
+	# V16a: PVC-backed pool-mounter anchor (when VERIFY_PVC_POOL_SC is configured)
+	if [[ -n $VERIFY_PVC_POOL_SC ]]; then
+		PM_DS="loop-verify-loop-csi-pool-mounter-pvcpool"
+		if wait_for 180 "pool-mounter DaemonSet ready" bash -c "
+			[[ \$(kubectl -n $NS get ds $PM_DS -o jsonpath='{.status.numberReady}' 2>/dev/null) == 2 ]]"; then
+			pass "V16a PVC-backed pool-mounter DaemonSet $PM_DS ready on both nodes"
+		else
+			fail "V16a pool-mounter DaemonSet $PM_DS did not reach 2/2 Ready"
+		fi
+		PVC_TOPO_KEY="$DRIVER/pool-pvcpool"
+		pvc_topo_ok=1
+		for n in "$NODE_A" "$NODE_B"; do
+			if ! kubectl get csinode "$n" -o json | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+drv, topo = sys.argv[1], sys.argv[2]
+for d in (doc.get("spec") or {}).get("drivers") or []:
+    if d.get("name") == drv and topo in (d.get("topologyKeys") or []):
+        sys.exit(0)
+sys.exit(1)
+' "$DRIVER" "$PVC_TOPO_KEY"; then
+				pvc_topo_ok=0
+			fi
+		done
+		if [[ $pvc_topo_ok == 1 ]]; then
+			pass "V16a CSINode advertises topology key $PVC_TOPO_KEY on both nodes"
+		else
+			fail "V16a CSINode missing topology key $PVC_TOPO_KEY"
+		fi
+		pvc verify-v16-pvcpool "$SC_NAME-pvcpool" 1Gi
+		if wait_for 120 "V16a PVC-pool PVC bound" pvc_bound verify-v16-pvcpool; then
+			V16_PVC_VOL=$(kc get pvc verify-v16-pvcpool -o jsonpath='{.spec.volumeName}')
+			run_pod verify-v16-pvcpool-a "$NODE_A" verify-v16-pvcpool
+			if wait_for 180 "V16a PVC-pool pod on $NODE_A" pod_running_on verify-v16-pvcpool-a "$NODE_A"; then
+				kc exec verify-v16-pvcpool-a -- bash -c '
+					set -e
+					mkdir -p /data/anchor
+					dd if=/dev/urandom of=/data/anchor/seed.bin bs=1M count=8 status=none
+					echo anchor-ok > /data/anchor/marker.txt
+					sync
+				'
+				V16_PVC_SHA=$(pod_sha verify-v16-pvcpool-a /data/anchor)
+				kc exec verify-v16-pvcpool-a -- sh -c '
+					(
+						mkdir -p /data/io
+						for i in $(seq 1 20); do
+							dd if=/dev/urandom of="/data/io/w$i.bin" bs=1M count=1 status=none || { echo "FAIL:$i" > /tmp/pm_io.status; exit 1; }
+							sync || { echo "FAIL:sync-$i" > /tmp/pm_io.status; exit 1; }
+							sleep 0.5
+						done
+						echo OK > /tmp/pm_io.status
+					) </dev/null >/dev/null 2>&1 &
+				'
+				sleep 2
+				kc delete pod -l app.kubernetes.io/component=pool-mounter --field-selector "spec.nodeName=$NODE_A" --wait=true >/dev/null
+				wait_for 120 "pool-mounter recovered on $NODE_A" bash -c "
+					[[ \$(kubectl -n $NS get pod -l app.kubernetes.io/component=pool-mounter --field-selector spec.nodeName=$NODE_A \
+						-o jsonpath='{.items[0].status.containerStatuses[0].ready}' 2>/dev/null) == true ]]" || true
+				if wait_for 120 "V16a continuous I/O finished" bash -c "kubectl -n $NS exec verify-v16-pvcpool-a -- test -f /tmp/pm_io.status" &&
+					[[ $(kc exec verify-v16-pvcpool-a -- cat /tmp/pm_io.status 2>/dev/null || true) == OK ]] &&
+					[[ $(pod_sha verify-v16-pvcpool-a /data/anchor) == "$V16_PVC_SHA" ]]; then
+					pass "V16a PVC-backed pool-mounter deletion preserved active I/O (20/20) and data intact"
+				else
+					fail "V16a PVC-backed pool-mounter deletion disrupted active I/O (status=$(kc exec verify-v16-pvcpool-a -- cat /tmp/pm_io.status 2>/dev/null || echo missing))"
+				fi
+				kc delete pod verify-v16-pvcpool-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+				wait_for 120 "V16a PVC-pool volume unpublished on $NODE_A" bash -c "
+					! kubectl -n $NS exec $(shell_pod "$NODE_A") -- nsenter -t 1 -m -- test -e /var/lib/kubelet/plugins/$DRIVER/state/pvcpool_${V16_PVC_VOL}.json" || true
+				run_pod verify-v16-pvcpool-b "$NODE_B" verify-v16-pvcpool
+				if wait_for 180 "V16a PVC-pool takeover on $NODE_B" pod_running_on verify-v16-pvcpool-b "$NODE_B" &&
+					[[ $(pod_sha verify-v16-pvcpool-b /data/anchor) == "$V16_PVC_SHA" ]]; then
+					pass "V16a PVC-backed pool volume cross-node takeover to $NODE_B preserved data"
+				else
+					fail "V16a PVC-backed pool volume cross-node takeover failed"
+				fi
+				kc delete pod verify-v16-pvcpool-b --wait=true --ignore-not-found >/dev/null 2>&1 || true
+			else
+				fail "V16a PVC-pool pod did not start on $NODE_A"
+			fi
+		else
+			fail "V16a PVC-pool PVC did not bind"
+		fi
+		kc delete pvc verify-v16-pvcpool --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	fi
+
+	# V16b: NBD writeCoalesce=sync + preallocate=true and writeCoalesce=off
+	if [[ $VERIFY_NBD == 1 ]]; then
+		cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd-sync}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, ioBackend: nbd, directIO: required, writeCoalesce: sync, preallocate: "true", fsType: ext4}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd-off}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, ioBackend: nbd, directIO: required, writeCoalesce: "off", fsType: ext4}
+EOF
+		pvc verify-v16-sync "$SC_NAME-nbd-sync" 1Gi
+		wait_for 120 "V16b sync/prealloc PVC bound" pvc_bound verify-v16-sync
+		V16_SYNC_VOL=$(kc get pvc verify-v16-sync -o jsonpath='{.spec.volumeName}')
+		V16_SYNC_IMG="$(vol_dir "$V16_SYNC_VOL")/disk.img"
+		V16_PREALLOC_1G=$(pool_du "$NODE_A" "$V16_SYNC_IMG" || echo 0)
+		if ((V16_PREALLOC_1G >= 996147200)); then
+			pass "V16b preallocate=true allocated $V16_PREALLOC_1G bytes on 1Gi create"
+		else
+			fail "V16b preallocate=true allocated only $V16_PREALLOC_1G bytes (expected >= 950 MiB)"
+		fi
+		run_pod verify-v16-sync-a "$NODE_A" verify-v16-sync
+		if wait_for 180 "V16b sync/prealloc pod on $NODE_A" pod_running_on verify-v16-sync-a "$NODE_A"; then
+			kc exec verify-v16-sync-a -- bash -c 'set -e; mkdir -p /data/sync; dd if=/dev/urandom of=/data/sync/blob.bin bs=1M count=32 status=none; sync'
+			V16_SYNC_SHA=$(pod_sha verify-v16-sync-a /data/sync)
+			kc patch pvc verify-v16-sync -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+			if wait_for 300 "V16b sync/prealloc expanded" df_mb_at_least verify-v16-sync-a 1800 &&
+				[[ $(pod_sha verify-v16-sync-a /data/sync) == "$V16_SYNC_SHA" ]]; then
+				V16_PREALLOC_2G=$(pool_du "$NODE_A" "$V16_SYNC_IMG" || echo 0)
+				if ((V16_PREALLOC_2G >= 1992294400)); then
+					pass "V16b writeCoalesce=sync + preallocate=true expanded 1Gi -> 2Gi ($V16_PREALLOC_2G bytes) with intact data"
+				else
+					fail "V16b preallocate=true expand allocated only $V16_PREALLOC_2G bytes (expected >= 1900 MiB)"
+				fi
+			else
+				fail "V16b writeCoalesce=sync online expand or data verification failed"
+			fi
+		else
+			fail "V16b sync/prealloc pod did not start"
+		fi
+		kc delete pod verify-v16-sync-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		kc delete pvc verify-v16-sync --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+		pvc verify-v16-off "$SC_NAME-nbd-off" 1Gi
+		wait_for 120 "V16b writeCoalesce=off PVC bound" pvc_bound verify-v16-off
+		run_pod verify-v16-off-a "$NODE_A" verify-v16-off
+		if wait_for 180 "V16b writeCoalesce=off pod on $NODE_A" pod_running_on verify-v16-off-a "$NODE_A"; then
+			kc exec verify-v16-off-a -- bash -c 'set -e; mkdir -p /data/off; dd if=/dev/urandom of=/data/off/blob.bin bs=1M count=16 status=none; sync'
+			V16_OFF_SHA=$(pod_sha verify-v16-off-a /data/off)
+			if [[ -n $V16_OFF_SHA ]]; then
+				pass "V16b NBD writeCoalesce=off mounted and verified writes ($V16_OFF_SHA)"
+			else
+				fail "V16b NBD writeCoalesce=off digest empty"
+			fi
+		else
+			fail "V16b writeCoalesce=off pod did not start"
+		fi
+		kc delete pod verify-v16-off-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		kc delete pvc verify-v16-off --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	fi
+
+	# V16c: SINGLE_NODE_MULTI_WRITER, ReadWriteOncePod, and raw-block fail-closed live snapshot
+	pvc verify-v16-multi "$SC_NAME" 1Gi
+	wait_for 120 "V16c multi-writer PVC bound" pvc_bound verify-v16-multi
+	run_pod verify-v16-m1 "$NODE_A" verify-v16-multi
+	run_pod verify-v16-m2 "$NODE_A" verify-v16-multi
+	if wait_for 180 "V16c pod m1 on $NODE_A" pod_running_on verify-v16-m1 "$NODE_A" &&
+		wait_for 180 "V16c pod m2 on $NODE_A" pod_running_on verify-v16-m2 "$NODE_A" &&
+		kc exec verify-v16-m1 -- sh -c 'echo from-m1 > /data/m.txt && sync' &&
+		[[ $(kc exec verify-v16-m2 -- cat /data/m.txt 2>/dev/null || true) == from-m1 ]]; then
+		pass "V16c SINGLE_NODE_MULTI_WRITER allowed two pods on $NODE_A to share one RWO PVC"
+	else
+		fail "V16c SINGLE_NODE_MULTI_WRITER same-node sharing failed"
+	fi
+	kc delete pod verify-v16-m1 verify-v16-m2 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete pvc verify-v16-multi --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+	cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: verify-v16-rwop}
+spec:
+  storageClassName: $SC_NAME
+  accessModes: [ReadWriteOncePod]
+  resources: {requests: {storage: 1Gi}}
+EOF
+	wait_for 120 "V16c RWOP PVC bound" pvc_bound verify-v16-rwop
+	run_pod verify-v16-rwop-pod "$NODE_A" verify-v16-rwop
+	if wait_for 180 "V16c RWOP pod on $NODE_A" pod_running_on verify-v16-rwop-pod "$NODE_A" &&
+		kc exec verify-v16-rwop-pod -- sh -c 'echo rwop-ok > /data/rwop.txt && sync' >/dev/null 2>&1; then
+		pass "V16c ReadWriteOncePod PVC bound, mounted, and wrote on $NODE_A"
+	else
+		fail "V16c ReadWriteOncePod mount/write failed"
+	fi
+	kc delete pod verify-v16-rwop-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete pvc verify-v16-rwop --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+	cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: verify-v16-blk-fc}
+spec:
+  storageClassName: $SC_NAME-block
+  volumeMode: Block
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+	wait_for 120 "V16c raw block PVC bound" pvc_bound verify-v16-blk-fc
+	run_block_pod verify-v16-blk-fc-pod "$NODE_A" verify-v16-blk-fc
+	if wait_for 180 "V16c raw block pod on $NODE_A" pod_running_on verify-v16-blk-fc-pod "$NODE_A"; then
+		cat <<EOF | kc apply -f - >/dev/null
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: verify-v16-blk-snap}
+spec:
+  volumeSnapshotClassName: $SC_NAME-live
+  source: {persistentVolumeClaimName: verify-v16-blk-fc}
+EOF
+		sleep 25
+		v16_blk_ready=$(kc get volumesnapshot verify-v16-blk-snap -o jsonpath='{.status.readyToUse}' 2>/dev/null || true)
+		v16_blk_err=$(kc get volumesnapshot verify-v16-blk-snap -o jsonpath='{.status.error.message}' 2>/dev/null || true)
+		v16_blk_vsc=$(kc get volumesnapshot verify-v16-blk-snap -o jsonpath='{.status.boundVolumeSnapshotContentName}' 2>/dev/null || true)
+		[[ -n $v16_blk_vsc ]] && v16_blk_err="$v16_blk_err $(kubectl get volumesnapshotcontent "$v16_blk_vsc" -o jsonpath='{.status.error.message}' 2>/dev/null || true)"
+		if [[ $v16_blk_ready != true ]] && grep -Eqi 'allowUnfrozenLiveCopy|block|freeze|FailedPrecondition' <<<"$v16_blk_err"; then
+			pass "V16c live snapshot on mounted raw block volume failed closed without allowUnfrozenLiveCopy"
+		else
+			fail "V16c raw block live snapshot did not fail closed (ready='$v16_blk_ready' err='$v16_blk_err')"
+		fi
+		kc delete volumesnapshot verify-v16-blk-snap --wait=false --ignore-not-found >/dev/null 2>&1 || true
+	else
+		fail "V16c raw block pod did not start"
+	fi
+	kc delete pod verify-v16-blk-fc-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete pvc verify-v16-blk-fc --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+	# V16d: Soft-delete .trash retention, zombie lease stripping, and inspect --restore-trash
+	pvc verify-v16-trash "$SC_NAME" 1Gi
+	wait_for 120 "V16d trash PVC bound" pvc_bound verify-v16-trash
+	V16_TRASH_VOL=$(kc get pvc verify-v16-trash -o jsonpath='{.spec.volumeName}')
+	run_pod verify-v16-trash-pod "$NODE_A" verify-v16-trash
+	if wait_for 180 "V16d trash pod on $NODE_A" pod_running_on verify-v16-trash-pod "$NODE_A"; then
+		kc exec verify-v16-trash-pod -- sh -c 'echo trash-marker-v04 > /data/marker.txt && sync'
+		kc delete pod verify-v16-trash-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		wait_for 120 "V16d volume unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V16_TRASH_VOL" || true
+		kc delete pvc verify-v16-trash --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		# If cluster-level voltrash intercepted the PVC deletion by flipping
+		# reclaimPolicy to Retain, clear the TrashedVolume and restore Delete
+		# policy so Kubernetes actually invokes CSI DeleteVolume.
+		if kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+			sleep 3
+			kc get trashedvolume -o json 2>/dev/null | python3 -c '
+import json, sys
+for tv in json.load(sys.stdin).get("items") or []:
+    if (tv.get("spec") or {}).get("claimName") == "verify-v16-trash":
+        print(tv["metadata"]["name"])
+' | xargs -r kubectl -n "$NS" delete trashedvolume --ignore-not-found >/dev/null 2>&1 || true
+			kubectl patch pv "$V16_TRASH_VOL" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+		fi
+		wait_for 120 "V16d PV deleted into .trash" bash -c "! kubectl get pv $V16_TRASH_VOL >/dev/null 2>&1" || true
+		TRASH_ENTRY=$(on_node "$NODE_A" ls "$POOL_DIR/.trash" 2>/dev/null | grep -- "-${V16_TRASH_VOL}-" | head -1 || true)
+		if [[ -n $TRASH_ENTRY ]] &&
+			on_node "$NODE_A" test -f "$POOL_DIR/.trash/$TRASH_ENTRY/disk.img" &&
+			! on_node "$NODE_A" test -e "$POOL_DIR/.trash/$TRASH_ENTRY/disk.img.lease"; then
+			pass "V16d DeleteVolume moved $V16_TRASH_VOL to .trash/$TRASH_ENTRY with zombie lease stripped"
+			CTRL_POD=$(kc get pod -l app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.name}')
+			if kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --json --pool "$POOL_NAME=$POOL_DIR" | python3 -c '
+import json, sys
+reports = json.loads(sys.stdin.read())
+pool, entry, vol = sys.argv[1], sys.argv[2], sys.argv[3]
+p = {r["pool"]: r for r in reports}.get(pool)
+assert p and any(t.get("entryName") == entry and t.get("volumeName") == vol for t in (p.get("trash") or [])), p
+' "$POOL_NAME" "$TRASH_ENTRY" "$V16_TRASH_VOL"; then
+				pass "V16d loop-csi inspect --json reported trash entry $TRASH_ENTRY"
+			else
+				fail "V16d loop-csi inspect --json missed trash entry $TRASH_ENTRY"
+			fi
+			if kc exec -c driver "$CTRL_POD" -- /loop-csi inspect --restore-trash "$POOL_NAME/$TRASH_ENTRY" --pool "$POOL_NAME=$POOL_DIR" >/dev/null 2>&1 &&
+				on_node "$NODE_A" test -f "$(vol_dir "$V16_TRASH_VOL")/disk.img" &&
+				! on_node "$NODE_A" test -e "$(vol_dir "$V16_TRASH_VOL")/disk.img.lease" &&
+				! on_node "$NODE_A" test -e "$POOL_DIR/.trash/$TRASH_ENTRY" &&
+				[[ $(kc exec -c driver "$CTRL_POD" -- debugfs -R "cat /marker.txt" "$(vol_dir "$V16_TRASH_VOL")/disk.img" 2>/dev/null || true) == trash-marker-v04 ]]; then
+				pass "V16d loop-csi inspect --restore-trash restored $V16_TRASH_VOL with data intact and no stale lease"
+				on_node "$NODE_A" rm -rf "$(vol_dir "$V16_TRASH_VOL")" >/dev/null 2>&1 || true
+			else
+				fail "V16d loop-csi inspect --restore-trash failed for $TRASH_ENTRY"
+			fi
+		else
+			fail "V16d expected .trash entry for $V16_TRASH_VOL without disk.img.lease (found='$TRASH_ENTRY')"
+		fi
+	else
+		fail "V16d trash pod did not start"
+		kc delete pvc verify-v16-trash --wait=false --ignore-not-found >/dev/null 2>&1 || true
+	fi
+
+	# V16e: Observability hardening (PrometheusRule + pre-initialized fsck/abnormal metrics)
+	if kubectl get crd prometheusrules.monitoring.coreos.com >/dev/null 2>&1; then
+		PR_YAML=$(kc get prometheusrule loop-verify-loop-csi -o yaml 2>/dev/null || true)
+		if grep -q 'LoopCSINodeSelfFenced' <<<"$PR_YAML" &&
+			grep -q 'LoopCSINodeFSShutdown' <<<"$PR_YAML" &&
+			grep -q 'loop_csi_pool_usable == 1' <<<"$PR_YAML"; then
+			pass "V16e PrometheusRule rendered with self-fence, fs-shutdown, and usable-gated pool alerts"
+		else
+			fail "V16e PrometheusRule missing expected v0.4.0 alert expressions"
+		fi
+	fi
+	NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
+	V16_NODE_METRICS=$(scrape_metrics_path "pods/$NODE_A_POD" "pod/$NODE_A_POD" "$NODE_METRICS_PORT_EFF")
+	if grep -q '^loop_csi_fsck_runs_total{result="failed"}' <<<"$V16_NODE_METRICS" &&
+		grep -q '^loop_csi_fsck_runs_total{result="repaired"}' <<<"$V16_NODE_METRICS"; then
+		pass "V16e node /metrics pre-initializes loop_csi_fsck_runs_total labels on startup"
+	else
+		fail "V16e node /metrics missing pre-initialized loop_csi_fsck_runs_total labels"
+	fi
+
+	# V16f: Unsafe ext4 mount options (barrier=0) rejected
+	cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-bad-barrier}
+provisioner: $DRIVER
+mountOptions: [barrier=0]
+parameters: {pool: $POOL_NAME, directIO: "$DIRECT_IO"}
+EOF
+	pvc verify-v16-bad-barrier "$SC_NAME-bad-barrier" 1Gi
+	sleep 15
+	barrier_ev=$(kc get events --field-selector involvedObject.name=verify-v16-bad-barrier -o jsonpath='{range .items[*]}{.message}{"\n"}{end}')
+	if ! pvc_bound verify-v16-bad-barrier && grep -Eqi 'not allowed|mount flag|InvalidArgument' <<<"$barrier_ev"; then
+		pass "V16f unsafe ext4 mount option barrier=0 rejected"
+	else
+		fail "V16f unsafe ext4 mount option barrier=0 was not rejected: $(tail -1 <<<"$barrier_ev")"
+	fi
+	kc delete pvc verify-v16-bad-barrier --wait=false --ignore-not-found >/dev/null 2>&1 || true
 fi
 
 restarts_after=$(kc get pod -l app.kubernetes.io/name=loop-csi -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
