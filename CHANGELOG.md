@@ -4,6 +4,47 @@ All notable changes to `loop-csi` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- **Kubernetes RWX PVC-backed storage pools & `pool-mounter` anchor (`pools[].pvc`, `loop-csi pool-mounter`)** ([#15](https://github.com/scclabs/loop-csi/pull/15), [#19](https://github.com/scclabs/loop-csi/pull/19)):
+  - Supports deploying `loop-csi` over any existing kernel shared-filesystem CSI StorageClass (IBM Storage Scale / GPFS, VAST NFS, CephFS, Lustre) without host `/etc/fstab` configuration.
+  - Runs a lightweight per-pool anchor DaemonSet (`<fullname>-pool-mounter-<pool>`) that validates shared-FS magic, bind-mounts (`MS_BIND` + `MS_PRIVATE`) the backing RWX PVC onto `<poolMounter.hostRoot>/<pool>`, preserves host mounts across `SIGTERM`/`SIGKILL` and upgrades, and self-heals external unmounts via `/healthz`/`/readyz` watch loops.
+  - Added `--pool-wait-timeout` and `--wait-pool` so cold-starting nodes wait only for configured PVC-backed pools before initial CSI topology registration, while skipping wait on restarts with active recovered volumes (`ActiveVolumeCount() > 0`).
+  - Added `keepOnUninstall: true` (`helm.sh/resource-policy: keep`), `existingClaim` reuse, mixed `path`/`pvc` pools, and `poolMounter.image.tag` pinning.
+- **Zero-downtime NBD durability, write-coalescer modes & preallocation (`pkg/nbddev`, `internal/driver`, `charts/loop-csi`)** ([#16](https://github.com/scclabs/loop-csi/pull/16), [#18](https://github.com/scclabs/loop-csi/pull/18)):
+  - Added StorageClass parameter `writeCoalesce` (`auto` | `sync` | `off`), including zero-unpersisted-ACK group-commit (`sync`) and strict direct pass-through (`off`), plus node-wide dirty memory budget `--nbd-coalesce-memory-limit` (`nbd.coalesceMemoryLimit`, default `128Mi`).
+  - Added StorageClass parameter `preallocate` (`true` | `false`) to preallocate full `disk.img` blocks via `fallocate` on create and online expand with capacity-accounting integration.
+  - Added `--nbd-dead-conn-timeout` (auto-derived `min(60s, 2/3 * leaseTTL)`), `--nbd-request-timeout` (raised default to `120s`), and `--nbd-require-netlink` (`nbd.requireNetlink`, with Helm guard requiring `node.hostNetwork: true`).
+  - Added transparent `ESTALE` backing-file reopen (`fdRef` + `ReopenBacking`), transient write retries (`EINTR`/`EAGAIN`/`ESTALE`), `failedBlks` stale-read protection, graceful `SHUT_RD` half-close drain, and concurrent `Manager.Close()`.
+- **Active self-fencing, soft-delete `.trash` recovery & Prometheus alerting** ([#16](https://github.com/scclabs/loop-csi/pull/16), [#18](https://github.com/scclabs/loop-csi/pull/18)):
+  - Added `--self-fence` (`selfFence: true` default) with per-pool isolated renewal/inbox workers and a monotonic local watchdog that actively fences local RW volumes (`FenceNBD` / `MS_REMOUNT|MS_RDONLY` + `BLKROSET`) before `leaseTTL` (raised default `90s`) expires, evaluated against shared-FS server mtime (`poolServerNow`) to eliminate NTP skew.
+  - Added `--trash-retention` (`trashRetention`) soft-delete into `<pool>/.trash/`, controller GC expiration purging (even when `--orphan-cleanup-interval=0`), and `loop-csi inspect --restore-trash <pool>/<entry>` CLI restoration with automatic zombie lease stripping.
+  - Added `PrometheusRule` Helm template (`metrics.prometheusRule.enabled`, covering `LoopCSINodeSelfFenced`, `LoopCSINodeFSShutdown`, `LoopCSINodeAbnormalVolumes`, `LoopCSINodeLeaseAgeHigh`, `LoopCSILeaseRenewalFailing`, `LoopCSIPoolUnusable`, `LoopCSIPoolLowSpace` gated on `loop_csi_pool_usable == 1`, and `LoopCSIFsckFailed`) and XFS forced-shutdown detection (`CheckFSHealth`).
+- **Comprehensive Linux kernel, NBD wire-protocol & multi-node cluster E2E suites** ([#17](https://github.com/scclabs/loop-csi/pull/17), [#19](https://github.com/scclabs/loop-csi/pull/19)):
+  - Added `pkg/nbddev/nbddev_wire_e2e_linux_test.go` and `internal/driver/e2e_suite_hardening_{positive,faults}_linux_test.go` covering real `AF_UNIX` NBD wire protocol, `preallocate`, `.trash` restore & GC, compiled `pool-mounter` & cold-start/restart recovery, LUKS2 `.fs.initialized` guard, self-fencing, cross-controller locks, and `SIGKILL` recovery.
+  - Extended `hack/loop-csi-cluster-verify.sh` with `V16` (`VERIFY_V04=1`, `VERIFY_PVC_POOL_SC`) covering PVC `pool-mounter`, `writeCoalesce=sync|off`, `preallocate=true`, `SINGLE_NODE_MULTI_WRITER`, `ReadWriteOncePod`, fail-closed raw block live snapshots, `.trash` restore, `PrometheusRule`, and `barrier=0` rejection.
+
+### Changed & Hardened
+
+- **Data-plane, node recovery & LUKS2 safety** ([#16](https://github.com/scclabs/loop-csi/pull/16), [#18](https://github.com/scclabs/loop-csi/pull/18), [#19](https://github.com/scclabs/loop-csi/pull/19)):
+  - Snapshot-based write-coalescer `flushAll` (prevents livelock under continuous writers), `asyncAcked`-gated error latching, omitted size attributes on NBD reconnect (avoids `blk_mq_freeze_queue` deadlock), serialized reserved vs. non-reserved NBD attach, and forced disconnect on fenced sessions during `Close()`.
+  - Added LUKS2 `.fs.initialized` marker refusing destructive re-`mkfs` (`codes.DataLoss`), passphrase verification on republish, fail-closed corrupt `volume.json` and bidirectional Block/FS mismatch checks, persisted `SelfFenced` state across restarts, and `SINGLE_NODE_MULTI_WRITER` capability advertisement on both controller and node servers.
+  - Moved `WaitForPools` after `node.Start()` and skipped waiting whenever active volumes are recovered on restart, preventing degraded secondary pools from stalling NBD reconnects or triggering false self-fencing during rolling upgrades ([#19](https://github.com/scclabs/loop-csi/pull/19)).
+  - Wired `NodeServer.Healthy()` into CSI `Probe()`, prioritized concurrent NBD recovery first in `NodeServer.Start()`, and skipped waiting on in-flight periodic `FITRIM` during `NodeServer.Close()`.
+- **Controller durability, concurrency & Helm chart edge cases** ([#16](https://github.com/scclabs/loop-csi/pull/16), [#18](https://github.com/scclabs/loop-csi/pull/18)):
+  - Added parent-directory `syncDir` after atomic renames, `.meta.lock` & snapshot `F_RDLCK`/`F_WRLCK` locks, `.create.lock` checks in `DeleteVolume`/`DeleteSnapshot`, fail-closed live copy & raw-block protection (`allowUnfrozenLiveCopy` opt-in), and removal of unsafe ext4 mount flags (`barrier=0`, `nobarrier`, `data=writeback`).
+  - Added gRPC panic recovery in `logInterceptor`, pre-initialized `loop_csi_fsck_runs_total` labels on startup, timestamped `.deleting-<unixSec>-...` tombstones, `EINTR` copy retries, and Helm YAML boolean normalization (`writeCoalesce: off`, stringified booleans, empty `poolReservePercent`, `tolerations` inheritance, `leaseAgeThresholdSeconds`).
+  - Bumped `charts/loop-csi/Chart.yaml` `version` and `appVersion` to `0.4.0` and refreshed `README.md` and `docs/` with GPFS / VAST / Ceph RBD / `pool-mounter` benchmark comparisons ([#15](https://github.com/scclabs/loop-csi/pull/15), [#16](https://github.com/scclabs/loop-csi/pull/16), [#18](https://github.com/scclabs/loop-csi/pull/18), [#19](https://github.com/scclabs/loop-csi/pull/19)).
+
+### Artifacts
+
+- **Container image** (`linux/amd64`, `linux/arm64`): `ghcr.io/scclabs/loop-csi:0.4.0`
+- **Helm OCI chart**: `oci://ghcr.io/scclabs/charts/loop-csi` (`--version 0.4.0`)
+
+---
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
@@ -68,6 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial standalone release of `loop-csi` with host-side `FIFREEZE`/`FITHAW` live snapshot coordination ([#1](https://github.com/scclabs/loop-csi/pull/1), [#2](https://github.com/scclabs/loop-csi/pull/2)).
 
+[0.4.0]: https://github.com/scclabs/loop-csi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/scclabs/loop-csi/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/scclabs/loop-csi/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/scclabs/loop-csi/compare/v0.2.0...v0.2.1
