@@ -88,18 +88,23 @@ const (
 	reasonRemountRO       = "remount_ro"
 	reasonLeaseExpired    = "lease_expired"
 	reasonNBDDisconnected = "nbd_disconnected"
+	reasonSelfFenced      = "self_fenced"
+	reasonFSShutdown      = "fs_shutdown"
 
 	stateSubdir  = "state"
 	logKeyPod    = "podUID"
 	logKeyDevice = "device"
 
 	defaultMaxConcurrentTrims = 2
+	recoverWorkers            = 16
 )
 
-// Default lease timing.
+// Default lease timing. DefaultLeaseTTL (90s) intentionally exceeds NBD's
+// DefaultDeadConnTimeoutSeconds (60s) so a node plugin restart within the NBD
+// reconnect window never leaves a paused NBD volume exposed to lease expiry.
 const (
 	DefaultLeaseInterval = 10 * time.Second
-	DefaultLeaseTTL      = 45 * time.Second
+	DefaultLeaseTTL      = 90 * time.Second
 )
 
 // ext4 mount options of every read-write mount. errors=remount-ro turns a
@@ -123,16 +128,17 @@ var xfsReadOnlyMountOptions = []string{"ro", "norecovery", "nouuid", optNoatime}
 // persisted so a restarted plugin can unpublish, expand and heartbeat
 // volumes it mounted earlier.
 type nodeVolume struct {
-	VolumeID  string    `json:"volumeID"`
-	Mode      string    `json:"mode"`
-	FSType    FSType    `json:"fsType,omitempty"`
-	Image     string    `json:"image"`
-	Lease     string    `json:"lease"`
-	Device    string    `json:"device,omitempty"`
-	Backend   IOBackend `json:"backend,omitempty"`
-	CryptName string    `json:"cryptName,omitempty"`
-	Mount     string    `json:"mount,omitempty"`
-	Targets   []string  `json:"targets"`
+	VolumeID      string              `json:"volumeID"`
+	Mode          string              `json:"mode"`
+	FSType        FSType              `json:"fsType,omitempty"`
+	Image         string              `json:"image"`
+	Lease         string              `json:"lease"`
+	Device        string              `json:"device,omitempty"`
+	Backend       IOBackend           `json:"backend,omitempty"`
+	WriteCoalesce nbddev.CoalesceMode `json:"writeCoalesce,omitempty"`
+	CryptName     string              `json:"cryptName,omitempty"`
+	Mount         string              `json:"mount,omitempty"`
+	Targets       []string            `json:"targets"`
 	// TargetOpts records how each target was published so a repeated
 	// NodePublishVolume can be checked for compatibility (CSI ALREADY_EXISTS).
 	// State files written before it existed have no entries; those targets
@@ -165,6 +171,7 @@ type nodeVolume struct {
 	lastAttrsRaw       []byte
 	heartbeat          atomic.Pointer[heartbeat]
 	nbdReconnectFailed bool
+	selfFenced         atomic.Bool
 	// attrsDirty is set by the node agent when the controller announced an
 	// attrs.json change through the inbox.
 	attrsDirty atomic.Bool
@@ -201,8 +208,12 @@ func (o targetOpts) equal(p targetOpts) bool {
 type heartbeat struct {
 	cancel context.CancelFunc
 	done   chan struct{}
-	// renewed is the time of the last successful renewal in Unix nanoseconds.
+	// renewed is the time of the last successful renewal in Unix nanoseconds
+	// (used when a test injects NodeServer.Now).
 	renewed atomic.Int64
+	// renewedMono is monotonic nanoseconds since NodeServer.startedAt at the
+	// last successful renewal (immune to NTP wall-clock jumps in production).
+	renewedMono atomic.Int64
 	// kick wakes the goroutine for an inbox request (freeze, attrs change).
 	kick chan struct{}
 }
@@ -264,8 +275,17 @@ type NodeServer struct {
 	// v0.x per-volume freeze.req files (DefaultLegacyFreezeWindow if zero,
 	// never if negative).
 	LegacyFreezeWindow time.Duration
-	Log                logr.Logger
-	Now                func() time.Time
+	// NBD tuning and zero-downtime invariants.
+	NBDDeadConnTimeout     time.Duration
+	NBDRequestTimeout      time.Duration
+	NBDCoalesceMemoryLimit int64
+	NBDRequireNetlink      bool
+	// SelfFence actively fences local RW volumes (blocking NBD mutations or
+	// remounting loop filesystems read-only) before LeaseTTL expires when a
+	// pool fails sustained lease renewal, preventing split-brain overwrites.
+	SelfFence bool
+	Log       logr.Logger
+	Now       func() time.Time
 	// AllowUnsharedPools skips the check that pools are on a shared
 	// filesystem (tests and single-node clusters only).
 	AllowUnsharedPools bool
@@ -274,6 +294,8 @@ type NodeServer struct {
 	readDevUUID func(string) ([uuidLen]byte, FSType, error)
 	readDevSz   func(string) (int64, error)
 	bootID      string
+	startedAt   time.Time
+	stopping    atomic.Bool
 	stopCtx     context.Context
 	stopCancel  context.CancelFunc
 	trimSem     chan struct{}
@@ -285,6 +307,8 @@ type NodeServer struct {
 	agentKick         chan struct{}
 	agentDirty        atomic.Bool
 	agentDone         chan struct{}
+	agentLastBeat     atomic.Int64
+	recoverRetryWG    sync.WaitGroup
 }
 
 func (n *NodeServer) now() time.Time {
@@ -292,6 +316,88 @@ func (n *NodeServer) now() time.Time {
 		return n.Now()
 	}
 	return time.Now()
+}
+
+func (n *NodeServer) monoNow() int64 {
+	if n.startedAt.IsZero() {
+		return 0
+	}
+	return int64(time.Since(n.startedAt))
+}
+
+func (n *NodeServer) heartbeatAge(hb *heartbeat) time.Duration {
+	if hb == nil {
+		return 0
+	}
+	if n.Now != nil || n.startedAt.IsZero() {
+		return hb.age(n.now())
+	}
+	return time.Duration(n.monoNow() - hb.renewedMono.Load())
+}
+
+func (n *NodeServer) nbdDeadConnTimeout() time.Duration {
+	if n.NBDDeadConnTimeout > 0 {
+		return n.NBDDeadConnTimeout
+	}
+	def := time.Duration(nbddev.DefaultDeadConnTimeoutSeconds) * time.Second
+	if ttl := n.leaseTTL(); ttl > 0 {
+		if capped := max(ttl*2/3, time.Second); capped < def {
+			return capped
+		}
+	}
+	return def
+}
+
+func (n *NodeServer) nbdRequestTimeout() time.Duration {
+	if n.NBDRequestTimeout > 0 {
+		return n.NBDRequestTimeout
+	}
+	return time.Duration(nbddev.DefaultRequestTimeoutSeconds) * time.Second
+}
+
+func (n *NodeServer) selfFenceThreshold() time.Duration {
+	ttl := n.leaseTTL()
+	interval := n.LeaseInterval
+	if interval <= 0 {
+		interval = DefaultLeaseInterval
+	}
+	margin := min(interval, ttl/4)
+	if margin <= 0 {
+		margin = time.Second
+	}
+	return max(ttl-margin, time.Second)
+}
+
+// Healthy checks that node-local prerequisites, the background node agent, and
+// (when NBD volumes are active) the NBD backend are healthy.
+func (n *NodeServer) Healthy() error {
+	if n.agentDone != nil && !n.startedAt.IsZero() {
+		interval := n.LeaseInterval
+		if interval <= 0 {
+			interval = DefaultLeaseInterval
+		}
+		maxStale := max(4*interval, time.Minute)
+		if age := time.Duration(n.monoNow() - n.agentLastBeat.Load()); age > maxStale {
+			return fmt.Errorf("node lease agent has not ticked for %s", age.Round(time.Second))
+		}
+	}
+	hasNBD := false
+	n.mu.RLock()
+	for _, v := range n.vols {
+		if v.Backend == IOBackendNBD {
+			hasNBD = true
+			break
+		}
+	}
+	n.mu.RUnlock()
+	if hasNBD {
+		if nh, ok := n.nbdHost(); ok {
+			if err := nh.NBDAvailable(); err != nil {
+				return fmt.Errorf("NBD backend unavailable with active NBD volumes: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 func (n *NodeServer) stateFile(id VolumeID) string {
@@ -335,9 +441,19 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	n.startedAt = time.Now()
+	n.stopping.Store(false)
 	n.stopCtx, n.stopCancel = context.WithCancel(ctx)
 	n.bootID = readBootID()
 	n.vols = map[VolumeID]*nodeVolume{}
+	if nh, ok := n.nbdHost(); ok {
+		switch {
+		case n.NBDCoalesceMemoryLimit > 0:
+			nh.SetNBDCoalesceMemoryLimit(n.NBDCoalesceMemoryLimit)
+		case n.NBDCoalesceMemoryLimit < 0:
+			nh.SetNBDCoalesceMemoryLimit(0)
+		}
+	}
 	switch w := n.LegacyFreezeWindow; {
 	case w == 0:
 		n.legacyFreezeUntil = time.Now().Add(DefaultLegacyFreezeWindow)
@@ -361,22 +477,66 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		if err := n.recover(ctx, f); err != nil {
-			n.Log.Error(err, "Failed to recover volume state", "stateFile", f)
-		}
-	}
+	n.recoverAll(ctx, files)
+	n.agentLastBeat.Store(n.monoNow())
 	n.agentDone = make(chan struct{})
 	go n.runAgent(n.stopCtx, n.agentConfig(), n.agentDone)
 	return nil
 }
 
-// Close stops background heartbeat and freeze-watcher goroutines cleanly
-// without removing on-disk leases or unmounting published volumes.
+// recoverAll restores persisted volume states concurrently, prioritizing NBD
+// volumes first so paused kernel NBD devices reconnect well within
+// DeadConnTimeout even when other volumes or pools are slow.
+func (n *NodeServer) recoverAll(ctx context.Context, files []string) {
+	if len(files) == 0 {
+		return
+	}
+	var nbdFiles, otherFiles []string
+	for _, f := range files {
+		if b, err := readFileNoFollow(f); err == nil && bytes.Contains(b, []byte(`"backend":"nbd"`)) {
+			nbdFiles = append(nbdFiles, f)
+		} else {
+			otherFiles = append(otherFiles, f)
+		}
+	}
+	ordered := append(nbdFiles, otherFiles...)
+	workers := min(len(ordered), recoverWorkers)
+	if workers <= 1 {
+		for _, f := range ordered {
+			if err := n.recover(ctx, f); err != nil {
+				n.Log.Error(err, "Failed to recover volume state", "stateFile", f)
+			}
+		}
+		return
+	}
+	ch := make(chan string, len(ordered))
+	for _, f := range ordered {
+		ch <- f
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for f := range ch {
+				if err := n.recover(ctx, f); err != nil {
+					n.Log.Error(err, "Failed to recover volume state", "stateFile", f)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Close stops background heartbeat, reconnect-retry, and agent goroutines
+// cleanly without removing on-disk leases or unmounting published volumes.
+// In-flight periodic FITRIM ioctls are NOT waited on during process exit so
+// CloseNBD can flush dirty NBD stripes promptly before kubelet SIGKILL.
 func (n *NodeServer) Close() {
+	n.stopping.Store(true)
 	if n.stopCancel != nil {
 		n.stopCancel()
 	}
+	n.recoverRetryWG.Wait()
 	n.mu.RLock()
 	hbs := make([]*heartbeat, 0, len(n.vols))
 	for _, v := range n.vols {
@@ -417,7 +577,7 @@ func (n *NodeServer) recover(ctx context.Context, file string) error {
 		v.Targets = nil
 	}
 
-	dropped, err := n.recoverModeState(ctx, &v, live, file, log)
+	dropped, retryNBD, err := n.recoverModeState(ctx, &v, live, file, log)
 	if err != nil {
 		if dropped {
 			// Preserve failed teardown state in memory so subsequent
@@ -453,11 +613,13 @@ func (n *NodeServer) recover(ctx context.Context, file string) error {
 	}
 	if rw && !v.nbdReconnectFailed {
 		n.startHeartbeat(&v)
+	} else if retryNBD {
+		n.startNBDReconnectRetry(id, &v, rw, log)
 	}
 	return nil
 }
 
-func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live []string, file string, log logr.Logger) (bool, error) {
+func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live []string, file string, log logr.Logger) (dropped, retryNBD bool, err error) {
 	switch v.Mode {
 	case ModeReadWrite, ModeReadOnlyMount:
 		if v.FSType == "" {
@@ -465,10 +627,10 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 		}
 		st, mErr := n.Host.MountState(v.Mount)
 		if mErr != nil {
-			return false, mErr
+			return false, false, mErr
 		}
 		if !st.Mounted {
-			return true, n.recoverDroppedFS(ctx, v, live, file, log)
+			return true, false, n.recoverDroppedFS(ctx, v, live, file, log)
 		}
 		if v.Backend == IOBackendNBD && v.Device != "" {
 			// Always reconnect a mounted NBD device even when len(live) == 0
@@ -476,6 +638,7 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 			// blocking until the kernel dead-connection timeout fires.
 			if rErr := n.reconnectNBDOnRecover(v, log); rErr != nil {
 				v.nbdReconnectFailed = true
+				retryNBD = len(live) > 0 && !isPermanentNBDReconnectErr(rErr)
 			}
 		}
 		if v.Mode == ModeReadWrite {
@@ -504,15 +667,16 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 			if v.Backend == IOBackendNBD && v.Device != "" {
 				if rErr := n.reconnectNBDOnRecover(v, log); rErr != nil {
 					v.nbdReconnectFailed = true
+					retryNBD = !isPermanentNBDReconnectErr(rErr)
 				}
 			} else {
 				n.recoverBlockDevice(v, log)
 			}
 		}
 	default:
-		return false, fmt.Errorf("unknown mode %q", v.Mode)
+		return false, false, fmt.Errorf("unknown mode %q", v.Mode)
 	}
-	return false, nil
+	return false, retryNBD, nil
 }
 
 func (n *NodeServer) recoverDroppedFS(ctx context.Context, v *nodeVolume, live []string, file string, log logr.Logger) error {
@@ -739,6 +903,103 @@ func (n *NodeServer) resolveEffectiveBackend(img string, requested IOBackend) (I
 	}
 }
 
+func (n *NodeServer) buildNBDOptions(nh NBDHost, v *nodeVolume, readOnly, directIO bool, coalesce nbddev.CoalesceMode) nbddev.Options {
+	deadSec := uint64(max(n.nbdDeadConnTimeout()/time.Second, 1))
+	reqSec := uint64(max(n.nbdRequestTimeout()/time.Second, 1))
+	return nbddev.Options{
+		DirectIO:               directIO,
+		ReadOnly:               readOnly,
+		BackendID:              v.VolumeID,
+		DeadConnTimeoutSeconds: deadSec,
+		RequestTimeoutSeconds:  reqSec,
+		RequireNetlink:         n.NBDRequireNetlink,
+		CoalesceMode:           coalesce,
+		ReopenBacking: func() (*os.File, error) {
+			if v.selfFenced.Load() {
+				return nil, unix.EROFS
+			}
+			if root := n.poolRootOf(v.Image); root != "" {
+				if err := ensurePoolPathSafe(root, v.Image); err != nil {
+					return nil, err
+				}
+			}
+			if !v.Ephemeral && !readOnly && v.Lease != "" {
+				if vid, idErr := recoveredVolumeID(v); idErr == nil {
+					if err := n.checkLease(vid, v.Lease); err != nil {
+						return nil, err
+					}
+				}
+			}
+			f, err := nh.OpenNBDBacking(v.Image, readOnly, directIO)
+			if err != nil {
+				return nil, err
+			}
+			if err := lockFile(f, !readOnly); err != nil {
+				_ = f.Close()
+				return nil, err
+			}
+			return f, nil
+		},
+	}
+}
+
+func isPermanentNBDReconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSymlink) || errors.Is(err, nbddev.ErrNetlinkRequired) ||
+		status.Code(err) == codes.FailedPrecondition {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "backend identifier does not match") ||
+		strings.Contains(msg, "invalid NBD device path") ||
+		strings.Contains(msg, "requires NBD netlink")
+}
+
+func (n *NodeServer) startNBDReconnectRetry(id VolumeID, v *nodeVolume, rw bool, log logr.Logger) {
+	baseCtx := n.stopCtx
+	if baseCtx == nil {
+		return
+	}
+	deadline := time.Now().Add(n.nbdDeadConnTimeout())
+	n.recoverRetryWG.Go(func() {
+		backoff := 250 * time.Millisecond
+		for time.Now().Before(deadline) {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-baseCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			tok := n.volLock.lockVol(id)
+			cur := n.get(id)
+			if cur != v || cur.TearingDown || cur.selfFenced.Load() {
+				n.volLock.unlock(tok)
+				return
+			}
+			rErr := n.reconnectNBDOnRecover(v, log)
+			if rErr == nil {
+				v.mu.Lock()
+				v.nbdReconnectFailed = false
+				v.mu.Unlock()
+				if rw && v.heartbeat.Load() == nil {
+					n.startHeartbeat(v)
+				}
+				n.volLock.unlock(tok)
+				log.Info("Reconnected NBD device on background retry", logKeyDevice, v.Device)
+				return
+			}
+			n.volLock.unlock(tok)
+			if isPermanentNBDReconnectErr(rErr) {
+				return
+			}
+			backoff = min(backoff*2, 2*time.Second)
+		}
+	})
+}
+
 func (n *NodeServer) reconnectNBDOnRecover(v *nodeVolume, log logr.Logger) error {
 	nh, ok := n.nbdHost()
 	if !ok {
@@ -770,11 +1031,7 @@ func (n *NodeServer) reconnectNBDOnRecover(v *nodeVolume, log logr.Logger) error
 		log.Error(err, "Failed to re-acquire OFD lock for NBD reconnect", logKeyDevice, v.Device)
 		return err
 	}
-	if _, err := nh.ReconnectNBD(v.Device, f, nbddev.Options{
-		DirectIO:  v.DirectIO,
-		ReadOnly:  v.ReadOnly,
-		BackendID: v.VolumeID,
-	}); err != nil {
+	if _, err := nh.ReconnectNBD(v.Device, f, n.buildNBDOptions(nh, v, v.ReadOnly, v.DirectIO, v.WriteCoalesce)); err != nil {
 		log.Error(err, "Failed to reconnect paused NBD device on recovery", logKeyDevice, v.Device)
 		return err
 	}
@@ -1013,8 +1270,13 @@ func checkRepublish(v *nodeVolume, rawID, target, mode string, readOnly, isBlock
 		}
 	}
 	nbdFailed := v.nbdReconnectFailed
+	fenced := v.selfFenced.Load()
 	cryptOpen := v.CryptName != ""
 	v.mu.Unlock()
+	if fenced {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s was self-fenced after lease renewal failure; restart the workload to recover", rawID)
+	}
 	if nbdFailed {
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s NBD device failed to reconnect after restart; restart the workload to recover", rawID)
@@ -1665,6 +1927,8 @@ func imageError(id VolumeID, err error) error {
 	case errors.Is(err, loopdev.ErrDirectIOUnavailable):
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s: %v; set the StorageClass parameter directIO=preferred to accept buffered I/O", id, err)
+	case errors.Is(err, nbddev.ErrNetlinkRequired):
+		return status.Errorf(codes.FailedPrecondition, "volume %s: %v", id, err)
 	}
 	return volumeInternalError(id, err)
 }
@@ -1772,7 +2036,7 @@ func (n *NodeServer) checkLease(id VolumeID, path string) error {
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
-	if lease != nil && lease.Node != n.NodeID && leaseAlive(n.poolRootOf(path), lease, n.now(), n.leaseTTL()) {
+	if lease != nil && lease.Node != n.NodeID && leaseAliveWithClock(n.poolRootOf(path), lease, n.now(), n.leaseTTL(), nil, n.Now == nil) {
 		n.Metrics.IncLockConflict(metricRoleNode)
 		return status.Errorf(codes.FailedPrecondition,
 			"volume %s has a live read-write lease from node %s (heartbeat %s) although its lock is free; the shared filesystem lock may be ineffective",
@@ -1881,11 +2145,7 @@ func (n *NodeServer) attachBlockBackend(id VolumeID, v *nodeVolume, f *os.File, 
 			return nil, nil, status.Error(codes.FailedPrecondition, "ioBackend=nbd is not supported by this host")
 		}
 		wantDIO := params.DirectIO != loopdev.DirectIOOff
-		dev, aErr := nh.AttachNBD(f, nbddev.Options{
-			DirectIO:  wantDIO,
-			ReadOnly:  readOnly,
-			BackendID: v.VolumeID,
-		})
+		dev, aErr := nh.AttachNBD(f, n.buildNBDOptions(nh, v, readOnly, wantDIO, params.WriteCoalesce))
 		if aErr != nil {
 			return nil, nil, imageError(id, aErr)
 		}
@@ -1930,6 +2190,7 @@ func (n *NodeServer) publishFSMount(ctx context.Context, spec publishSpec, readO
 		VolumeID:      spec.rawID,
 		Mode:          mode,
 		Backend:       backend,
+		WriteCoalesce: spec.params.WriteCoalesce,
 		FSType:        effFS,
 		Image:         spec.img,
 		Lease:         spec.lp,
@@ -2213,6 +2474,7 @@ func (n *NodeServer) openEncryptedFS(ctx context.Context, spec publishSpec, v *n
 	}
 
 	effFS := spec.effFS
+	fsInitMarker := filepath.Join(filepath.Dir(spec.img), FSInitMarkerName)
 	var sb Superblock
 	var sbErr error
 	if formatted {
@@ -2224,6 +2486,19 @@ func (n *NodeServer) openEncryptedFS(ctx context.Context, spec publishSpec, v *n
 		sb, sbErr = n.readDevSuperblock(mapperDev)
 	}
 	if errors.Is(sbErr, errUnrecognizedFS) && !readOnly {
+		// Refuse destructive automatic mkfs if this encrypted volume was
+		// already formatted/mounted before (guards against superblock
+		// corruption silently wiping production data).
+		if !formatted {
+			if _, statErr := os.Lstat(fsInitMarker); statErr == nil {
+				closeCrypt()
+				return "", Superblock{}, "", nil, status.Errorf(codes.DataLoss,
+					"volume %s encrypted filesystem superblock is unreadable on an already-initialized volume; refusing destructive reformat", spec.id)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				closeCrypt()
+				return "", Superblock{}, "", nil, status.Errorf(codes.Internal, "check encrypted fs init marker: %v", statErr)
+			}
+		}
 		err = formatImage(ctx, n.runner(), mapperDev, effFS, CreateImageOptions{
 			FSType:            effFS,
 			MMP:               spec.params.MMP,
@@ -2235,6 +2510,20 @@ func (n *NodeServer) openEncryptedFS(ctx context.Context, spec publishSpec, v *n
 			return "", Superblock{}, "", nil, status.Errorf(codes.Internal, "format encrypted %s: %v", effFS, err)
 		}
 		sb, sbErr = n.readDevSuperblock(mapperDev)
+		if sbErr == nil {
+			if mErr := writeFileAtomic(fsInitMarker, nil); mErr != nil {
+				closeCrypt()
+				return "", Superblock{}, "", nil, status.Errorf(codes.Internal, "persist encrypted fs init marker: %v", mErr)
+			}
+		}
+	} else if sbErr == nil && !readOnly {
+		// Retroactively protect pre-existing encrypted volumes once their
+		// superblock has been verified readable.
+		if _, statErr := os.Lstat(fsInitMarker); errors.Is(statErr, os.ErrNotExist) {
+			if mErr := writeFileAtomic(fsInitMarker, nil); mErr != nil {
+				n.Log.V(1).Info("Could not write encrypted fs init marker", "volumeID", v.VolumeID, "err", mErr.Error())
+			}
+		}
 	}
 	if sbErr != nil {
 		closeCrypt()
@@ -2313,6 +2602,7 @@ func (n *NodeServer) publishBlock(ctx context.Context, spec publishSpec) (*nodeV
 		VolumeID:      spec.rawID,
 		Mode:          ModeBlock,
 		Backend:       backend,
+		WriteCoalesce: spec.params.WriteCoalesce,
 		Image:         spec.img,
 		Lease:         spec.lp,
 		ReadOnly:      spec.readOnly,
@@ -2687,6 +2977,7 @@ func (n *NodeServer) startHeartbeat(v *nodeVolume) {
 	hb := &heartbeat{cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
 	startNow := n.now()
 	hb.renewed.Store(startNow.UnixNano())
+	hb.renewedMono.Store(n.monoNow())
 	v.heartbeat.Store(hb)
 	go n.runHeartbeat(ctx, v, hb, startNow)
 	n.kickAgent()
@@ -2778,7 +3069,13 @@ func (n *NodeServer) runHeartbeat(ctx context.Context, v *nodeVolume, hb *heartb
 	var trimWg sync.WaitGroup
 	var trimActive atomic.Bool
 	defer func() {
-		trimWg.Wait()
+		// Wait for in-flight periodic FITRIM during volume teardown (unpublish)
+		// so unmount never races with FITRIM, but do NOT block process shutdown
+		// (node.Close) on an uncancellable FITRIM ioctl—otherwise kubelet
+		// SIGKILL can fire before CloseNBD flushes dirty NBD coalescer stripes.
+		if !n.stopping.Load() {
+			trimWg.Wait()
+		}
 		close(hb.done)
 	}()
 
@@ -2904,6 +3201,7 @@ func (n *NodeServer) renewPerVolumeLeaseIfNeeded(v *nodeVolume, hb *heartbeat) {
 		return
 	}
 	hb.renewed.Store(now.UnixNano())
+	hb.renewedMono.Store(n.monoNow())
 }
 
 func (n *NodeServer) launchPeriodicTrim(v *nodeVolume, trimActive *atomic.Bool, trimWg *sync.WaitGroup) bool {
@@ -3642,9 +3940,6 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 	if !ms.Mounted {
 		return nil, status.Errorf(codes.NotFound, "%s is not mounted", path)
 	}
-	ok := &csi.VolumeCondition{Abnormal: false, Message: metricResultOK}
-	nbdFailedCond := &csi.VolumeCondition{Abnormal: true, Message: "NBD device failed to reconnect after node plugin restart; restart the workload to recover"}
-	leaseTTL := n.leaseTTL()
 	if v != nil && (v.Mode == ModeRaw || v.Mode == ModeBlock) {
 		// A raw or block target has no filesystem mounted at path; report the
 		// backing image usage instead, and check lease health for RW block.
@@ -3652,30 +3947,14 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		cond := ok
-		if v.nbdReconnectFailed {
-			cond = nbdFailedCond
-		} else if v.Mode == ModeBlock && !v.ReadOnly {
-			if age := v.heartbeat.Load().age(n.now()); age > leaseTTL {
-				cond = leaseExpiredCondition(age, leaseTTL)
-			}
-		}
+		cond := n.volumeStatsCondition(v, path, ms, false)
 		return &csi.NodeGetVolumeStatsResponse{Usage: []*csi.VolumeUsage{usage}, VolumeCondition: cond}, nil
 	}
 	u, err := n.Host.Statfs(path)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	cond := ok
-	if v != nil && v.nbdReconnectFailed {
-		cond = nbdFailedCond
-	} else if v != nil && v.Mode == ModeReadWrite {
-		if ms.ReadOnly {
-			cond = &csi.VolumeCondition{Abnormal: true, Message: "the filesystem was remounted read-only after an error; restart the workload so e2fsck can run on the next publish"}
-		} else if age := v.heartbeat.Load().age(n.now()); age > leaseTTL {
-			cond = leaseExpiredCondition(age, leaseTTL)
-		}
-	}
+	cond := n.volumeStatsCondition(v, path, ms, true)
 	return &csi.NodeGetVolumeStatsResponse{
 		Usage: []*csi.VolumeUsage{
 			{Unit: csi.VolumeUsage_BYTES, Total: u.TotalBytes, Available: u.AvailableBytes, Used: u.UsedBytes},
@@ -3683,6 +3962,56 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 		},
 		VolumeCondition: cond,
 	}, nil
+}
+
+func (n *NodeServer) volumeStatsCondition(v *nodeVolume, path string, ms MountState, isFS bool) *csi.VolumeCondition {
+	ok := &csi.VolumeCondition{Abnormal: false, Message: metricResultOK}
+	if v == nil {
+		return ok
+	}
+	if v.selfFenced.Load() {
+		return &csi.VolumeCondition{
+			Abnormal: true,
+			Message:  "volume was self-fenced after sustained lease renewal failure; restart the workload to recover",
+		}
+	}
+	v.mu.Lock()
+	nbdFailed := v.nbdReconnectFailed
+	v.mu.Unlock()
+	if nbdFailed {
+		return &csi.VolumeCondition{
+			Abnormal: true,
+			Message:  "NBD device failed to reconnect after node plugin restart; restart the workload to recover",
+		}
+	}
+	leaseTTL := n.leaseTTL()
+	if !isFS {
+		if v.Mode == ModeBlock && !v.ReadOnly {
+			if age := n.heartbeatAge(v.heartbeat.Load()); age > leaseTTL {
+				return leaseExpiredCondition(age, leaseTTL)
+			}
+		}
+		return ok
+	}
+	if v.Mode != ModeReadWrite {
+		return ok
+	}
+	if ms.ReadOnly {
+		return &csi.VolumeCondition{
+			Abnormal: true,
+			Message:  "the filesystem was remounted read-only after an error; restart the workload so e2fsck can run on the next publish",
+		}
+	}
+	if sfh, hasHealth := n.Host.(SelfFenceHost); hasHealth && v.FSType == FSTypeXFS && sfh.CheckFSHealth(path, FSTypeXFS) != nil {
+		return &csi.VolumeCondition{
+			Abnormal: true,
+			Message:  "the XFS filesystem entered forced shutdown after an I/O error; restart the workload to recover",
+		}
+	}
+	if age := n.heartbeatAge(v.heartbeat.Load()); age > leaseTTL {
+		return leaseExpiredCondition(age, leaseTTL)
+	}
+	return ok
 }
 
 // hasStatsTarget reports whether path is an active stats path for v. For raw
@@ -3748,18 +4077,28 @@ func (n *NodeServer) MetricSnapshot() NodeMetricSnapshot {
 	}
 	n.mu.RUnlock()
 
-	now := n.now()
 	leaseTTL := n.leaseTTL()
 	for _, v := range vols {
 		snap.PublishedByMode[v.Mode]++
-		if v.nbdReconnectFailed {
+		v.mu.Lock()
+		nbdFailed := v.nbdReconnectFailed
+		v.mu.Unlock()
+		if v.selfFenced.Load() {
+			snap.AbnormalByReason[reasonSelfFenced]++
+		}
+		if nbdFailed {
 			snap.AbnormalByReason[reasonNBDDisconnected]++
 		}
 		if v.Mode == ModeReadWrite && n.isVolumeRemountedRO(v) {
 			snap.AbnormalByReason[reasonRemountRO]++
 		}
+		if v.Mode == ModeReadWrite && v.FSType == FSTypeXFS && v.Mount != "" {
+			if sfh, ok := n.Host.(SelfFenceHost); ok && sfh.CheckFSHealth(v.Mount, FSTypeXFS) != nil {
+				snap.AbnormalByReason[reasonFSShutdown]++
+			}
+		}
 		if hb := v.heartbeat.Load(); hb != nil {
-			age := max(hb.age(now), 0)
+			age := max(n.heartbeatAge(hb), 0)
 			if secs := age.Seconds(); secs > snap.MaxLeaseAgeSeconds {
 				snap.MaxLeaseAgeSeconds = secs
 			}

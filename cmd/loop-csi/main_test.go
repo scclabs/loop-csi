@@ -25,13 +25,17 @@ import (
 
 func validTestRunConfig() (*runConfig, *driver.NodeServer) {
 	cfg := &runConfig{
-		driverName:         driver.DefaultDriverName,
-		pools:              poolFlags{{Name: "shared", Path: "/mnt/shared"}},
-		freezeTimeout:      driver.DefaultFreezeTimeout,
-		freezeWait:         driver.DefaultFreezeWait,
-		copyBandwidthLimit: "100Mi",
-		overprovisionRatio: 1.0,
-		maxConcurrentTrims: 2,
+		driverName:             driver.DefaultDriverName,
+		pools:                  poolFlags{{Name: "shared", Path: "/mnt/shared"}},
+		freezeTimeout:          driver.DefaultFreezeTimeout,
+		freezeWait:             driver.DefaultFreezeWait,
+		copyBandwidthLimit:     "100Mi",
+		overprovisionRatio:     1.0,
+		maxConcurrentTrims:     2,
+		nbdDeadConnTimeout:     60 * time.Second,
+		nbdRequestTimeout:      120 * time.Second,
+		nbdCoalesceMemoryLimit: "128Mi",
+		selfFence:              true,
 	}
 	node := &driver.NodeServer{
 		LeaseInterval:      driver.DefaultLeaseInterval,
@@ -71,6 +75,14 @@ func TestValidateRunConfig(t *testing.T) {
 		{"reserve > 95", func(c *runConfig, _ *driver.NodeServer) { c.poolReservePercent = 96 }},
 		{"overprovision < 1", func(c *runConfig, _ *driver.NodeServer) { c.overprovisionRatio = 0.5 }},
 		{"negative pool wait timeout", func(c *runConfig, _ *driver.NodeServer) { c.poolWaitTimeout = -time.Second }},
+		{"negative trash retention", func(c *runConfig, _ *driver.NodeServer) { c.trashRetention = -time.Second }},
+		{"negative nbd dead conn timeout", func(c *runConfig, _ *driver.NodeServer) { c.nbdDeadConnTimeout = -time.Second }},
+		{"negative nbd request timeout", func(c *runConfig, _ *driver.NodeServer) { c.nbdRequestTimeout = -time.Second }},
+		{"lease ttl <= nbd dead conn timeout", func(c *runConfig, n *driver.NodeServer) {
+			c.nbdDeadConnTimeout = 60 * time.Second
+			n.LeaseTTL = 60 * time.Second
+		}},
+		{"invalid nbd coalesce memory limit", func(c *runConfig, _ *driver.NodeServer) { c.nbdCoalesceMemoryLimit = "-1Mi" }},
 	}
 	for _, tc := range cases {
 		c, n := validTestRunConfig()
@@ -83,11 +95,22 @@ func TestValidateRunConfig(t *testing.T) {
 	// Controller mode allows leaseTTL <= default leaseInterval (10s) because
 	// controller does not renew leases itself.
 	c, n := validTestRunConfig()
-	c.mode = "controller"
+	c.mode = modeController
 	n.LeaseInterval = driver.DefaultLeaseInterval
 	n.LeaseTTL = 8 * time.Second
 	if _, err := validateRunConfig(c, n); err != nil {
 		t.Fatalf("controller mode with leaseTTL=8s unexpectedly failed: %v", err)
+	}
+
+	// Auto dead-conn timeout (0) stays valid with shorter legacy leaseTTL (e.g. 45s or 2s)
+	// because NodeServer automatically caps it to min(60s, 2/3 * leaseTTL).
+	c, n = validTestRunConfig()
+	c.mode = modeNode
+	c.nbdDeadConnTimeout = 0
+	n.LeaseInterval = 10 * time.Second
+	n.LeaseTTL = 45 * time.Second
+	if _, err := validateRunConfig(c, n); err != nil {
+		t.Fatalf("node mode with auto dead-conn timeout and leaseTTL=45s unexpectedly failed: %v", err)
 	}
 }
 

@@ -30,6 +30,7 @@ package nbddev
 import (
 	"errors"
 	"math"
+	"os"
 	"strconv"
 )
 
@@ -47,8 +48,14 @@ const (
 	// DefaultCoalesceMaxSlots bounds dirty stripe buffers per active NBD device
 	// (8 x 4 MiB = 32 MiB peak during sequential writes; 0 B when idle/random).
 	DefaultCoalesceMaxSlots = 8
-	// DefaultRequestTimeoutSeconds is the kernel NBD per-request timeout.
-	DefaultRequestTimeoutSeconds = 30
+	// DefaultGlobalCoalesceBudgetBytes bounds total dirty stripe memory across
+	// all NBD volumes on one node to prevent OOMKills under multi-volume burst
+	// sequential writes (128 MiB default; configurable via Manager).
+	DefaultGlobalCoalesceBudgetBytes int64 = 128 << 20
+	// DefaultRequestTimeoutSeconds is the kernel NBD per-request timeout. Set
+	// above typical GPFS/NFS failover durations so transient storage hiccups do
+	// not prematurely fail bios and trigger ext4 errors=remount-ro.
+	DefaultRequestTimeoutSeconds = 120
 	// MinAutoCoalesceBlockSize is the backing filesystem block size threshold
 	// above which contiguous write coalescing is enabled automatically (e.g.
 	// GPFS 4 MiB blocks).
@@ -57,9 +64,29 @@ const (
 	MaxCoalesceStripeSize int64 = 4 << 20
 )
 
+// CoalesceMode controls how the NBD write coalescer acknowledges writes.
+type CoalesceMode string
+
+const (
+	// CoalesceAuto enables write-back stripe coalescing automatically when
+	// O_DIRECT is active on backing filesystems with block size >= 1 MiB.
+	CoalesceAuto CoalesceMode = "auto"
+	// CoalesceSync coalesces concurrent contiguous writes into full stripes
+	// while holding worker replies until the underlying pwrite succeeds
+	// (zero-data-loss group commit: no unpersisted write is ever ACKed).
+	CoalesceSync CoalesceMode = "sync"
+	// CoalesceOff disables write coalescing completely (pure write-through).
+	CoalesceOff CoalesceMode = "off"
+)
+
 // ErrNBDUnavailable reports that the Linux nbd kernel module or devices are
 // unavailable on this host.
 var ErrNBDUnavailable = errors.New("NBD kernel backend is unavailable")
+
+// ErrNetlinkRequired reports that Generic Netlink NBD is required (e.g. to
+// guarantee zero-downtime restarts) but unavailable in the current network
+// namespace.
+var ErrNetlinkRequired = errors.New("NBD Generic Netlink is required (enable node.hostNetwork=true)")
 
 // Options configures one NBD attachment.
 type Options struct {
@@ -76,6 +103,15 @@ type Options struct {
 	// DeadConnTimeoutSeconds controls netlink dead-connection grace period;
 	// 0 means DefaultDeadConnTimeoutSeconds.
 	DeadConnTimeoutSeconds uint64
+	// RequestTimeoutSeconds controls the kernel NBD per-request timeout;
+	// 0 means DefaultRequestTimeoutSeconds.
+	RequestTimeoutSeconds uint64
+	// RequireNetlink refuses falling back to legacy /dev/nbd0..15 ioctl mode
+	// (which disconnects active volumes on plugin restart).
+	RequireNetlink bool
+	// CoalesceMode selects write coalescing durability behavior (auto, sync,
+	// off). Empty defaults to CoalesceAuto.
+	CoalesceMode CoalesceMode
 	// CoalesceStripeBytes sets the aligned write-coalescing stripe size:
 	//   0  -> auto-enable when DirectIO is true and backing fs block size >= 1 MiB
 	//   >0 -> force coalescing with this stripe size (must be multiple of 4096)
@@ -86,6 +122,10 @@ type Options struct {
 	// BackendID is an optional identifier stored in kernel netlink metadata
 	// (used to validate NBD_CMD_RECONFIGURE). Defaults to the backing path.
 	BackendID string
+	// ReopenBacking, when set, is called to reopen and re-lock the backing file
+	// if an I/O call encounters ESTALE (e.g. after a stale host mount is
+	// re-bound by pool-mounter).
+	ReopenBacking func() (*os.File, error)
 }
 
 // Device describes one attached NBD block device.

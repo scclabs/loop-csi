@@ -67,6 +67,11 @@ var ErrFreezeExpired = errors.New("live freeze expired before copy completed")
 // and retried by the CSI sidecar.
 var ErrFreezeFailed = errors.New("node failed to freeze volume")
 
+// ErrFreezeTimeout is returned when the lease-holding node did not acknowledge
+// a freeze request within FreezeWait and allowUnfrozenLiveCopy is false
+// (fail-closed to prevent silently producing torn live snapshots or clones).
+var ErrFreezeTimeout = errors.New("node did not acknowledge freeze request within freezeWait; refusing unfrozen live copy")
+
 type freezeRequest struct {
 	ID         string `json:"id"`
 	DurationMs int64  `json:"durationMs"`
@@ -165,10 +170,19 @@ func readFreezeAck(path string) (*freezeAck, error) {
 	return &ack, nil
 }
 
-// withLiveFreezeCtx coordinates host-side FIFREEZE/FITHAW around fn, bounding
-// fn's context by the freeze deadline (with a 500ms safety margin when timeout
-// exceeds 2s) and verifying after fn returns that the node did not thaw early.
+// withLiveFreezeCtx coordinates host-side FIFREEZE/FITHAW around fn in
+// fail-closed mode (refusing unfrozen copy on freeze acknowledgement timeout).
 func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, volName string, fn func(context.Context) error) (frozen bool, err error) {
+	return c.withLiveFreezeOptions(ctx, pool, volName, false, fn)
+}
+
+// withLiveFreezeOptions coordinates host-side FIFREEZE/FITHAW around fn,
+// bounding fn's context by the freeze deadline (with a 500ms safety margin
+// when timeout exceeds 2s) and verifying after fn returns that the node did
+// not thaw early. Unless allowUnfrozen is true, failing to obtain a node
+// freeze acknowledgement within FreezeWait aborts with ErrFreezeTimeout rather
+// than silently copying a live mutable disk image.
+func (c *ControllerServer) withLiveFreezeOptions(ctx context.Context, pool Pool, volName string, allowUnfrozen bool, fn func(context.Context) error) (frozen bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -231,14 +245,8 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 		return false, err
 	}
 	if !nodeManagedFreeze {
-		// Unlink the unacknowledged request before copying so a slow node
-		// cannot pick it up and freeze/auto-thaw mid-copy.
-		_ = os.Remove(reqPath)
-		if ack, readErr := readFreezeAck(ackPath); readErr == nil && ack != nil && ack.ID == req.ID {
-			if ack.Error != "" {
-				return false, fmt.Errorf("%w on %s: %s", ErrFreezeFailed, ack.Node, ack.Error)
-			}
-			waitForThawAck(ctx, ackPath)
+		if err := handleUnackedFreeze(ctx, reqPath, ackPath, req.ID, allowUnfrozen); err != nil {
+			return false, err
 		}
 	}
 
@@ -254,24 +262,49 @@ func (c *ControllerServer) withLiveFreezeCtx(ctx context.Context, pool Pool, vol
 	}
 
 	fnErr := fn(copyCtx)
-
 	if nodeManagedFreeze {
-		// Verify before deleting reqPath that the node did not auto-thaw early
-		// while fn was still running.
-		elapsed := time.Since(freezeStart)
-		ack, readErr := readFreezeAck(ackPath)
-		earlyThawed := readErr != nil || ack == nil || ack.ID != req.ID || elapsed >= timeout
-		if fnErr == nil && earlyThawed {
-			return frozen, ErrFreezeExpired
+		return frozen, finishManagedFreeze(ctx, copyCtx, reqPath, ackPath, req.ID, freezeStart, timeout, fnErr)
+	}
+	return frozen, fnErr
+}
+
+func handleUnackedFreeze(ctx context.Context, reqPath, ackPath, reqID string, allowUnfrozen bool) error {
+	// Unlink the unacknowledged request before copying or aborting so a
+	// slow node cannot pick it up and freeze/auto-thaw later.
+	_ = os.Remove(reqPath)
+	if ack, readErr := readFreezeAck(ackPath); readErr == nil && ack != nil && ack.ID == reqID {
+		if ack.Error != "" {
+			return fmt.Errorf("%w on %s: %s", ErrFreezeFailed, ack.Node, ack.Error)
 		}
-		if fnErr != nil && ctx.Err() == nil && (earlyThawed || errors.Is(copyCtx.Err(), context.DeadlineExceeded)) {
-			return frozen, fmt.Errorf("%w: %w", ErrFreezeExpired, fnErr)
-		}
-		_ = os.Remove(reqPath)
 		waitForThawAck(ctx, ackPath)
 	}
+	if !allowUnfrozen {
+		return ErrFreezeTimeout
+	}
+	return nil
+}
 
-	return frozen, fnErr
+func finishManagedFreeze(
+	ctx, copyCtx context.Context,
+	reqPath, ackPath, reqID string,
+	freezeStart time.Time,
+	timeout time.Duration,
+	fnErr error,
+) error {
+	// Verify before deleting reqPath that the node did not auto-thaw early
+	// while fn was still running.
+	elapsed := time.Since(freezeStart)
+	ack, readErr := readFreezeAck(ackPath)
+	earlyThawed := readErr != nil || ack == nil || ack.ID != reqID || elapsed >= timeout
+	if fnErr == nil && earlyThawed {
+		return ErrFreezeExpired
+	}
+	if fnErr != nil && ctx.Err() == nil && (earlyThawed || errors.Is(copyCtx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%w: %w", ErrFreezeExpired, fnErr)
+	}
+	_ = os.Remove(reqPath)
+	waitForThawAck(ctx, ackPath)
+	return fnErr
 }
 
 // holderInbox returns the node holding volName when that node runs the v1

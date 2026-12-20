@@ -53,10 +53,20 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		--set copyBandwidthLimit=104857600 --set maxVolumesPerNode=1000000 \
 		--set maxEphemeralVolumeSize=1073741824 --set maxConcurrentTrims=1000000 \
 		--set node.hostNetwork=true --set node.healthPort=19808 --set node.metricsPort=19809 \
+		--set trashRetention=24h --set selfFence=true \
+		--set nbd.deadConnTimeout=60s --set nbd.requestTimeout=120s \
+		--set nbd.coalesceMemoryLimit=256Mi --set nbd.requireNetlink=true \
+		--set controller.terminationGracePeriodSeconds=75 --set node.terminationGracePeriodSeconds=120 \
+		--set controller.topologySpreadConstraints[0].maxSkew=1 \
+		--set controller.topologySpreadConstraints[0].topologyKey=topology.kubernetes.io/zone \
+		--set controller.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway \
 		--set metrics.serviceMonitor.enabled=true \
+		--set metrics.prometheusRule.enabled=true \
 		--set sidecars.resources.csi-provisioner.limits.memory=256Mi \
 		--set storageClasses[0].name=gpfs-nbd --set storageClasses[0].pool=gpfs \
 		--set storageClasses[0].ioBackend=nbd --set storageClasses[0].directIO=required \
+		--set storageClasses[0].writeCoalesce=sync --set storageClasses[0].preallocate=true \
+		--set storageClasses[0].allowLiveClone=true --set storageClasses[0].allowUnfrozenLiveCopy=true \
 		--set storageClasses[0].volumeBindingMode=WaitForFirstConsumer \
 		--set storageClasses[0].mountOptions[0]=noatime --set storageClasses[0].fsType=xfs \
 		--set storageClasses[0].encrypted=true --set storageClasses[0].bytesPerInode=1048576 \
@@ -64,8 +74,16 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		--set storageClasses[0].bpsLimit=104857600 \
 		--set storageClasses[1].name=gpfs-blk --set storageClasses[1].pool=gpfs \
 		--set storageClasses[1].volumeMode=block \
-		--set snapshotClasses[0].name=gpfs-snap --set snapshotClasses[0].allowLiveCopy=true); \
-	test -n "$$out" && ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+'
+		--set snapshotClasses[0].name=gpfs-snap --set snapshotClasses[0].allowLiveCopy=true \
+		--set snapshotClasses[0].allowUnfrozenLiveCopy=true); \
+	test -n "$$out" \
+		&& printf '%s\n' "$$out" | grep -q 'kind: PrometheusRule' \
+		&& printf '%s\n' "$$out" | grep -q -- '--trash-retention=24h' \
+		&& printf '%s\n' "$$out" | grep -q -- '--nbd-require-netlink=true' \
+		&& printf '%s\n' "$$out" | grep -q -- '--self-fence=true' \
+		&& printf '%s\n' "$$out" | grep -q 'writeCoalesce: "sync"' \
+		&& printf '%s\n' "$$out" | grep -q 'preallocate: "true"' \
+		&& ! printf '%s\n' "$$out" | grep -E 'e\+[0-9]+'
 	@out=$$(printf '%s\n' \
 		'image: {tag: 0.2}' \
 		'pools: [{name: gpfs, path: /fs1/loop-csi}]' \

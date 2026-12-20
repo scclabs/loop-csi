@@ -43,12 +43,13 @@ const attrsResyncFactor = 30
 // agentPool is the node agent's view of one pool with active read-write
 // volumes.
 type agentPool struct {
-	root      string
-	vols      map[string]*nodeVolume // by volume name (non-ephemeral only)
-	active    int
-	leased    bool
-	lastMtime time.Time
-	lastScan  time.Time
+	root          string
+	vols          map[string]*nodeVolume // by volume name (non-ephemeral only)
+	active        int
+	leased        bool
+	lastRenewMono int64
+	lastMtime     time.Time
+	lastScan      time.Time
 }
 
 // agentSettings is the configuration the agent reads, captured at Start so
@@ -97,12 +98,15 @@ func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<
 		case <-ctx.Done():
 			return
 		case <-n.agentKick:
+			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
 			n.renewNodeLeases(pools, started, cfg.now())
 		case <-leaseT.C:
+			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
 			n.renewNodeLeases(pools, started, cfg.now())
 		case <-pollT.C:
+			n.agentLastBeat.Store(n.monoNow())
 			if n.agentDirty.Swap(false) {
 				rebuild()
 			}
@@ -167,7 +171,7 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 		}
 		p := pools[root]
 		if p == nil {
-			p = &agentPool{root: root, vols: map[string]*nodeVolume{}}
+			p = &agentPool{root: root, vols: map[string]*nodeVolume{}, lastRenewMono: n.monoNow()}
 			pools[root] = p
 		}
 		p.active++
@@ -207,6 +211,7 @@ func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now t
 			if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
 				n.Metrics.IncLeaseRenewalFailure()
 				n.Log.Error(err, "Pool is not on a shared filesystem; skipping node lease renewal", "pool", root)
+				n.maybeSelfFencePool(root, p)
 				continue
 			}
 		}
@@ -228,22 +233,80 @@ func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now t
 		if err != nil {
 			n.Metrics.IncLeaseRenewalFailure()
 			n.Log.Error(err, "Failed to renew node lease", "pool", root)
+			n.maybeSelfFencePool(root, p)
 			continue
 		}
 		p.leased = true
+		p.lastRenewMono = n.monoNow()
 		n.markRenewed(root, now)
+	}
+}
+
+// maybeSelfFencePool actively blocks local writes on all active RW volumes of
+// root once sustained lease renewal failures approach LeaseTTL, guaranteeing
+// that delayed local writes cannot corrupt the volume after another node
+// legally takes over on lease expiry.
+func (n *NodeServer) maybeSelfFencePool(root string, p *agentPool) {
+	if !n.SelfFence || n.startedAt.IsZero() {
+		return
+	}
+	age := time.Duration(n.monoNow() - p.lastRenewMono)
+	threshold := n.selfFenceThreshold()
+	if age < threshold {
+		return
+	}
+	n.fencePoolVolumes(root, age, threshold)
+}
+
+func (n *NodeServer) fencePoolVolumes(root string, age, threshold time.Duration) {
+	n.mu.RLock()
+	var targets []*nodeVolume
+	for _, v := range n.vols {
+		rw := v.Mode == ModeReadWrite || (v.Mode == ModeBlock && !v.ReadOnly)
+		if !rw || v.Lease == "" {
+			continue
+		}
+		if v.poolRoot == root || (v.poolRoot == "" && underDir(v.Image, root)) {
+			targets = append(targets, v)
+		}
+	}
+	n.mu.RUnlock()
+
+	nh, hasNBD := n.nbdHost()
+	sfh, hasSFH := n.Host.(SelfFenceHost)
+	for _, v := range targets {
+		if !v.selfFenced.CompareAndSwap(false, true) {
+			continue
+		}
+		n.Log.Error(errors.New("lease renewal failure reached self-fence threshold"),
+			"Self-fencing local volume to prevent split-brain writes",
+			"volumeID", v.VolumeID, "pool", root,
+			"sinceLastRenew", age.Round(time.Second).String(),
+			"threshold", threshold.Round(time.Second).String())
+		switch {
+		case v.Backend == IOBackendNBD && hasNBD && v.Device != "":
+			if err := nh.FenceNBD(v.Device); err != nil {
+				n.Log.Error(err, "Failed to self-fence NBD device", "volumeID", v.VolumeID, logKeyDevice, v.Device)
+			}
+		case v.Mode == ModeReadWrite && hasSFH && v.Mount != "":
+			if err := sfh.RemountReadOnly(v.Mount); err != nil {
+				n.Log.Error(err, "Failed to remount volume read-only during self-fence", "volumeID", v.VolumeID, "mount", v.Mount)
+			}
+		}
 	}
 }
 
 // markRenewed records a successful renewal on every active volume of the
 // pool; it feeds the lease-age volume condition and metric.
 func (n *NodeServer) markRenewed(root string, now time.Time) {
+	mono := n.monoNow()
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	for _, v := range n.vols {
 		if hb := v.heartbeat.Load(); hb != nil && v.Lease != "" {
 			if v.poolRoot == root || (v.poolRoot == "" && underDir(v.Image, root)) {
 				hb.renewed.Store(now.UnixNano())
+				hb.renewedMono.Store(mono)
 			}
 		}
 	}

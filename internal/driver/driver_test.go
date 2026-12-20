@@ -469,7 +469,7 @@ func TestLeaseBlocksWhenLockIsLost(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "b")
 	wantCode(t, publish(b, vol, target, false), codes.FailedPrecondition, "fresh foreign lease")
 	wantCode(t, publish(b, vol, target, true), codes.FailedPrecondition, "raw under fresh foreign lease")
-	e.advance(time.Minute)
+	e.advance(DefaultLeaseTTL)
 	if err := publish(b, vol, target, false); err != nil {
 		t.Fatalf("publish after lease expiry: %v", err)
 	}

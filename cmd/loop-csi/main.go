@@ -43,12 +43,17 @@ import (
 
 	"github.com/scclabs/loop-csi/internal/driver"
 	"github.com/scclabs/loop-csi/pkg/loopdev"
+	"github.com/scclabs/loop-csi/pkg/nbddev"
 )
 
 // version is set with -ldflags "-X main.version=...".
 var version = "dev"
 
-const poolRequiredMsg = "at least one --pool is required"
+const (
+	poolRequiredMsg = "at least one --pool is required"
+	modeController  = "controller"
+	modeNode        = "node"
+)
 
 type poolFlags []driver.Pool
 
@@ -70,30 +75,36 @@ func (p *poolFlags) Set(v string) error {
 }
 
 type runConfig struct {
-	driverName            string
-	endpoint              string
-	mode                  string
-	nodeID                string
-	stateDir              string
-	logLevel              string
-	allowLocal            bool
-	pools                 poolFlags
-	metricsAddr           string
-	enableTopology        bool
-	maxVolumesPerNode     int64
-	maxEphemeralSize      string
-	freezeTimeout         time.Duration
-	freezeWait            time.Duration
-	copyBandwidthLimit    string
-	poolReservePercent    int
-	overprovisionRatio    float64
-	orphanCleanupInterval time.Duration
-	orphanMinAge          time.Duration
-	orphanEphemeralGrace  time.Duration
-	imageTemplates        bool
-	maxConcurrentTrims    int
-	cgroupRoot            string
-	poolWaitTimeout       time.Duration
+	driverName             string
+	endpoint               string
+	mode                   string
+	nodeID                 string
+	stateDir               string
+	logLevel               string
+	allowLocal             bool
+	pools                  poolFlags
+	metricsAddr            string
+	enableTopology         bool
+	maxVolumesPerNode      int64
+	maxEphemeralSize       string
+	freezeTimeout          time.Duration
+	freezeWait             time.Duration
+	copyBandwidthLimit     string
+	poolReservePercent     int
+	overprovisionRatio     float64
+	orphanCleanupInterval  time.Duration
+	orphanMinAge           time.Duration
+	orphanEphemeralGrace   time.Duration
+	trashRetention         time.Duration
+	imageTemplates         bool
+	maxConcurrentTrims     int
+	cgroupRoot             string
+	poolWaitTimeout        time.Duration
+	nbdDeadConnTimeout     time.Duration
+	nbdRequestTimeout      time.Duration
+	nbdCoalesceMemoryLimit string
+	nbdRequireNetlink      bool
+	selfFence              bool
 }
 
 func main() {
@@ -187,6 +198,8 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 	flag.DurationVar(&cfg.orphanEphemeralGrace, "orphan-ephemeral-grace", time.Hour,
 		"How long a CSI ephemeral volume must look abandoned (no lock, stale lease and node lease) "+
 			"before controller garbage collection deletes it (negative disables).")
+	flag.DurationVar(&cfg.trashRetention, "trash-retention", 0,
+		"How long soft-deleted volumes are retained in <pool>/.trash before GC purges them (0 disables soft-delete).")
 	flag.BoolVar(&cfg.imageTemplates, "image-templates", true,
 		"Format each distinct filesystem/size/mkfs-option combination once into <pool>/.templates "+
 			"and create new volumes by cloning it (reflink or sparse copy) plus a UUID change.")
@@ -200,6 +213,18 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 	flag.DurationVar(&cfg.poolWaitTimeout, "pool-wait-timeout", 0,
 		"How long node mode waits for configured pools to become usable before starting "+
 			"(useful with PVC pool-mounter anchors; 0 disables waiting).")
+	flag.DurationVar(&cfg.nbdDeadConnTimeout, "nbd-dead-conn-timeout", 0,
+		"Kernel NBD netlink dead-connection pause window across node plugin restarts "+
+			"(0 = auto: min(60s, 2/3 * --lease-ttl); explicit value must be < --lease-ttl).")
+	defaultReqTimeout := time.Duration(nbddev.DefaultRequestTimeoutSeconds) * time.Second
+	flag.DurationVar(&cfg.nbdRequestTimeout, "nbd-request-timeout", defaultReqTimeout,
+		"Kernel NBD per-request timeout; set above underlying shared-storage failover SLA.")
+	flag.StringVar(&cfg.nbdCoalesceMemoryLimit, "nbd-coalesce-memory-limit", "128Mi",
+		"Node-wide dirty stripe memory budget shared across all NBD write coalescers (0 disables cap).")
+	flag.BoolVar(&cfg.nbdRequireNetlink, "nbd-require-netlink", false,
+		"Refuse falling back from NBD Generic Netlink to legacy /dev/nbd0..15 ioctl mode (which disconnects on restart).")
+	flag.BoolVar(&cfg.selfFence, "self-fence", true,
+		"Actively self-fence local RW volumes before --lease-ttl expires when lease renewal fails continuously.")
 }
 
 func parsePoolMounterArgs(args []string) (driver.PoolMounterConfig, string, error) {
@@ -249,12 +274,13 @@ func runPoolMounter(args []string) error {
 func runInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ExitOnError)
 	var (
-		pools      poolFlags
-		leaseTTL   time.Duration
-		allowLocal bool
-		jsonOut    bool
-		cleanTemp  bool
-		minAge     time.Duration
+		pools        poolFlags
+		leaseTTL     time.Duration
+		allowLocal   bool
+		jsonOut      bool
+		cleanTemp    bool
+		minAge       time.Duration
+		restoreTrash string
 	)
 	fs.Var(&pools, "pool",
 		"Pool as name=/path, repeatable.")
@@ -267,6 +293,8 @@ func runInspect(args []string) error {
 		"Clean stale orphan temporary files from usable pools before inspecting.")
 	fs.DurationVar(&minAge, "min-age", time.Hour,
 		"Minimum age of orphan temporary files eligible for --clean-temp.")
+	fs.StringVar(&restoreTrash, "restore-trash", "",
+		"Restore a soft-deleted volume from <pool>/.trash by '<pool>/<entry>' (or '<entry>' when one pool is configured).")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -279,6 +307,26 @@ func runInspect(args []string) error {
 	poolMap, err := driver.NewPools(pools)
 	if err != nil {
 		return err
+	}
+	if restoreTrash != "" {
+		poolName, entryName, hasSlash := strings.Cut(restoreTrash, "/")
+		if !hasSlash {
+			entryName = poolName
+			poolName = ""
+		}
+		targetPool, pErr := poolMap.Resolve(poolName)
+		if pErr != nil {
+			return fmt.Errorf("resolve pool for --restore-trash %q: %w", restoreTrash, pErr)
+		}
+		if err := driver.CheckPool(targetPool, allowLocal); err != nil {
+			return fmt.Errorf("pool %s is not usable: %w", targetPool.Name, err)
+		}
+		vid, rErr := driver.RestoreTrashEntry(targetPool, entryName)
+		if rErr != nil {
+			return fmt.Errorf("restore trash entry %q: %w", entryName, rErr)
+		}
+		fmt.Fprintf(os.Stderr, "restored volume %s from trash entry %s\n", vid, entryName)
+		return nil
 	}
 	now := time.Now()
 	if cleanTemp {
@@ -333,7 +381,7 @@ func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
 	if len(cfg.pools) == 0 {
 		return 0, errors.New(poolRequiredMsg)
 	}
-	if cfg.mode == "controller" {
+	if cfg.mode == modeController {
 		if node.LeaseTTL <= 0 {
 			return 0, fmt.Errorf("--lease-ttl must be positive, got %s", node.LeaseTTL)
 		}
@@ -381,6 +429,25 @@ func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
 	if cfg.poolWaitTimeout < 0 {
 		return 0, fmt.Errorf("--pool-wait-timeout must not be negative")
 	}
+	if cfg.trashRetention < 0 {
+		return 0, fmt.Errorf("--trash-retention must not be negative")
+	}
+	if cfg.nbdDeadConnTimeout < 0 {
+		return 0, fmt.Errorf("--nbd-dead-conn-timeout must not be negative")
+	}
+	if cfg.nbdRequestTimeout < 0 {
+		return 0, fmt.Errorf("--nbd-request-timeout must not be negative")
+	}
+	if cfg.mode != modeController && cfg.nbdDeadConnTimeout > 0 && node.LeaseTTL <= cfg.nbdDeadConnTimeout {
+		return 0, fmt.Errorf(
+			"--lease-ttl (%s) must be greater than --nbd-dead-conn-timeout (%s) to prevent split-brain",
+			node.LeaseTTL, cfg.nbdDeadConnTimeout)
+	}
+	if cfg.nbdCoalesceMemoryLimit != "" {
+		if _, err := driver.ParseByteRate(cfg.nbdCoalesceMemoryLimit); err != nil {
+			return 0, fmt.Errorf("invalid --nbd-coalesce-memory-limit %q: %w", cfg.nbdCoalesceMemoryLimit, err)
+		}
+	}
 	return copyBW, nil
 }
 
@@ -394,7 +461,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	if err != nil {
 		return err
 	}
-	if cfg.mode == "node" && cfg.poolWaitTimeout > 0 {
+	if cfg.mode == modeNode && cfg.poolWaitTimeout > 0 {
 		driver.WaitForPools(ctx, pools, cfg.allowLocal, cfg.poolWaitTimeout, log)
 		if ctx.Err() != nil {
 			return nil
@@ -432,7 +499,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 		EnableTopology: cfg.enableTopology,
 	}
 	switch cfg.mode {
-	case "controller":
+	case modeController:
 		ctrl := &driver.ControllerServer{
 			DriverName:            cfg.driverName,
 			Pools:                 pools,
@@ -445,6 +512,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 			OrphanCleanupInterval: cfg.orphanCleanupInterval,
 			OrphanMinAge:          cfg.orphanMinAge,
 			OrphanEphemeralGrace:  cfg.orphanEphemeralGrace,
+			TrashRetention:        cfg.trashRetention,
 			ImageTemplates:        cfg.imageTemplates,
 			EnableTopology:        cfg.enableTopology,
 			Metrics:               metrics,
@@ -457,7 +525,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 		})
 		return driver.ServeWithOptions(ctx, cfg.endpoint, identity, ctrl, nil,
 			driver.ServeOptions{Metrics: metrics})
-	case "node":
+	case modeNode:
 		return runNodeMode(ctx, cfg, pools, identity, metrics, node, log)
 	}
 	return fmt.Errorf("--mode must be controller or node, not %q", cfg.mode)
@@ -495,11 +563,31 @@ func runNodeMode(
 	node.PoolReservePercent = cfg.poolReservePercent
 	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
 	node.CgroupRoot = cfg.cgroupRoot
+	node.NBDDeadConnTimeout = cfg.nbdDeadConnTimeout
+	node.NBDRequestTimeout = cfg.nbdRequestTimeout
+	node.NBDRequireNetlink = cfg.nbdRequireNetlink
+	node.SelfFence = cfg.selfFence
+	if cfg.nbdCoalesceMemoryLimit != "" {
+		memLim, err := driver.ParseByteRate(cfg.nbdCoalesceMemoryLimit)
+		if err != nil {
+			return fmt.Errorf("invalid --nbd-coalesce-memory-limit %q: %w", cfg.nbdCoalesceMemoryLimit, err)
+		}
+		if memLim == 0 {
+			node.NBDCoalesceMemoryLimit = -1 // explicitly disable cap
+		} else {
+			node.NBDCoalesceMemoryLimit = memLim
+		}
+	}
 	node.Metrics = metrics
 	if err := loopdev.Available(); err != nil {
 		return fmt.Errorf("node plugin prerequisites: %w", err)
 	}
-	identity.Ready = loopdev.Available
+	identity.Ready = func() error {
+		if err := loopdev.Available(); err != nil {
+			return err
+		}
+		return node.Healthy()
+	}
 	node.StateDir = cfg.stateDir
 	node.Host = host
 	node.Log = log.WithName("node")

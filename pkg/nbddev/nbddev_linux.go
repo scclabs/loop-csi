@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -165,6 +166,7 @@ type Manager struct {
 	sessions map[string]*session      // devPath (/dev/nbdN) -> session
 	pending  map[string]chan struct{} // in-flight attach/reconnect/detach per devPath
 	pool     *alignedBufPool
+	budget   *coalesceBudget
 }
 
 // NewManager returns a new NBD device manager.
@@ -173,7 +175,30 @@ func NewManager() *Manager {
 		sessions: make(map[string]*session),
 		pending:  make(map[string]chan struct{}),
 		pool:     newAlignedBufPool(),
+		budget:   newCoalesceBudget(DefaultGlobalCoalesceBudgetBytes),
 	}
+}
+
+// SetCoalesceMemoryLimit configures the process-wide dirty stripe memory cap
+// shared across all NBD write coalescers (<= 0 means unlimited).
+func (m *Manager) SetCoalesceMemoryLimit(limitBytes int64) {
+	if m.budget != nil {
+		m.budget.setLimit(limitBytes)
+	}
+}
+
+// Fence immediately blocks all mutating I/O (write, flush, trim, writeZeroes)
+// on devPath without touching the backing file descriptor. Used for local
+// self-fencing when a node fails to renew its lease before TTL expiry.
+func (m *Manager) Fence(devPath string) error {
+	m.mu.Lock()
+	s := m.sessions[devPath]
+	m.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	s.fenced.Store(true)
+	return nil
 }
 
 func (m *Manager) tryReserve(devPath string) bool {
@@ -234,26 +259,80 @@ func (m *Manager) waitAndClaimDetach(devPath string, match func(*session) bool) 
 	}
 }
 
-type fdBlockIO struct {
-	fd   int
-	pool *alignedBufPool
+type fdRef struct {
+	fd      int
+	refs    atomic.Int32
+	retired atomic.Bool
 }
 
-func (f fdBlockIO) pread(dst []byte, off int64) error  { return preadFull(f.fd, dst, off) }
-func (f fdBlockIO) pwrite(src []byte, off int64) error { return pwriteFull(f.fd, src, off) }
-func (f fdBlockIO) fdatasync() error                   { return unix.Fdatasync(f.fd) }
-func (f fdBlockIO) punchHole(off, length int64) error {
-	if length <= 0 {
-		return nil
+func newFDRef(fd int) *fdRef {
+	r := &fdRef{fd: fd}
+	r.refs.Store(1) // initial ownership reference held by session
+	return r
+}
+
+func (r *fdRef) release() {
+	if r.refs.Add(-1) == 0 {
+		_ = unix.Close(r.fd)
 	}
-	err := unix.Fallocate(f.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
-	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
-		return nil
+}
+
+type sessionBlockIO struct {
+	s *session
+}
+
+func (b sessionBlockIO) withFD(mutating bool, fn func(fd int) error) error {
+	if mutating && b.s.fenced.Load() {
+		return unix.EROFS
 	}
+	ref := b.s.acquireFD()
+	if ref == nil {
+		return unix.EBADF
+	}
+	err := fn(ref.fd)
+	if errors.Is(err, unix.ESTALE) && b.s.reopenBacking != nil && !b.s.fenced.Load() {
+		if b.s.reopenOnStale(ref) {
+			ref.release()
+			if mutating && b.s.fenced.Load() {
+				return unix.EROFS
+			}
+			ref = b.s.acquireFD()
+			if ref == nil {
+				return unix.EBADF
+			}
+			err = fn(ref.fd)
+		}
+	}
+	ref.release()
 	return err
 }
 
-func (f fdBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
+func (b sessionBlockIO) pread(dst []byte, off int64) error {
+	return b.withFD(false, func(fd int) error { return preadFull(fd, dst, off) })
+}
+
+func (b sessionBlockIO) pwrite(src []byte, off int64) error {
+	return b.withFD(true, func(fd int) error { return pwriteFull(fd, src, off) })
+}
+
+func (b sessionBlockIO) fdatasync() error {
+	return b.withFD(true, unix.Fdatasync)
+}
+
+func (b sessionBlockIO) punchHole(off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	return b.withFD(true, func(fd int) error {
+		err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+			return nil
+		}
+		return err
+	})
+}
+
+func (b sessionBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
 	if length <= 0 {
 		return nil
 	}
@@ -261,17 +340,19 @@ func (f fdBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
 	if noHole {
 		mode = unix.FALLOC_FL_ZERO_RANGE
 	}
-	err := unix.Fallocate(f.fd, mode, off, length)
-	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
-		err = writeZeroesFallback(f.fd, f.pool, off, length)
-	}
-	if err != nil {
-		return err
-	}
-	if fua {
-		return unix.Fdatasync(f.fd)
-	}
-	return nil
+	return b.withFD(true, func(fd int) error {
+		err := unix.Fallocate(fd, mode, off, length)
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+			err = writeZeroesFallback(fd, b.s.pool, off, length)
+		}
+		if err != nil {
+			return err
+		}
+		if fua {
+			return unix.Fdatasync(fd)
+		}
+		return nil
+	})
 }
 
 func writeZeroesFallback(fd int, pool *alignedBufPool, off, length int64) error {
@@ -297,22 +378,28 @@ func writeZeroesFallback(fd int, pool *alignedBufPool, off, length int64) error 
 }
 
 type session struct {
-	devPath     string
-	index       int
-	backingPath string
-	backingDev  uint64
-	backingIno  uint64
-	backendID   string
-	directIO    bool
-	readOnly    bool
-	blockSize   uint32
-	conns       int
-	workers     int
-	deadTimeout uint64
-	netlink     bool
-	nlFamily    uint16
+	devPath       string
+	index         int
+	backingPath   string
+	backingDev    uint64
+	backingIno    uint64
+	backendID     string
+	directIO      bool
+	readOnly      bool
+	blockSize     uint32
+	conns         int
+	workers       int
+	deadTimeout   uint64
+	reqTimeout    uint64
+	netlink       bool
+	nlFamily      uint16
+	reopenBacking func() (*os.File, error)
 
-	fileFD    int // dup'd OFD-locked backing file fd
+	fdMu     sync.RWMutex
+	curFD    *fdRef // dup'd OFD-locked backing file fd (refcounted for safe ESTALE reopen)
+	reopenMu sync.Mutex
+	fenced   atomic.Bool
+
 	devFD     int // ioctl mode only (-1 in netlink mode)
 	coalescer *writeCoalescer
 	pool      *alignedBufPool
@@ -323,6 +410,74 @@ type session struct {
 	wg       sync.WaitGroup
 	doItDone chan error
 	closed   bool
+}
+
+func (s *session) acquireFD() *fdRef {
+	s.fdMu.RLock()
+	ref := s.curFD
+	if ref != nil {
+		ref.refs.Add(1)
+	}
+	s.fdMu.RUnlock()
+	return ref
+}
+
+func (s *session) reopenOnStale(stale *fdRef) bool {
+	s.reopenMu.Lock()
+	defer s.reopenMu.Unlock()
+	s.fdMu.RLock()
+	cur := s.curFD
+	s.fdMu.RUnlock()
+	if cur != stale || cur == nil {
+		return cur != nil // another goroutine already refreshed curFD
+	}
+	f, err := s.reopenBacking()
+	if err != nil {
+		return false
+	}
+	dupFD, dErr := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	var st unix.Stat_t
+	sErr := unix.Fstat(int(f.Fd()), &st)
+	_ = f.Close()
+	if dErr != nil {
+		return false
+	}
+	next := newFDRef(dupFD)
+	s.fdMu.Lock()
+	if s.curFD == nil {
+		// Session closed concurrently.
+		s.fdMu.Unlock()
+		next.release()
+		return false
+	}
+	old := s.curFD
+	s.curFD = next
+	if sErr == nil {
+		s.backingDev = st.Dev
+		s.backingIno = st.Ino
+	}
+	s.fdMu.Unlock()
+	old.retired.Store(true)
+	old.release()
+	return true
+}
+
+func (s *session) matchesInode(dev, ino uint64) bool {
+	s.fdMu.RLock()
+	ok := s.backingDev == dev && s.backingIno == ino
+	s.fdMu.RUnlock()
+	return ok
+}
+
+func (s *session) closeFD() {
+	s.fdMu.Lock()
+	old := s.curFD
+	s.curFD = nil
+	s.fdMu.Unlock()
+	if old != nil {
+		old.retired.Store(true)
+		old.release()
+	}
 }
 
 func normalizeOpts(file *os.File, opts Options) Options {
@@ -338,8 +493,14 @@ func normalizeOpts(file *os.File, opts Options) Options {
 	if opts.DeadConnTimeoutSeconds == 0 {
 		opts.DeadConnTimeoutSeconds = DefaultDeadConnTimeoutSeconds
 	}
+	if opts.RequestTimeoutSeconds == 0 {
+		opts.RequestTimeoutSeconds = DefaultRequestTimeoutSeconds
+	}
 	if opts.CoalesceMaxSlots <= 0 {
 		opts.CoalesceMaxSlots = DefaultCoalesceMaxSlots
+	}
+	if opts.CoalesceMode == "" {
+		opts.CoalesceMode = CoalesceAuto
 	}
 	if opts.BackendID == "" {
 		opts.BackendID = file.Name()
@@ -421,34 +582,45 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 		return nil, fmt.Errorf("dup %s: %w", file.Name(), err)
 	}
 	actualDIO := hasODirect(dupFD)
-	stripe := resolveCoalesceStripe(dupFD, actualDIO, opts.ReadOnly, opts.CoalesceStripeBytes)
-	var coalescer *writeCoalescer
-	if stripe > 0 {
-		coalescer = newWriteCoalescer(fdBlockIO{fd: dupFD, pool: m.pool}, stripe, opts.CoalesceMaxSlots, m.pool)
+	reqStripe := opts.CoalesceStripeBytes
+	if opts.CoalesceMode == CoalesceOff {
+		reqStripe = -1
 	}
+	stripe := resolveCoalesceStripe(dupFD, actualDIO, opts.ReadOnly, reqStripe)
 
 	s := &session{
-		backingPath: file.Name(),
-		backingDev:  st.Dev,
-		backingIno:  st.Ino,
-		backendID:   opts.BackendID,
-		directIO:    actualDIO,
-		readOnly:    opts.ReadOnly,
-		blockSize:   opts.BlockSize,
-		conns:       opts.Connections,
-		workers:     opts.WorkersPerConn,
-		deadTimeout: opts.DeadConnTimeoutSeconds,
-		fileFD:      dupFD,
-		devFD:       -1,
-		coalescer:   coalescer,
-		pool:        m.pool,
+		backingPath:   file.Name(),
+		backingDev:    st.Dev,
+		backingIno:    st.Ino,
+		backendID:     opts.BackendID,
+		directIO:      actualDIO,
+		readOnly:      opts.ReadOnly,
+		blockSize:     opts.BlockSize,
+		conns:         opts.Connections,
+		workers:       opts.WorkersPerConn,
+		deadTimeout:   opts.DeadConnTimeoutSeconds,
+		reqTimeout:    opts.RequestTimeoutSeconds,
+		reopenBacking: opts.ReopenBacking,
+		curFD:         newFDRef(dupFD),
+		devFD:         -1,
+		pool:          m.pool,
+	}
+	if stripe > 0 {
+		s.coalescer = newWriteCoalescerWithConfig(
+			sessionBlockIO{s: s},
+			stripe,
+			opts.CoalesceMaxSlots,
+			m.pool,
+			m.budget,
+			opts.CoalesceMode == CoalesceSync,
+		)
 	}
 
 	cleanupSession := func() {
 		if s.coalescer != nil {
 			_ = s.coalescer.close()
 		}
-		_ = unix.Close(s.fileFD)
+		s.closeFD()
 	}
 
 	// Prefer Generic Netlink (supports dynamic device indices > nbds_max,
@@ -465,6 +637,10 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 		if reconnect {
 			cleanupSession()
 			return nil, fmt.Errorf("reconnect %s requires NBD netlink: %w", fmt.Sprintf("/dev/nbd%d", reqIndex), nlErr)
+		}
+		if opts.RequireNetlink {
+			cleanupSession()
+			return nil, fmt.Errorf("%w: %v", ErrNetlinkRequired, nlErr)
 		}
 		if err := m.attachIoctl(s, uint64(st.Size)); err != nil {
 			cleanupSession()
@@ -552,7 +728,7 @@ func (m *Manager) attachNetlink(s *session, size uint64, reqIndex int, reconnect
 	}
 	ab.putU64(nbdAttrSizeBytes, size)
 	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
-	ab.putU64(nbdAttrTimeout, DefaultRequestTimeoutSeconds)
+	ab.putU64(nbdAttrTimeout, s.reqTimeout)
 	if s.deadTimeout > 0 {
 		ab.putU64(nbdAttrDeadConnTimeout, s.deadTimeout)
 	}
@@ -693,7 +869,7 @@ func setIoctlDeviceParams(devFD int, s *session, devPath string, blocks int) err
 	if err := unix.IoctlSetInt(devFD, nbdIoctlSetFlags, int(serverFlags(s.readOnly))); err != nil {
 		return fmt.Errorf("NBD_SET_FLAGS %s: %w", devPath, err)
 	}
-	_ = unix.IoctlSetInt(devFD, nbdIoctlSetTimeout, DefaultRequestTimeoutSeconds)
+	_ = unix.IoctlSetInt(devFD, nbdIoctlSetTimeout, int(s.reqTimeout))
 	return nil
 }
 
@@ -760,7 +936,7 @@ func (m *Manager) Resize(devPath string, newSize int64) error {
 	ab.putU32(nbdAttrIndex, uint32(s.index))
 	ab.putU64(nbdAttrSizeBytes, uint64(newSize))
 	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
-	ab.putU64(nbdAttrTimeout, DefaultRequestTimeoutSeconds)
+	ab.putU64(nbdAttrTimeout, s.reqTimeout)
 	if s.deadTimeout > 0 {
 		ab.putU64(nbdAttrDeadConnTimeout, s.deadTimeout)
 	}
@@ -816,7 +992,7 @@ func (m *Manager) DetachMatching(devPath, imagePath, backendID string) error {
 	hasStat := imagePath != "" && unix.Lstat(imagePath, &imgSt) == nil
 
 	s, claimed := m.waitAndClaimDetach(devPath, func(cur *session) bool {
-		return (hasStat && cur.backingDev == imgSt.Dev && cur.backingIno == imgSt.Ino) ||
+		return (hasStat && cur.matchesInode(imgSt.Dev, imgSt.Ino)) ||
 			(backendID != "" && cur.backendID == backendID)
 	})
 	if !claimed {
@@ -862,10 +1038,10 @@ func nbdBackendMatches(sysBlockDir string, idx int, backendID string) bool {
 	return got != "" && got == backendID
 }
 
-// Close stops all in-process NBD servers during node plugin shutdown. Netlink
-// devices configured with DeadConnTimeout > 0 are left paused (not
-// disconnected) so mounted volumes survive plugin restarts and are reconnected
-// by the replacement process.
+// Close stops all in-process NBD servers concurrently during node plugin
+// shutdown. Netlink devices configured with DeadConnTimeout > 0 are left
+// paused (not disconnected) so mounted volumes survive plugin restarts and are
+// reconnected by the replacement process.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	list := make([]*session, 0, len(m.sessions))
@@ -874,10 +1050,14 @@ func (m *Manager) Close() {
 		delete(m.sessions, k)
 	}
 	m.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, s := range list {
 		disconnect := !s.netlink || s.deadTimeout == 0
-		_ = s.detach(disconnect)
+		wg.Go(func() {
+			_ = s.detach(disconnect)
+		})
 	}
+	wg.Wait()
 }
 
 // IsBackingFile reports whether devPath is currently served by this manager
@@ -891,7 +1071,7 @@ func (m *Manager) IsBackingFile(devPath, imagePath string) (bool, error) {
 	s := m.sessions[devPath]
 	m.mu.Unlock()
 	if s != nil {
-		return s.backingDev == imgSt.Dev && s.backingIno == imgSt.Ino, nil
+		return s.matchesInode(imgSt.Dev, imgSt.Ino), nil
 	}
 	return false, nil
 }
@@ -906,7 +1086,7 @@ func (m *Manager) FindByBackingFile(imagePath string) ([]Device, error) {
 	defer m.mu.Unlock()
 	var out []Device
 	for _, s := range m.sessions {
-		if s.backingDev == imgSt.Dev && s.backingIno == imgSt.Ino {
+		if s.matchesInode(imgSt.Dev, imgSt.Ino) {
 			out = append(out, Device{
 				Path:        s.devPath,
 				Number:      s.index,
@@ -935,6 +1115,14 @@ func (s *session) startServers(userFDs []int) {
 	}
 }
 
+func (s *session) stopReadUserSockets() {
+	s.mu.Lock()
+	for fd := range s.userFDs {
+		_ = unix.Shutdown(fd, unix.SHUT_RD)
+	}
+	s.mu.Unlock()
+}
+
 func (s *session) stopUserSockets() {
 	s.mu.Lock()
 	for fd := range s.userFDs {
@@ -960,6 +1148,8 @@ func (s *session) closeUserFD(fd int) {
 	s.mu.Unlock()
 }
 
+const gracefulDrainTimeout = 5 * time.Second
+
 func (s *session) detach(disconnect bool) error {
 	s.opMu.Lock()
 	if s.closed {
@@ -980,25 +1170,35 @@ func (s *session) detach(disconnect bool) error {
 			_ = unix.IoctlSetInt(s.devFD, nbdIoctlClearSock, 0)
 		}
 	}
-	// Stop accepting new requests and drain all in-flight worker goroutines
-	// BEFORE flushing the write coalescer and fdatasyncing the backing file;
-	// otherwise writes accepted while shutting down would sit unflushed when
-	// fileFD closes.
-	s.stopUserSockets()
+	// Half-close reads first (SHUT_RD) so serveConn stops accepting new kernel
+	// requests while workers finish delivering replies for already-read
+	// in-flight requests. Fall back to SHUT_RDWR after gracefulDrainTimeout so
+	// a wedged socket cannot block shutdown.
+	s.stopReadUserSockets()
 	if s.doItDone != nil {
 		select {
 		case <-s.doItDone:
-		case <-time.After(5 * time.Second):
+		case <-time.After(gracefulDrainTimeout):
 		}
 	}
-	s.wg.Wait()
+	drained := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(gracefulDrainTimeout):
+		s.stopUserSockets()
+		<-drained
+	}
 
 	var flushErr error
 	if s.coalescer != nil {
 		flushErr = s.coalescer.close()
 	}
-	if !s.readOnly {
-		if syncErr := unix.Fdatasync(s.fileFD); syncErr != nil && flushErr == nil {
+	if !s.readOnly && !s.fenced.Load() {
+		if syncErr := (sessionBlockIO{s: s}).fdatasync(); syncErr != nil && flushErr == nil {
 			flushErr = syncErr
 		}
 	}
@@ -1006,8 +1206,8 @@ func (s *session) detach(disconnect bool) error {
 		_ = unix.Close(s.devFD)
 		s.devFD = -1
 	}
-	closeErr := unix.Close(s.fileFD)
-	return errors.Join(flushErr, closeErr)
+	s.closeFD()
+	return flushErr
 }
 
 type nbdReq struct {
@@ -1027,7 +1227,7 @@ func validNBDRange(from uint64, length uint32) bool {
 	return uint64(length) <= uint64(math.MaxInt64)-from
 }
 
-func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte, opErr error) {
+func (s *session) execReq(rawIO sessionBlockIO, r nbdReq) (rbp *[]byte, rdata []byte, opErr error) {
 	fua := r.flags&nbdCmdFlagFUA != 0
 	switch r.cmd {
 	case nbdCmdRead:
@@ -1038,12 +1238,12 @@ func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte,
 		if s.coalescer != nil {
 			opErr = s.coalescer.read(rdata, int64(r.from))
 		} else {
-			opErr = preadFull(s.fileFD, rdata, int64(r.from))
+			opErr = rawIO.pread(rdata, int64(r.from))
 		}
 		return rbp, rdata, opErr
 	case nbdCmdWrite:
 		defer s.pool.put(r.bp)
-		if s.readOnly {
+		if s.readOnly || s.fenced.Load() {
 			return nil, nil, unix.EROFS
 		}
 		if !validNBDRange(r.from, r.length) {
@@ -1052,23 +1252,26 @@ func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte,
 		if s.coalescer != nil {
 			return nil, nil, s.coalescer.write(r.data, int64(r.from), fua)
 		}
-		if err := pwriteFull(s.fileFD, r.data, int64(r.from)); err != nil {
+		if err := rawIO.pwrite(r.data, int64(r.from)); err != nil {
 			return nil, nil, err
 		}
 		if fua {
-			return nil, nil, unix.Fdatasync(s.fileFD)
+			return nil, nil, rawIO.fdatasync()
 		}
 		return nil, nil, nil
 	case nbdCmdFlush:
 		if s.readOnly {
 			return nil, nil, nil
 		}
+		if s.fenced.Load() {
+			return nil, nil, unix.EROFS
+		}
 		if s.coalescer != nil {
 			return nil, nil, s.coalescer.flush()
 		}
-		return nil, nil, unix.Fdatasync(s.fileFD)
+		return nil, nil, rawIO.fdatasync()
 	case nbdCmdTrim:
-		if s.readOnly {
+		if s.readOnly || s.fenced.Load() {
 			return nil, nil, unix.EROFS
 		}
 		if !validNBDRange(r.from, r.length) {
@@ -1079,7 +1282,7 @@ func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte,
 		}
 		return nil, nil, rawIO.punchHole(int64(r.from), int64(r.length))
 	case nbdCmdWriteZeroes:
-		if s.readOnly {
+		if s.readOnly || s.fenced.Load() {
 			return nil, nil, unix.EROFS
 		}
 		if !validNBDRange(r.from, r.length) {
@@ -1098,7 +1301,7 @@ func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte,
 func (s *session) serveConn(sfd int) {
 	defer s.closeUserFD(sfd)
 
-	rawIO := fdBlockIO{fd: s.fileFD, pool: s.pool}
+	rawIO := sessionBlockIO{s: s}
 	var writeMu sync.Mutex
 	reqCh := make(chan nbdReq, 256)
 	var workersWG sync.WaitGroup

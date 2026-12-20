@@ -39,8 +39,9 @@ type LinuxHost struct {
 }
 
 var (
-	_ Host    = (*LinuxHost)(nil)
-	_ NBDHost = (*LinuxHost)(nil)
+	_ Host          = (*LinuxHost)(nil)
+	_ NBDHost       = (*LinuxHost)(nil)
+	_ SelfFenceHost = (*LinuxHost)(nil)
 
 	linuxHostNBDMu sync.Mutex
 )
@@ -95,6 +96,16 @@ func (h *LinuxHost) DetachNBDMatching(devPath, image, backendID string) error {
 // NBDMatches reports whether devPath is currently served for image.
 func (h *LinuxHost) NBDMatches(devPath, image string) (bool, error) {
 	return h.nbdManager().IsBackingFile(devPath, image)
+}
+
+// FenceNBD blocks all mutating I/O on devPath during local self-fencing.
+func (h *LinuxHost) FenceNBD(devPath string) error {
+	return h.nbdManager().Fence(devPath)
+}
+
+// SetNBDCoalesceMemoryLimit configures the node-wide NBD coalescer memory cap.
+func (h *LinuxHost) SetNBDCoalesceMemoryLimit(limitBytes int64) {
+	h.nbdManager().SetCoalesceMemoryLimit(limitBytes)
 }
 
 // CloseNBD stops all in-process NBD servers on plugin shutdown.
@@ -421,6 +432,41 @@ func (LinuxHost) Thaw(path string) error { return loopdev.Thaw(path) }
 
 // Trim discards free blocks of the filesystem at path.
 func (LinuxHost) Trim(path string, minLen uint64) (uint64, error) { return loopdev.Trim(path, minLen) }
+
+// RemountReadOnly remounts an active filesystem mount read-only to self-fence
+// local writes after a node fails to renew its lease before TTL expiry.
+func (LinuxHost) RemountReadOnly(target string) error {
+	if st, err := os.Lstat(target); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("remount target %s: %w", target, ErrSymlink)
+	}
+	if err := unix.Mount("", target, "", unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		return fmt.Errorf("remount %s read-only: %w", target, err)
+	}
+	return nil
+}
+
+// CheckFSHealth verifies that a mounted filesystem has not entered a silent
+// kernel shutdown state (notably XFS_FORCED_SHUTDOWN, which stays rw in
+// /proc/self/mountinfo unlike ext4 errors=remount-ro).
+func (LinuxHost) CheckFSHealth(path string, fsType FSType) error {
+	if fsType != FSTypeXFS {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	// On XFS, fsync on the mount root directory returns EIO immediately once
+	// xfs_is_shutdown(mp) is true, without creating or modifying any file.
+	if err := unix.Fsync(int(f.Fd())); err != nil {
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EROFS) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
 
 // Statfs reports usage of the filesystem at path.
 func (LinuxHost) Statfs(path string) (Usage, error) {

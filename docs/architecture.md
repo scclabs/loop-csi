@@ -35,19 +35,22 @@
 ```text
 <pool_root>/                                       # 共享并行文件系统目录（GPFS / NFS / CephFS / Lustre）
 ├── volumes/<h0>/<h1>/<volume>/                    # 活跃持久卷（10^6 卷时单叶目录仍 <= 数十条目）
-│   ├── disk.img                                   # 稀疏 ext4/xfs（或未格式化 Block / LUKS2）镜像，F_OFD_SETLK 锁目标
+│   ├── disk.img                                   # 稀疏或 preallocate 预分配镜像，F_OFD_SETLK 锁目标
 │   ├── disk.img.lease                             # 静态读写归属声明（node、bootID、volumeID、device、acquired），仅发布写入一次
 │   ├── volume.json                                # 创建元数据（capacity、copyMethod、source、VolumeParams）
 │   ├── attrs.json                                 # 可选可变参数覆盖（trim 配置、cgroup v2 QoS 限速）
+│   ├── .meta.lock                                 # OFD 锁，串行化扩容与属性修改对 volume.json/attrs.json 的并发写
+│   ├── .fs.initialized                            # 加密文件系统首格式化标记，防止后续超级块受损时误触发 mkfs
 │   ├── uuid.pending                               # 临时标记：XFS 在线快照脏日志待首次读写发布时重放并重置 UUID
 │   └── .snap/<snap>/                              # （仅 cephfs-snapdir 策略）CephFS 原生快照视图
-├── snapshots/<h0>/<h1>/<snap>/{disk.img,meta.json}# reflink / 稀疏拷贝快照存储区
+├── snapshots/<h0>/<h1>/<snap>/{disk.img,meta.json}# reflink / 稀疏拷贝快照存储区（恢复时加共享锁、删除时加互斥锁）
 ├── ephemeral/<h0>/<h1>/<volume>/                  # CSI 内联临时卷（仅开启 Ephemeral 生命周期时使用）
 ├── .nodes/
-│   ├── <node>.lease                               # 节点聚合租约：每节点每存储池唯一心跳文件（默认 10s 续期 / 45s 过期）
+│   ├── <node>.lease                               # 节点聚合租约：每节点每存储池唯一心跳文件（默认 10s 续期 / 90s 过期）
 │   └── <node>/inbox/                              # 控制器 -> 节点控制信箱：<volume>.freeze、<volume>.attrs
 ├── .staging/                                      # 大体积镜像临时文件（格式化/拷贝重命名前暂存区，GC 定点扫描）
 ├── .templates/                                    # 预格式化模板镜像缓存（按 fsType/容量/mkfs 参数键控，每池上限 64 个）
+├── .trash/                                        # 删除回收站（开启 --trash-retention 时暂存软删除卷，到期由 GC 清理）
 └── .gc.lock                                       # OFD 锁，多副本控制器选举唯一执行后台 GC 的 Leader 副本
 ```
 
@@ -60,9 +63,11 @@
 
 由于底层存储池天然是 `ReadWriteMany` 共享文件系统，`loop-csi` 在三个独立层次强制保障单写互斥：
 
-1. **内核分布式 OFD 锁（`F_OFD_SETLK`）**：`NodePublishVolume` 在打开 `disk.img` 的文件描述（open file description）上获取 `F_WRLCK`（只读挂载为 `F_RDLCK`），并将该持锁 fd 直接交给内核 `loop` 驱动（`LOOP_CONFIGURE`）或由用户态 NBD 会话复制持有（`F_DUPFD_CLOEXEC`）。由于 OFD 锁绑定在内核 `struct file` 而非进程 PID，`loop` 模式下跨节点锁在 DaemonSet 重启期间持续生效并在卸载时随 `LO_FLAGS_AUTOCLEAR` 自动释放；`nbd` 模式下节点重启期间由内核 `NBD_ATTR_DEAD_CONN_TIMEOUT` 暂停设备等待新进程重取锁并无损重连。只读 `raw` 发布不挂载文件系统，其只读 loop 设备关闭 autoclear 并在 unpublish 时显式解绑。
-2. **静态卷声明与每节点聚合租约**：读写发布仅写入一次 `disk.img.lease`。存活性由 `<pool>/.nodes/<node>.lease` 统一维持——每节点单一代理协程每 `leaseInterval`（默认 `10s`）为该节点在该存储池中的所有卷续期一次。只要声明自身时间戳在 `leaseTTL`（默认 `45s`）内，或持有者节点租约未过期且 `bootID` 一致（防止节点重启后延续旧声明），即视为有效。由此将空闲共享文件系统心跳 I/O 从“每卷一次写”收敛为“**每节点每池一次小写入**”（依赖节点间 NTP/chrony 时钟同步）。卸载时严格先停卷协程再删声明；节点无活跃卷时自动清理对应节点租约；续期连续失败超 `leaseTTL` 时 `NodeGetVolumeStats` 将卷标为 `Abnormal`。
+1. **内核分布式 OFD 锁（`F_OFD_SETLK`）**：`NodePublishVolume` 在打开 `disk.img` 的文件描述（open file description）上获取 `F_WRLCK`（只读挂载为 `F_RDLCK`），并将该持锁 fd 直接交给内核 `loop` 驱动（`LOOP_CONFIGURE`）或由用户态 NBD 会话复制持有（`F_DUPFD_CLOEXEC`）。由于 OFD 锁绑定在内核 `struct file` 而非进程 PID，`loop` 模式下跨节点锁在 DaemonSet 重启期间持续生效并在卸载时随 `LO_FLAGS_AUTOCLEAR` 自动释放；`nbd` 模式下节点重启期间由内核 `NBD_ATTR_DEAD_CONN_TIMEOUT`（默认 `60s`）暂停设备等待新进程重取锁并无损重连。只读 `raw` 发布不挂载文件系统，其只读 loop 设备关闭 autoclear 并在 unpublish 时显式解绑。
+2. **静态卷声明、每节点聚合租约与主动自隔离（Self-Fencing）**：读写发布仅写入一次 `disk.img.lease`。存活性由 `<pool>/.nodes/<node>.lease` 统一维持——每节点单一代理协程每 `leaseInterval`（默认 `10s`）为该节点在该存储池中的所有卷续期一次。`leaseTTL` 默认 **`90s`**（启动强校验严格大于 `nbdDeadConnTimeout`），消除 NBD 重启窗口内被其他节点提前抢占的风险；控制器与节点在判断租约活性时通过共享文件系统服务端探测时间（`poolServerNow`）与 `mtime` 比对，避免跨节点 NTP 漂移导致误判。同时开启 `--self-fence=true`（默认）时，若某存储池连续续期失败逼近租约失效阈值，节点将主动自隔离该池下所有活跃读写卷（NBD 会话阻塞后续写/Flush 返回 `EIO`，Loop 挂载执行 `MS_REMOUNT|MS_RDONLY`），在脑裂发生前切断陈旧写通路并通过 `NodeGetVolumeStats` 上报 `self_fenced` 异常。
 3. **`ext4` 多挂载保护（`mmp`）**：`ext4` 卷默认启用（可通过 `mmp: "false"` 关闭），在文件系统超级块层提供第三道防双写保险。
+
+所有原子元数据与镜像重命名操作（`writeFileAtomic`、`createSparseTempIn`、`copyImageIn`）在 `os.Rename` 后均同步执行父目录 `fsync`（`syncDir`），防止宿主机或存储节点骤停导致目录项丢失。
 
 ---
 
@@ -101,14 +106,17 @@ flowchart LR
 `pkg/nbddev` 在 `loop-csi-node` 进程内以纯 Go 实现高性能多连接 NBD 服务端，彻底突破 GPFS 上缓冲 `loop` 的性能天花板：
 
 * **安全开启 GPFS `O_DIRECT` + `blk-mq` 多队列并发**：每个 NBD 设备默认建立 **8 条 `AF_UNIX` socket × 16 workers**（`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` 16 MiB、`writev` 合并响应头与载荷、页对齐 `sync.Pool` 缓冲、sysfs 调优 `max_sectors_kb=4096` / `read_ahead_kb=4096` / `scheduler=none` / `nomerges=0` / `wbt_lat_usec=0`）。所有 `pread`/`pwrite` 均在具备完整地址空间（`current->mm != NULL`）的用户态进程中执行，在 GPFS 上开启 `O_DIRECT` **100% 安全**，将 Raw Block 4K 随机读由 `1,084` 提升至 **`45,497 IOPS`（42×）**，Filesystem 4K 随机读提升至 **`50,179 IOPS`（原生 GPFS 的 98%）**。
-* **GPFS 4 MiB 对齐顺序写合并器（`pkg/nbddev/coalesce.go`）**：当 `O_DIRECT` 生效且底层文件系统块大小 $\ge 1\text{ MiB}$（如 GPFS 4 MiB 块）时自动启用。将连续小于 4 MiB 的顺序写（含 `ext4` 384 KiB 写回与 1 MiB 顺序流）聚合成 4 MiB 整块对齐 `pwrite` 后下发，消除未写入区段的 4 MiB RMW 惩罚（2 GiB 缓冲写回 + `umount` 由 `273s` 缩短至 `5.38s`）：
-  * 单卷脏条带槽位上限 `8 × 4 MiB = 32 MiB`，空闲 `30 ms` 自动刷盘；
-  * 小块随机写走原子无锁快路径（`activeCount == 0` 零锁零拷贝）；
-  * 写后读、FUA、Flush 与 `NBD_CMD_TRIM`（下推 `FALLOC_FL_PUNCH_HOLE`）均强制同步刷盘或失效对应条带，保证严格线性一致性。
+* **GPFS 4 MiB 对齐写合并器与零丢数模式（`pkg/nbddev/coalesce.go`）**：当 `O_DIRECT` 生效且底层文件系统块大小 $\ge 1\text{ MiB}$（如 GPFS 4 MiB 块）时，支持三种模式（`writeCoalesce: auto | sync | off`）：
+  * `auto`（默认）：将连续小于 4 MiB 的顺序写聚合成 4 MiB 整块对齐 `pwrite` 后下发，消除未写入区段的 4 MiB RMW 惩罚；单卷脏条带槽位上限 `8 × 4 MiB = 32 MiB`，空闲 `30 ms` 自动刷盘；
+  * `sync`（零未落盘 ACK 组提交模式）：同条带并发写仍合并为 4 MiB 整块写入，但每个写请求均等待对应 `pwrite` 真正落盘完成后才向内核返回 ACK，兼顾大块写入聚合与严格 RPO=0；
+  * `off`：关闭合并器，严格直通 `O_DIRECT` `pwrite`；
+  * **全局内存预算与故障安全**：节点级共享脏内存上限（`--nbd-coalesce-memory-limit`，默认 `128Mi`）避免多卷并发写引发 OOM；底层瞬时错误（`EINTR`/`EAGAIN`/`ESTALE`）自动重试最多 3 次而不丢弃脏缓冲；写失败条带会被锁存（`failedBlks`），在显式 `FLUSH` 报告错误前阻止读请求读到过期旧数据；
+  * **句柄失效透明自愈（`ESTALE` Reopen）**：当底层 NFS/GPFS 发生句柄失效返回 `ESTALE` 时，NBD 会话在引用计数保护下通过回调复检自隔离、路径安全与租约状态后自动重开 `disk.img` 并重取 `F_OFD_SETLK` 锁，单次透明重试 I/O，不中断上层业务。
 * **Generic Netlink 无上限设备、在线扩容与零中断重启重连**：
-  * 开启 `node.hostNetwork: true` 时，`pkg/nbddev` 直接访问宿主机 Linux Generic Netlink `nbd` 家族，支持**突破 `nbds_max=16` 动态分配任意 `/dev/nbdN`**；未开启 `hostNetwork` 时自动优雅降级为 `/dev/nbd0..15` ioctl 模式。
+  * 开启 `node.hostNetwork: true` 时，`pkg/nbddev` 直接访问宿主机 Linux Generic Netlink `nbd` 家族，支持**突破 `nbds_max=16` 动态分配任意 `/dev/nbdN`**；可通过 `--nbd-require-netlink=true` 禁止静默降级至 `/dev/nbd0..15` ioctl 模式。
+  * **请求超时宽限**：单次 NBD 请求超时默认提升至 `120s`（`--nbd-request-timeout`），可平滑吸收 GPFS/NFS 瞬时 failover 抖动而不触发内核中止 I/O 与文件系统只读重挂。
   * **在线扩容**：`Manager.Resize` 仅通过 `NBD_CMD_RECONFIGURE` 原地更新 `NBD_ATTR_SIZE_BYTES`（不替换活跃 socket），配合 `resize2fs` / `xfs_growfs` 实现零断流在线扩容。
-  * **零中断插件重启恢复**：节点插件优雅退出（`Close()`）时仅关闭用户态 socket 而不发送 `NBD_CMD_DISCONNECT`，内核在 `NBD_ATTR_DEAD_CONN_TIMEOUT=60s` 宽限期内保持文件系统挂载并挂起新 I/O；新节点 Pod 启动后在 3–4 ms 内重新加锁并通过 `NBD_CMD_RECONFIGURE` 替换全部死 socket 恢复服务：
+  * **并行零中断插件重启恢复**：节点插件收到 `SIGTERM` 时立即标记停止态（跳过长耗时周期 `FITRIM` 等待），对全部 NBD 会话**并行**执行优雅半关闭（先 `SHUT_RD` 等待最多 5s 让在途回复写完，再全量刷盘与 `fdatasync`，不发送 `NBD_CMD_DISCONNECT`），配合默认 `terminationGracePeriodSeconds: 90` 彻底避免 kubelet `SIGKILL`；内核在 `NBD_ATTR_DEAD_CONN_TIMEOUT=60s`（严格小于 `leaseTTL=90s`）宽限期内保持挂载并暂停 I/O；新节点 Pod 启动后并发恢复（优先重连 NBD 卷，单次重连失败自动后台指数退避重试直至超时）并在 `readinessProbe` / `startupProbe` 通过后放行滚动升级下一节点：
 
 ```mermaid
 sequenceDiagram
@@ -145,8 +153,9 @@ sequenceDiagram
   * `ext4`（默认）：`mkfs.ext4 -F -q -b 4096 -m <reservedBlocksPercentage, 默认 0> [-i <bytesPerInode>] -O ^orphan_file,metadata_csum_seed[,mmp] -E lazy_itable_init=1,lazy_journal_init=1,nodiscard[,mmp_update_interval=5]`，配合 `e2fsck -p` 与 `resize2fs`。对于启用 `metadata_csum_seed` 的 `ext4` 镜像，驱动在**进程内直接重写主备超级块 UUID 并将 MMP 块置为干净态**（耗时约 `1 ms`，无需调用 `tune2fs` 且无 MMP 等待），使在线快照恢复卷与源卷可在同节点 3 秒内并发挂载；其余镜像回退 `tune2fs -U random`。
   * `xfs`：`mkfs.xfs -f -b size=4096 -s size=4096`，配合 `xfs_growfs` 与 `xfs_admin`。针对在线拷贝产生脏日志时 `xfs_admin -U generate` 退出码 0 却未改 UUID 的边界，驱动回读校验超级块，若未变则写 `uuid.pending` 标记，由节点在首次读写发布前通过 `nouuid` 挂载/卸载重放日志后再完成 UUID 重置。
 * **模板镜像池（`--image-templates`，默认开启）**：按文件系统、容量与 mkfs 参数组合缓存预格式化模板于 `<pool>/.templates/`（每池上限 64 个）；后续同规格建卷直接克隆模板（支持 reflink 用 `FICLONE`，否则按 **16 MiB 分块**执行 `SEEK_DATA`/`SEEK_HOLE` 稀疏拷贝，已移除 `postCopy` 前冗余 `fsync`）并重置 UUID，异常时自动回退直接格式化。
-* **挂载选项白名单**：挂载前按 `fsType` 执行 `ValidateMountFlags` 严格白名单校验，拒绝空值、逗号、空白、NUL 及未知选项。
-* **LUKS2 卷级加密（`encrypted: "true"`）**：通过 `cryptsetup --type luks2 --key-file -` 经 stdin 传递口令（绝不落盘或出现在命令行/日志），映射设备名为 `loop-csi-<sha256[:16]>`。口令由 kubelet 通过 `NodePublishVolumeRequest.Secrets` 直传节点，控制器 `ClusterRole` **零 `secrets` RBAC 权限**。
+* **挂载选项白名单**：挂载前按 `fsType` 执行 `ValidateMountFlags` 严格白名单校验，拒绝空值、逗号、空白、NUL、未知选项以及会破坏写持久化保证的不安全选项（`barrier=0`、`nobarrier`、`data=writeback`）。
+* **预分配厚置备（`preallocate: "true"`）**：建卷与扩容时通过 `fallocate(2)` 预先分配完整后端物理块并落盘，彻底避免稀疏镜像超售导致的底层存储池 `ENOSPC` 写失败与文件系统强制只读。
+* **LUKS2 卷级加密（`encrypted: "true"`）与防误格式化保护**：通过 `cryptsetup --type luks2 --key-file -` 经 stdin 传递口令（绝不落盘或出现在命令行/日志），映射设备名为 `loop-csi-<sha256[:16]>`。口令由 kubelet 通过 `NodePublishVolumeRequest.Secrets` 直传节点，控制器 `ClusterRole` **零 `secrets` RBAC 权限**。加密文件系统首次格式化后会写入 `.fs.initialized` 哨兵标记，后续若因底层异常导致主超级块暂时不可读，节点直接返回 `DataLoss` 拒绝重新 `mkfs`，防止数据被覆盖清空。
 * **单卷 cgroup v2 QoS**：启用 `podInfoOnMount: true` 且挂载 `/sys/fs/cgroup` 时，节点解析 Pod cgroup v2 目录（兼容 cgroupfs 与 systemd slice，缓存路径并限制回退遍历深度为 5 层），向 `io.max` 写入 `<major>:<minor> rbps=... wbps=... riops=... wiops=...`（LUKS2 卷同时作用于 `dm-crypt` 与底层设备）。通过 `VolumeAttributesClass` 下发的变更持久化至 `attrs.json` 并经信箱即时生效。
 
 ---
@@ -154,7 +163,8 @@ sequenceDiagram
 ## 6. 控制器高可用、在线冻结与控制面规模优化
 
 * **高可用与拓扑容量调度**：默认 2 副本控制器（`RollingUpdate` + 软 `podAntiAffinity` + `PodDisruptionBudget(minAvailable: 1)`），sidecar 启用 K8s 选主。启用 `--enable-topology=true`（默认）时声明 `<driverName>/pool-<pool>` 拓扑键兼容 `WaitForFirstConsumer`；启用 `storageCapacity: true` 时结合 `--pool-reserve-percent` 与 `--overprovision-ratio` 上报 `CSIStorageCapacity`。
-* **宿主机侧自动在线冻结（`allowLiveCopy` / `allowLiveClone`）**：对读写挂载中的卷创建快照/克隆默认拒绝，除非开启 `allowLiveCopy` / `allowLiveClone` 或适用原子 `reflink` / `cephfs-snapdir`。开启后控制器经节点信箱自动协调 `FIFREEZE`/`FITHAW`：
+* **宿主机侧自动在线冻结（`allowLiveCopy` / `allowLiveClone`）与 Fail-Closed 一致性保护**：对读写挂载中的卷创建快照/克隆默认拒绝，除非开启 `allowLiveCopy` / `allowLiveClone` 或适用原子 `reflink` / `cephfs-snapdir`。开启后控制器经节点信箱自动协调 `FIFREEZE`/`FITHAW`；若持锁节点未在 `freezeWait` 内响应 `freeze.ack`（默认返回 `Aborted` 供 sidecar 重试）或源卷为无法内核冻结的原始块卷（默认返回 `FailedPrecondition`），系统默认 **fail-closed 拒绝降级为非冻结拷贝**，仅在 StorageClass/SnapshotClass 显式设置 `allowUnfrozenLiveCopy: "true"` 时才允许回退为崩溃一致性拷贝。
+* **快照并发读/删锁保护、元数据互斥与删除回收站**：从快照恢复卷时对快照 `disk.img` 持有共享 OFD 锁（`F_RDLCK`），`DeleteSnapshot` 则要求独占锁（`F_WRLCK`），避免恢复过程中快照被并发删毁；扩容与 `ControllerModifyVolume` 通过每卷 `.meta.lock` OFD 锁串行化保护 `volume.json`/`attrs.json`；配置 `--trash-retention` 后 `DeleteVolume` 将卷原子移入 `<pool>/.trash/`，到期由 GC 清理，期间可通过 `loop-csi inspect --restore-trash` 完整恢复。
 
 ```mermaid
 sequenceDiagram
@@ -196,7 +206,7 @@ sequenceDiagram
 | 特性 | IBM Storage Scale (GPFS) | VAST Data (NFS) | CephFS (`ceph.ko`) |
 | :--- | :--- | :--- | :--- |
 | **`ioBackend` 与 `directIO`** | **`ioBackend: nbd` 或 `auto`（推荐）**：安全启用 `directIO: required` + 4 MiB 对齐写合并器；配合 `node.hostNetwork: true` 支持无上限 `/dev/nbdN`、在线扩容与零中断重启重连，并发 4K 随机读提升 **11–42×**。<br>**`ioBackend: loop`（默认）**：必须设为 `"off"`（或 `preferred`），`statfs(0x47504653)` 保护会拦截 `O_DIRECT` 防止 `mmfs26 dioRdWr` 崩溃（需确认宿主机内核不受 IBM APAR `IJ60020` 影响）。 | 推荐 `ioBackend: loop` + `directIO: required`（已在 VAST NFSv3 验证 `DIO=1`；生产建议 `nfsvers=4.1/4.2` + `hard`）。 | 推荐 `ioBackend: loop` + `directIO: required` / `preferred`。 |
-| **跨节点 OFD 锁** | 已验证（GPFS 分布式令牌锁 + 45s 节点租约）。 | 已验证（切勿使用 `nolock`）。 | MDS 会话锁。 |
+| **跨节点 OFD 锁** | 已验证（GPFS 分布式令牌锁 + 90s 节点租约 + 服务端时钟校准 + 主动自隔离）。 | 已验证（切勿使用 `nolock`）。 | MDS 会话锁。 |
 | **`FITRIM` 空间回收** | 已验证（`loop` 与 `nbd` 均通过 `FALLOC_FL_PUNCH_HOLE` 实测回收空闲块）。 | NFSv3 / v4.1 不支持回收；NFSv4.2 取决于服务端 `DEALLOCATE` 支持。 | 支持（RADOS 对象打洞回收）。 |
 | **快照策略** | `auto` / `copy`（在线卷由控制器经信箱自动协调 `FIFREEZE`/`FITHAW`）。 | `auto`（NFSv4.2 支持 `CLONE` 时使用 `reflink`，否则回退 16 MiB 稀疏拷贝）。 | `cephfs-snapdir`（`.snap/<name>`）。 |
 
@@ -212,4 +222,4 @@ sequenceDiagram
 * **暂存区**：仅镜像级别大临时文件放入 `.staging/`；小元数据临时文件留在目标同级目录，确保单目录原子重命名。
 * **`openat2`**：覆盖存储池与状态目录下所有文件打开；目录创建/重命名/删除仍先逐级 `Lstat` 校验再按路径执行，且存储池根目录按次打开不长期持有 fd，防止共享文件系统重新挂载后旧 fd 失效。
 * **内存索引**：每池每种对象采用单一有序切片 + 无锁 Singleflight 按 TTL 刷新（百万卷单页查询约 `1.26 µs`），无需 64 路分片。
-* **加密、快照元数据与租约参数**：LUKS2 实际采用 `argon2id` 64 MiB 内存配额并配合全局 2 并发信号量（未使用 `mlock`）；文件快照元数据文件名为 `meta.json`；默认节点租约过期阈值 `leaseTTL` 为 `45s`。
+* **加密、快照元数据与租约参数**：LUKS2 实际采用 `argon2id` 64 MiB 内存配额并配合全局 2 并发信号量（未使用 `mlock`）；文件快照元数据文件名为 `meta.json`；默认节点租约过期阈值 `leaseTTL` 为 `90s`（严格大于默认 `60s` NBD 断连重连宽限期）。

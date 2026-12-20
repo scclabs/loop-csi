@@ -8,7 +8,43 @@
 {{- $nodeHealthPort = int .Values.node.healthPort }}
 {{- end }}
 {{- $leaseInterval := .Values.leaseInterval | default "10s" }}
-{{- $leaseTTL := .Values.leaseTTL | default "45s" }}
+{{- $leaseTTL := .Values.leaseTTL | default "90s" }}
+{{- $trashRetention := "0" }}
+{{- if and (hasKey .Values "trashRetention") (ne (kindOf .Values.trashRetention) "invalid") (ne (toString .Values.trashRetention) "") }}
+{{- $trashRetention = include "loop-csi.numOrStr" .Values.trashRetention }}
+{{- end }}
+{{- $selfFence := true }}
+{{- if and (hasKey .Values "selfFence") (ne (kindOf .Values.selfFence) "invalid") (ne (toString .Values.selfFence) "") }}
+{{- $selfFence = eq (include "loop-csi.boolParam" .Values.selfFence) "true" }}
+{{- end }}
+{{- $nbd := .Values.nbd | default dict }}
+{{- $nbdDeadConnTimeout := "0" }}
+{{- if and (hasKey $nbd "deadConnTimeout") (ne (kindOf $nbd.deadConnTimeout) "invalid") (ne (toString $nbd.deadConnTimeout) "") }}
+{{- $nbdDeadConnTimeout = include "loop-csi.numOrStr" $nbd.deadConnTimeout }}
+{{- end }}
+{{- $nbdRequestTimeout := "120s" }}
+{{- if and (hasKey $nbd "requestTimeout") (ne (kindOf $nbd.requestTimeout) "invalid") (ne (toString $nbd.requestTimeout) "") }}
+{{- $nbdRequestTimeout = include "loop-csi.numOrStr" $nbd.requestTimeout }}
+{{- end }}
+{{- $nbdCoalesceMemoryLimit := "128Mi" }}
+{{- if and (hasKey $nbd "coalesceMemoryLimit") (ne (kindOf $nbd.coalesceMemoryLimit) "invalid") (ne (toString $nbd.coalesceMemoryLimit) "") }}
+{{- $nbdCoalesceMemoryLimit = include "loop-csi.numOrStr" $nbd.coalesceMemoryLimit }}
+{{- end }}
+{{- $nbdRequireNetlink := false }}
+{{- if and (hasKey $nbd "requireNetlink") (ne (kindOf $nbd.requireNetlink) "invalid") (ne (toString $nbd.requireNetlink) "") }}
+{{- $nbdRequireNetlink = eq (include "loop-csi.boolParam" $nbd.requireNetlink) "true" }}
+{{- end }}
+{{- if and $nbdRequireNetlink (not (and .Values.node .Values.node.hostNetwork)) }}
+{{- fail "nbd.requireNetlink=true requires node.hostNetwork=true so the node plugin can reach the host Linux Generic Netlink nbd family" }}
+{{- end }}
+{{- $ctrlGrace := 60 }}
+{{- if and .Values.controller (hasKey .Values.controller "terminationGracePeriodSeconds") (ne (kindOf .Values.controller.terminationGracePeriodSeconds) "invalid") (ne (toString .Values.controller.terminationGracePeriodSeconds) "") }}
+{{- $ctrlGrace = int .Values.controller.terminationGracePeriodSeconds }}
+{{- end }}
+{{- $nodeGrace := 90 }}
+{{- if and .Values.node (hasKey .Values.node "terminationGracePeriodSeconds") (ne (kindOf .Values.node.terminationGracePeriodSeconds) "invalid") (ne (toString .Values.node.terminationGracePeriodSeconds) "") }}
+{{- $nodeGrace = int .Values.node.terminationGracePeriodSeconds }}
+{{- end }}
 {{- $logLevel := .Values.logLevel | default "info" }}
 {{- $opTimeout := .Values.operationTimeout | default "600s" }}
 {{- $image := printf "%s:%s" .Values.image.repository (toString (default .Chart.AppVersion .Values.image.tag)) }}
@@ -145,6 +181,8 @@
 {{- $metricsPort := 9809 }}
 {{- $nodeMetricsPort := 9809 }}
 {{- $smEnabled := false }}
+{{- $prEnabled := false }}
+{{- $prLowSpacePct := 15 }}
 {{- if .Values.metrics }}
 {{- if hasKey .Values.metrics "enabled" }}
 {{- $metricsEnabled = .Values.metrics.enabled }}
@@ -157,6 +195,12 @@
 {{- end }}
 {{- if .Values.metrics.serviceMonitor }}
 {{- $smEnabled = .Values.metrics.serviceMonitor.enabled }}
+{{- end }}
+{{- if .Values.metrics.prometheusRule }}
+{{- $prEnabled = .Values.metrics.prometheusRule.enabled }}
+{{- if and (hasKey .Values.metrics.prometheusRule "poolLowSpaceThresholdPercent") (ne (kindOf .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent) "invalid") (ne (toString .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent) "") }}
+{{- $prLowSpacePct = int .Values.metrics.prometheusRule.poolLowSpaceThresholdPercent }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if and .Values.node (hasKey .Values.node "metricsPort") (ne (toString .Values.node.metricsPort) "") }}
@@ -336,6 +380,7 @@ spec:
         {{- include "loop-csi.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ $name }}-controller
+      terminationGracePeriodSeconds: {{ $ctrlGrace }}
       {{- with .Values.controller.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -366,6 +411,7 @@ spec:
             - --orphan-cleanup-interval={{ $orphanCleanupInterval }}
             - --orphan-min-age={{ $orphanMinAge }}
             - --orphan-ephemeral-grace={{ $orphanEphemeralGrace }}
+            - --trash-retention={{ $trashRetention }}
             - --image-templates={{ ne .Values.imageTemplates false }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
@@ -389,6 +435,14 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           # The controller never mounts or touches block devices: it only
           # creates, copies and deletes files in the root-owned pool
           # directories and serves the CSI socket from an emptyDir. As the
@@ -558,6 +612,10 @@ spec:
                     {{- include "loop-csi.selectorLabels" . | nindent 20 }}
                 topologyKey: kubernetes.io/hostname
       {{- end }}
+      {{- with .Values.controller.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 {{- if .Values.controller.pdb }}
 {{- if and .Values.controller.pdb.enabled (gt $ctrlReplicas 1) }}
 ---
@@ -615,6 +673,7 @@ spec:
     spec:
       serviceAccountName: {{ $name }}-node
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $nodeGrace }}
       {{- if .Values.node.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -649,6 +708,11 @@ spec:
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
             - --cgroup-root=/sys/fs/cgroup
+            - --nbd-dead-conn-timeout={{ $nbdDeadConnTimeout }}
+            - --nbd-request-timeout={{ $nbdRequestTimeout }}
+            - --nbd-coalesce-memory-limit={{ $nbdCoalesceMemoryLimit }}
+            - --nbd-require-netlink={{ $nbdRequireNetlink }}
+            - --self-fence={{ $selfFence }}
             {{- if $poolWaitTimeout }}
             - --pool-wait-timeout={{ $poolWaitTimeout }}
             {{- end }}
@@ -671,6 +735,13 @@ spec:
               containerPort: {{ $nodeMetricsPort }}
               protocol: TCP
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
@@ -679,6 +750,14 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             # Loop devices, mount(2), FITRIM, cryptsetup, and cgroup v2 io.max
             # need host device access and CAP_SYS_ADMIN. Only this node agent
@@ -1039,6 +1118,87 @@ spec:
       path: /metrics
       interval: {{ .Values.metrics.serviceMonitor.interval | default "30s" }}
 {{- end }}
+{{- if $prEnabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "loop-csi.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ $name }}.rules
+      rules:
+        - alert: LoopCSINodeSelfFenced
+          expr: loop_csi_node_abnormal_volumes{reason="self_fenced"} > 0
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "loop-csi node self-fenced active RW volume(s)"
+            description: "Node pod {{ `{{ $labels.pod }}` }} self-fenced {{ `{{ $value }}` }} active RW volume(s) due to sustained lease renewal failure."
+        - alert: LoopCSINodeFSShutdown
+          expr: loop_csi_node_abnormal_volumes{reason="fs_shutdown"} > 0
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "loop-csi filesystem forced shutdown detected"
+            description: "Node pod {{ `{{ $labels.pod }}` }} detected {{ `{{ $value }}` }} volume(s) with a forced filesystem shutdown."
+        - alert: LoopCSINodeAbnormalVolumes
+          expr: sum by (namespace, pod, reason) (loop_csi_node_abnormal_volumes) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "loop-csi node has abnormal volume(s)"
+            description: "Node pod {{ `{{ $labels.pod }}` }} has {{ `{{ $value }}` }} abnormal volume(s) (reason={{ `{{ $labels.reason }}` }})."
+        - alert: LoopCSINodeLeaseAgeHigh
+          expr: loop_csi_node_lease_max_age_seconds > 30
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "loop-csi node lease renewal is falling behind"
+            description: "Node pod {{ `{{ $labels.pod }}` }} maximum RW lease age is {{ `{{ $value }}` }}s."
+        - alert: LoopCSILeaseRenewalFailing
+          expr: increase(loop_csi_lease_renewal_failures_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "loop-csi node lease renewal failures observed"
+            description: "Node pod {{ `{{ $labels.pod }}` }} recorded {{ `{{ $value }}` }} lease renewal failure(s) over 5m."
+        - alert: LoopCSIPoolUnusable
+          expr: loop_csi_pool_usable == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "loop-csi storage pool is unusable"
+            description: "Pool {{ `{{ $labels.pool }}` }} reported unusable by {{ `{{ $labels.pod }}` }}."
+        - alert: LoopCSIPoolLowSpace
+          expr: (loop_csi_pool_bytes_available / clamp_min(loop_csi_pool_bytes_total, 1)) * 100 < {{ $prLowSpacePct }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "loop-csi storage pool free space below {{ $prLowSpacePct }}%"
+            description: "Pool {{ `{{ $labels.pool }}` }} free space is {{ `{{ printf \"%.1f\" $value }}` }}%."
+        - alert: LoopCSIFsckFailed
+          expr: increase(loop_csi_fsck_runs_total{result="failed"}[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "loop-csi filesystem check failed"
+            description: "Node pod {{ `{{ $labels.pod }}` }} failed fsck {{ `{{ $value }}` }} time(s) in the last 15m; manual inspection required."
+{{- end }}
 {{- end }}
 {{- range .Values.storageClasses }}
 ---
@@ -1078,6 +1238,14 @@ parameters:
   directIO: {{ $dio | quote }}
   {{- with .ioBackend }}
   ioBackend: {{ toString . | lower | quote }}
+  {{- end }}
+  {{- with .writeCoalesce }}
+  writeCoalesce: {{ toString . | lower | quote }}
+  {{- end }}
+  {{- if hasKey . "preallocate" }}
+  {{- if and (ne (kindOf .preallocate) "invalid") (ne (toString .preallocate) "") }}
+  preallocate: {{ include "loop-csi.boolParam" .preallocate | quote }}
+  {{- end }}
   {{- end }}
   readOnlyMode: {{ .readOnlyMode | default "mount" | quote }}
   {{- if and (hasKey . "trimOnUnmount") (ne (kindOf .trimOnUnmount) "invalid") (ne (toString .trimOnUnmount) "") }}
@@ -1124,6 +1292,11 @@ parameters:
   allowLiveClone: {{ include "loop-csi.boolParam" .allowLiveClone | quote }}
   {{- end }}
   {{- end }}
+  {{- if hasKey . "allowUnfrozenLiveCopy" }}
+  {{- if and (ne (kindOf .allowUnfrozenLiveCopy) "invalid") (ne (toString .allowUnfrozenLiveCopy) "") }}
+  allowUnfrozenLiveCopy: {{ include "loop-csi.boolParam" .allowUnfrozenLiveCopy | quote }}
+  {{- end }}
+  {{- end }}
   {{- with .cloneStrategy }}
   cloneStrategy: {{ toString . | quote }}
   {{- end }}
@@ -1167,5 +1340,10 @@ parameters:
   allowLiveCopy: {{ include "loop-csi.boolParam" .allowLiveCopy | quote }}
   {{- else }}
   allowLiveCopy: "false"
+  {{- end }}
+  {{- if hasKey . "allowUnfrozenLiveCopy" }}
+  {{- if and (ne (kindOf .allowUnfrozenLiveCopy) "invalid") (ne (toString .allowUnfrozenLiveCopy) "") }}
+  allowUnfrozenLiveCopy: {{ include "loop-csi.boolParam" .allowUnfrozenLiveCopy | quote }}
+  {{- end }}
   {{- end }}
 {{- end }}

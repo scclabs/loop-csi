@@ -38,6 +38,15 @@ func reflink(out, in *os.File) error {
 	return err
 }
 
+// preallocateFile reserves physical blocks for [off, off+length) on Linux via
+// fallocate(2) so thick-provisioned volumes cannot fail with mid-flight ENOSPC.
+func preallocateFile(f *os.File, off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	return unix.Fallocate(int(f.Fd()), 0, off, length)
+}
+
 // maxCopyFileRangeChunk caps CopyFileRange transfers so context cancellation
 // and rate-limit pacing remain responsive on large extents while allowing
 // large multi-block server-side copies (e.g. 4 x 4 MiB GPFS blocks per call).

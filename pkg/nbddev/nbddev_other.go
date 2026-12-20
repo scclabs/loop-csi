@@ -55,6 +55,12 @@ func (*Manager) DetachMatching(string, string, string) error { return errUnsuppo
 // Close is a no-op on non-Linux systems.
 func (*Manager) Close() {}
 
+// Fence is a no-op on non-Linux systems.
+func (*Manager) Fence(string) error { return errUnsupported }
+
+// SetCoalesceMemoryLimit is a no-op on non-Linux systems.
+func (*Manager) SetCoalesceMemoryLimit(int64) {}
+
 // IsBackingFile is only supported on Linux.
 func (*Manager) IsBackingFile(string, string) (bool, error) { return false, errUnsupported }
 

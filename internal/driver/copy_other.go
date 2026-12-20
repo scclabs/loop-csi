@@ -25,6 +25,13 @@ import (
 
 func reflink(_, _ *os.File) error { return errReflinkUnsupported }
 
+func preallocateFile(f *os.File, off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	return f.Truncate(off + length)
+}
+
 func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {
 	if err := ctx.Err(); err != nil {
 		return err

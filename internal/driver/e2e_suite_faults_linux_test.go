@@ -512,11 +512,29 @@ func verifyWedgedHolderFreezeTimeoutCleanup(t *testing.T, c *e2eGRPCCluster) *cs
 	})
 
 	// When allowLiveCopy/allowLiveClone is set and the holder node is wedged,
-	// FreezeWait expires cleanly, unlinks freeze.req immediately, and completes
-	// an unfrozen copy rather than hanging or leaking freeze.req.
+	// FreezeWait expires cleanly, unlinks freeze.req immediately, and FAILS
+	// CLOSED (Aborted) by default so a wedged node never silently produces a
+	// torn snapshot or clone.
+	_, err := c.ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+		Name: "snap-wedged-failclosed", SourceVolumeId: vol.GetVolumeId(),
+		Parameters: map[string]string{ParamAllowLiveCopy: strTrue},
+	})
+	wantCode(t, err, codes.Aborted, "live snapshot on wedged node must fail closed by default")
+	_, err = c.ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: "pvc-wedged-clone-failclosed", VolumeCapabilities: []*csi.VolumeCapability{rwCap},
+		CapacityRange: &csi.CapacityRange{RequiredBytes: MinVolumeSize},
+		Parameters:    map[string]string{ParamPool: testPoolE2E, ParamAllowLiveClone: strTrue},
+		VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: vol.GetVolumeId()},
+		}},
+	})
+	wantCode(t, err, codes.Aborted, "live clone on wedged node must fail closed by default")
+
+	// With explicit opt-in allowUnfrozenLiveCopy=true, FreezeWait expiry still
+	// cleans up freeze.req and completes an unfrozen copy.
 	snapFall, err := c.ctrl.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
 		Name: "snap-wedged-fallback", SourceVolumeId: vol.GetVolumeId(),
-		Parameters: map[string]string{ParamAllowLiveCopy: strTrue},
+		Parameters: map[string]string{ParamAllowLiveCopy: strTrue, ParamAllowUnfrozenLiveCopy: strTrue},
 	})
 	if err != nil {
 		t.Fatalf("live snapshot fallback on wedged node: %v", err)
@@ -524,7 +542,7 @@ func verifyWedgedHolderFreezeTimeoutCleanup(t *testing.T, c *e2eGRPCCluster) *cs
 	cloneFall, err := c.ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
 		Name: "pvc-wedged-clone-fallback", VolumeCapabilities: []*csi.VolumeCapability{rwCap},
 		CapacityRange: &csi.CapacityRange{RequiredBytes: MinVolumeSize},
-		Parameters:    map[string]string{ParamPool: testPoolE2E, ParamAllowLiveClone: strTrue},
+		Parameters:    map[string]string{ParamPool: testPoolE2E, ParamAllowLiveClone: strTrue, ParamAllowUnfrozenLiveCopy: strTrue},
 		VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
 			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: vol.GetVolumeId()},
 		}},

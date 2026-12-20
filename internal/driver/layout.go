@@ -51,6 +51,7 @@ const (
 	ShardSnapshotsDir  = "snapshots"
 	ShardEphemeralDir  = "ephemeral"
 	StagingDir         = ".staging"
+	TrashDir           = ".trash"
 	TemplatesDir       = ".templates"
 	NodesDir           = ".nodes"
 	GCLockName         = ".gc.lock"
@@ -157,6 +158,27 @@ func stagingDir(root string) string {
 		return ""
 	}
 	d := filepath.Join(root, StagingDir)
+	if st, err := os.Lstat(d); err == nil {
+		if st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+			return d
+		}
+		return ""
+	}
+	if err := os.Mkdir(d, 0o700); err != nil && !os.IsExist(err) {
+		return ""
+	}
+	if !isRealDir(d) {
+		return ""
+	}
+	return d
+}
+
+// trashDir returns <pool>/.trash, creating it (0700) on first use.
+func trashDir(root string) string {
+	if root == "" {
+		return ""
+	}
+	d := filepath.Join(root, TrashDir)
 	if st, err := os.Lstat(d); err == nil {
 		if st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
 			return d
