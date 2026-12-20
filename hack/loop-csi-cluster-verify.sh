@@ -43,6 +43,12 @@
 #   DRIVER           CSI driver name (default: loop.csi.scclabs.dev); set another
 #                    name, e.g. verify.loop.csi.scclabs.dev, to verify next to an
 #                    installed release of the driver
+#   TOLERATE_TAINTS  set 1 to add operator: Exists tolerations on controller and
+#                    test pods (useful when NODE_A/NODE_B carry workload taints)
+#   NODE_HOST_NETWORK true|false for node DaemonSet hostNetwork (default: false)
+#   NODE_HEALTH_PORT optional node healthPort override (default: chart 9808)
+#   NODE_METRICS_PORT optional node metricsPort override (default: chart 9809)
+#   VERIFY_NBD       set 1 to run V15 multi-connection NBD backend verification
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -66,6 +72,17 @@ LOCAL_DIR=/var/lib/loop-csi-verify-local
 SHELL_IMAGE=${SHELL_IMAGE:-ubuntu:22.04}
 LABEL_KEY=loop.csi.scclabs.dev/verify
 CTRL_REPLICAS=${CTRL_REPLICAS:-2}
+TOLERATE_TAINTS=${TOLERATE_TAINTS:-0}
+NODE_HOST_NETWORK=${NODE_HOST_NETWORK:-false}
+NODE_HEALTH_PORT=${NODE_HEALTH_PORT:-}
+NODE_METRICS_PORT=${NODE_METRICS_PORT:-}
+NODE_METRICS_PORT_EFF=${NODE_METRICS_PORT:-9809}
+VERIFY_NBD=${VERIFY_NBD:-0}
+if [[ $TOLERATE_TAINTS == 1 ]]; then
+	POD_TOLERATIONS="[{operator: Exists}]"
+else
+	POD_TOLERATIONS="[]"
+fi
 
 PASS=0
 FAIL=0
@@ -139,6 +156,7 @@ kind: Pod
 metadata: {name: $1}
 spec:
   nodeSelector: {kubernetes.io/hostname: $2}
+  tolerations: $POD_TOLERATIONS
   securityContext: $sc
   terminationGracePeriodSeconds: 1
   containers:
@@ -202,6 +220,7 @@ kind: Pod
 metadata: {name: $1}
 spec:
   nodeSelector: {kubernetes.io/hostname: $2}
+  tolerations: $POD_TOLERATIONS
   terminationGracePeriodSeconds: 1
   containers:
     - name: shell
@@ -272,7 +291,7 @@ scrape_metrics_path() { # scrape_metrics_path <api-res> <pf-target> <port>
 }
 
 trim_periodic_count() { # trim_periodic_count <node-pod>
-	scrape_metrics_path "pods/$1" "pod/$1" 9809 | python3 -c '
+	scrape_metrics_path "pods/$1" "pod/$1" "$NODE_METRICS_PORT_EFF" | python3 -c '
 import re, sys
 total = 0.0
 for line in sys.stdin:
@@ -315,13 +334,15 @@ cleanup() {
 	if kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
 		kc delete servicemonitor -l app.kubernetes.io/name=loop-csi --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	fi
-	kc delete secret verify-luks-secret --ignore-not-found >/dev/null 2>&1 || true
+	kc delete secret verify-luks-secret verify-nbd-luks-secret --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete storageclass \
 		"$SC_NAME" "$SC_NAME-raw" "$SC_NAME-block" "$SC_NAME-local" "$SC_NAME-bad" \
 		"$SC_NAME-inodes" "$SC_NAME-opts" "$SC_NAME-badopts" \
 		"$SC_NAME-wffc" "$SC_NAME-trim" "$SC_NAME-liveclone" \
 		"$SC_NAME-xfs" "$SC_NAME-luks" "$SC_NAME-qos" \
+		"$SC_NAME-nbd" "$SC_NAME-nbd-block" "$SC_NAME-nbd-auto" "$SC_NAME-nbd-luks" \
+		"$SC_NAME-gpfs-loop-dio" \
 		--ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" "$SC_NAME-live" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete clusterrole,clusterrolebinding loop-verify-loop-csi-controller loop-verify-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
@@ -479,9 +500,24 @@ snapshotClasses:
 controller:
   replicas: $CTRL_REPLICAS
   nodeSelector: {$LABEL_KEY: "true"}
+  tolerations: $POD_TOLERATIONS
 node:
+  hostNetwork: $NODE_HOST_NETWORK
   nodeSelector: {$LABEL_KEY: "true"}
 EOF
+if [[ -n $NODE_HEALTH_PORT ]]; then
+	echo "  healthPort: $NODE_HEALTH_PORT" >>"$VERIFY_TMP/values.yaml"
+fi
+if [[ -n $NODE_METRICS_PORT ]]; then
+	echo "  metricsPort: $NODE_METRICS_PORT" >>"$VERIFY_TMP/values.yaml"
+fi
+if [[ $VERIFY_NBD == 1 ]]; then
+	cat >>"$VERIFY_TMP/values.yaml" <<EOF
+  resources:
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {cpu: 1000m, memory: 512Mi}
+EOF
+fi
 if [[ -n $PULL_SECRET_SRC ]]; then
 	echo "imagePullSecrets: [{name: $PULL_SECRET}]" >>"$VERIFY_TMP/values.yaml"
 fi
@@ -529,6 +565,7 @@ kind: Pod
 metadata: {name: verify-a-a}
 spec:
   nodeSelector: {kubernetes.io/hostname: $NODE_A}
+  tolerations: $POD_TOLERATIONS
   containers:
     - name: shell
       image: $IMAGE
@@ -646,6 +683,7 @@ kind: Pod
 metadata: {name: NAME}
 spec:
   nodeSelector: {kubernetes.io/hostname: NODE}
+  tolerations: $POD_TOLERATIONS
   containers:
     - name: shell
       image: $IMAGE
@@ -697,6 +735,7 @@ kind: Pod
 metadata: {name: NAME}
 spec:
   nodeSelector: {kubernetes.io/hostname: NODE}
+  tolerations: $POD_TOLERATIONS
   containers:
     - name: shell
       image: $IMAGE
@@ -727,6 +766,7 @@ kind: Pod
 metadata: {name: NAME}
 spec:
   nodeSelector: {kubernetes.io/hostname: NODE}
+  tolerations: $POD_TOLERATIONS
   containers:
     - name: shell
       image: $IMAGE
@@ -929,8 +969,8 @@ if wait_for 180 "V1 pod on $NODE_A" pod_running_on verify-v1-pod "$NODE_A"; then
 		fail "V1 controller /metrics missing expected metrics"
 	fi
 	NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
-	NODE_METRICS=$(scrape_metrics_path "pods/$NODE_A_POD" "pod/$NODE_A_POD" 9809)
-	NODE_SVC_METRICS=$(scrape_metrics_path "services/$NODE_METRICS_SVC" "svc/$NODE_METRICS_SVC" 9809)
+	NODE_METRICS=$(scrape_metrics_path "pods/$NODE_A_POD" "pod/$NODE_A_POD" "$NODE_METRICS_PORT_EFF")
+	NODE_SVC_METRICS=$(scrape_metrics_path "services/$NODE_METRICS_SVC" "svc/$NODE_METRICS_SVC" "$NODE_METRICS_PORT_EFF")
 	if grep -q '^loop_csi_rpc_requests_total{' <<<"$NODE_METRICS" &&
 		grep -q '^loop_csi_node_published_volumes{mode="rw"}' <<<"$NODE_METRICS" &&
 		grep -q '^loop_csi_node_lease_max_age_seconds' <<<"$NODE_METRICS" &&
@@ -1355,6 +1395,7 @@ kind: Pod
 metadata: {name: verify-v10-inline}
 spec:
   nodeSelector: {kubernetes.io/hostname: $NODE_A}
+  tolerations: $POD_TOLERATIONS
   terminationGracePeriodSeconds: 1
   containers:
     - name: shell
@@ -1392,6 +1433,7 @@ kind: Pod
 metadata: {name: verify-v10-generic}
 spec:
   nodeSelector: {kubernetes.io/hostname: $NODE_B}
+  tolerations: $POD_TOLERATIONS
   terminationGracePeriodSeconds: 1
   containers:
     - name: shell
@@ -1593,6 +1635,256 @@ else
 	fail "V14 PVCs not bound"
 fi
 kc delete pvc verify-v14-1 verify-v14-2 verify-v14-3 --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+if [[ $VERIFY_NBD == 1 ]]; then
+	section "V15 multi-connection NBD backend (FS, Block, LUKS2, online expand, zero-downtime restart, GPFS guard)"
+	if on_node "$NODE_A" test -d /sys/module/nbd && on_node "$NODE_B" test -d /sys/module/nbd; then
+		pass "V15 kernel nbd module loaded on $NODE_A and $NODE_B"
+	else
+		fail "V15 kernel nbd module missing on $NODE_A or $NODE_B"
+	fi
+	kc create secret generic verify-nbd-luks-secret --from-literal=passphrase='super-secret-nbd-luks2-2026' --dry-run=client -o yaml | kc apply -f - >/dev/null
+	cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, ioBackend: nbd, directIO: required, fsType: ext4, trimOnUnmount: "true"}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd-block}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, ioBackend: nbd, directIO: required, volumeMode: block}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd-auto}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters: {pool: $POOL_NAME, ioBackend: auto, directIO: required, fsType: ext4}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-nbd-luks}
+provisioner: $DRIVER
+allowVolumeExpansion: true
+parameters:
+  pool: $POOL_NAME
+  ioBackend: nbd
+  directIO: required
+  encrypted: "true"
+  csi.storage.k8s.io/node-publish-secret-name: verify-nbd-luks-secret
+  csi.storage.k8s.io/node-publish-secret-namespace: $NS
+EOF
+
+	# NBD Filesystem: mount, write (4 MiB coalescer), online expand, zero-downtime restart, trim & takeover
+	pvc verify-v15-fs "$SC_NAME-nbd" 1Gi
+	wait_for 120 "V15 NBD FS PVC bound" pvc_bound verify-v15-fs
+	V15_FS_VOL=$(kc get pvc verify-v15-fs -o jsonpath='{.spec.volumeName}')
+	V15_FS_IMG="$(vol_dir "$V15_FS_VOL")/disk.img"
+	run_pod verify-v15-fs-a "$NODE_A" verify-v15-fs
+	if wait_for 180 "V15 NBD FS pod on $NODE_A" pod_running_on verify-v15-fs-a "$NODE_A"; then
+		V15_SRC=$(on_node "$NODE_A" grep "$V15_FS_VOL" /proc/mounts | head -1 | awk '{print $1}' || true)
+		if [[ $V15_SRC == /dev/nbd* ]]; then
+			pass "V15 NBD FS mounted via $V15_SRC with directIO=required"
+		else
+			fail "V15 NBD FS expected /dev/nbd*, got '$V15_SRC'"
+		fi
+		kc exec verify-v15-fs-a -- bash -c '
+			set -e
+			mkdir -p /data/keep /data/scratch
+			dd if=/dev/urandom of=/data/scratch/big.bin bs=1M count=64 status=none
+			for i in $(seq 1 100); do echo "nbd-$i" > "/data/keep/f$i"; done
+			sync
+		'
+		V15_KEEP_SHA=$(pod_sha verify-v15-fs-a /data/keep)
+		V15_ALL_SHA=$(pod_sha verify-v15-fs-a /data)
+		kc patch pvc verify-v15-fs -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+		if wait_for 300 "V15 NBD FS expanded" df_mb_at_least verify-v15-fs-a 1800 &&
+			[[ $(pod_sha verify-v15-fs-a /data) == "$V15_ALL_SHA" ]]; then
+			pass "V15 NBD FS expanded online 1Gi -> 2Gi with intact data"
+		else
+			fail "V15 NBD FS online expansion failed"
+		fi
+		if [[ $NODE_HOST_NETWORK == true ]]; then
+			kc exec verify-v15-fs-a -- sh -c '
+				(
+					mkdir -p /data/io
+					for i in $(seq 1 30); do
+						dd if=/dev/urandom of="/data/io/w$i.bin" bs=1M count=1 status=none || { echo "FAIL:$i" > /tmp/nbd_io.status; exit 1; }
+						sync || { echo "FAIL:sync-$i" > /tmp/nbd_io.status; exit 1; }
+						sleep 0.5
+					done
+					echo OK > /tmp/nbd_io.status
+				) </dev/null >/dev/null 2>&1 &
+			'
+			sleep 2
+			restart_node_plugin "$NODE_A"
+			if wait_for 120 "V15 continuous NBD I/O finished" bash -c "kubectl -n $NS exec verify-v15-fs-a -- test -f /tmp/nbd_io.status" &&
+				[[ $(kc exec verify-v15-fs-a -- cat /tmp/nbd_io.status 2>/dev/null || true) == OK ]] &&
+				[[ $(pod_sha verify-v15-fs-a /data/keep) == "$V15_KEEP_SHA" ]]; then
+				pass "V15 NBD zero-downtime node plugin restart kept continuous I/O (30/30) and data intact"
+			else
+				fail "V15 NBD zero-downtime restart failed (status=$(kc exec verify-v15-fs-a -- cat /tmp/nbd_io.status 2>/dev/null || echo missing))"
+			fi
+		else
+			note "V15 skipping NBD zero-downtime Netlink reconnect check because NODE_HOST_NETWORK!=true"
+		fi
+		V15_DU_BEFORE=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
+		kc exec verify-v15-fs-a -- sh -c 'rm -rf /data/scratch /data/io && sync' >/dev/null
+		kc delete pod verify-v15-fs-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		wait_for 120 "V15 NBD FS unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V15_FS_VOL" || true
+		V15_DU_AFTER=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
+		if ((V15_DU_AFTER < V15_DU_BEFORE)); then
+			pass "V15 NBD unmount FITRIM reclaimed pool space ($V15_DU_BEFORE -> $V15_DU_AFTER bytes)"
+		else
+			note "V15 NBD unmount FITRIM did not shrink allocated bytes ($V15_DU_BEFORE -> $V15_DU_AFTER bytes)"
+		fi
+		run_pod verify-v15-fs-b "$NODE_B" verify-v15-fs
+		if wait_for 180 "V15 NBD FS takeover on $NODE_B" pod_running_on verify-v15-fs-b "$NODE_B" &&
+			[[ $(pod_sha verify-v15-fs-b /data/keep) == "$V15_KEEP_SHA" ]]; then
+			pass "V15 NBD FS cross-node takeover to $NODE_B preserved data"
+		else
+			fail "V15 NBD FS cross-node takeover to $NODE_B failed"
+		fi
+		kc delete pod verify-v15-fs-b --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	else
+		fail "V15 NBD FS pod did not start on $NODE_A"
+	fi
+	kc delete pvc verify-v15-fs --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+	# NBD Raw Block: mount, online expand, NodeGetVolumeStats, cross-node fence & takeover
+	cat <<EOF | kc apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: verify-v15-blk}
+spec:
+  storageClassName: $SC_NAME-nbd-block
+  volumeMode: Block
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+	wait_for 120 "V15 NBD block PVC bound" pvc_bound verify-v15-blk
+	V15_BLK_VOL=$(kc get pvc verify-v15-blk -o jsonpath='{.spec.volumeName}')
+	run_block_pod verify-v15-blk-a "$NODE_A" verify-v15-blk
+	if wait_for 180 "V15 NBD block pod on $NODE_A" pod_running_on verify-v15-blk-a "$NODE_A"; then
+		kc exec verify-v15-blk-a -- sh -c 'printf "NBD-BLOCK-V15-MARKER" | dd of=/dev/xvdblk bs=512 count=1 conv=notrunc,fsync status=none'
+		kc patch pvc verify-v15-blk -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+		if wait_for 300 "V15 NBD block expanded" block_size_is verify-v15-blk-a 2147483648 &&
+			[[ $(kc exec verify-v15-blk-a -- sh -c 'dd if=/dev/xvdblk bs=512 count=1 status=none | tr -d "\0"' 2>/dev/null || true) == NBD-BLOCK-V15-MARKER ]]; then
+			pass "V15 NBD raw block expanded online 1Gi -> 2Gi with marker intact"
+		else
+			fail "V15 NBD raw block online expand or marker check failed"
+		fi
+		# Trigger kubelet volume stats summary to exercise NodeGetVolumeStats on raw block global map path.
+		kubectl get --raw "/api/v1/nodes/$NODE_A/proxy/stats/summary" >/dev/null 2>&1 || true
+		NODE_A_POD=$(kc get pod -l app.kubernetes.io/component=node --field-selector "spec.nodeName=$NODE_A" -o jsonpath='{.items[0].metadata.name}')
+		V15_METRICS=$(scrape_metrics_path "pods/$NODE_A_POD" "pod/$NODE_A_POD" "$NODE_METRICS_PORT_EFF")
+		if ! grep -q 'loop_csi_rpc_requests_total{code="NotFound",method="/csi.v1.Node/NodeGetVolumeStats"}' <<<"$V15_METRICS"; then
+			pass "V15 NodeGetVolumeStats on NBD raw block returned zero NotFound errors"
+		else
+			fail "V15 NodeGetVolumeStats returned NotFound on NBD raw block"
+		fi
+		run_block_pod verify-v15-blk-fence "$NODE_B" verify-v15-blk
+		if refused_with verify-v15-blk-fence "in use|FailedPrecondition|mounted" 90; then
+			pass "V15 NBD raw block second writer on $NODE_B refused"
+		else
+			fail "V15 NBD raw block second writer on $NODE_B was not refused"
+		fi
+		del_pod verify-v15-blk-fence
+		kc delete pod verify-v15-blk-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		wait_for 120 "V15 NBD block unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V15_BLK_VOL" || true
+		run_block_pod verify-v15-blk-b "$NODE_B" verify-v15-blk
+		if wait_for 180 "V15 NBD block takeover on $NODE_B" pod_running_on verify-v15-blk-b "$NODE_B" &&
+			[[ $(kc exec verify-v15-blk-b -- sh -c 'dd if=/dev/xvdblk bs=512 count=1 status=none | tr -d "\0"' 2>/dev/null || true) == NBD-BLOCK-V15-MARKER ]]; then
+			pass "V15 NBD raw block cross-node takeover to $NODE_B preserved marker"
+		else
+			fail "V15 NBD raw block cross-node takeover failed"
+		fi
+		kc delete pod verify-v15-blk-b --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	else
+		fail "V15 NBD block pod did not start on $NODE_A"
+	fi
+	kc delete pvc verify-v15-blk --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+	# NBD LUKS2 encrypted volume: header check, online expand, cross-node move
+	pvc verify-v15-luks "$SC_NAME-nbd-luks" 1Gi
+	wait_for 120 "V15 NBD LUKS PVC bound" pvc_bound verify-v15-luks
+	V15_LUKS_VOL=$(kc get pvc verify-v15-luks -o jsonpath='{.spec.volumeName}')
+	V15_LUKS_IMG="$(vol_dir "$V15_LUKS_VOL")/disk.img"
+	V15_LUKS_MARKER="NBD-LUKS2-SECRET-V15-776655"
+	run_pod verify-v15-luks-a "$NODE_A" verify-v15-luks
+	if wait_for 180 "V15 NBD LUKS pod on $NODE_A" pod_running_on verify-v15-luks-a "$NODE_A"; then
+		kc exec verify-v15-luks-a -- sh -c "printf '%s' '$V15_LUKS_MARKER' > /data/secret.txt && sync"
+		V15_MAGIC=$(on_node "$NODE_A" head -c 6 "$V15_LUKS_IMG" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+		if [[ $V15_MAGIC == 4c554b53babe ]] && ! on_node "$NODE_A" grep -F -q "$V15_LUKS_MARKER" "$V15_LUKS_IMG"; then
+			pass "V15 NBD LUKS2 image has valid header and zero plaintext leak"
+		else
+			fail "V15 NBD LUKS2 ciphertext verification failed (magic=$V15_MAGIC)"
+		fi
+		kc patch pvc verify-v15-luks -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' --type=merge >/dev/null
+		if wait_for 300 "V15 NBD LUKS expanded" df_mb_at_least verify-v15-luks-a 1800; then
+			pass "V15 NBD LUKS2 expanded online 1Gi -> 2Gi"
+		else
+			fail "V15 NBD LUKS2 online expand failed"
+		fi
+		kc delete pod verify-v15-luks-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		wait_for 120 "V15 NBD LUKS unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V15_LUKS_VOL" || true
+		run_pod verify-v15-luks-b "$NODE_B" verify-v15-luks
+		if wait_for 180 "V15 NBD LUKS pod on $NODE_B" pod_running_on verify-v15-luks-b "$NODE_B" &&
+			[[ $(kc exec verify-v15-luks-b -- cat /data/secret.txt 2>/dev/null || true) == "$V15_LUKS_MARKER" ]]; then
+			pass "V15 NBD LUKS2 moved to $NODE_B with plaintext intact"
+		else
+			fail "V15 NBD LUKS2 cross-node move failed"
+		fi
+		kc delete pod verify-v15-luks-b --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	else
+		fail "V15 NBD LUKS pod did not start on $NODE_A"
+	fi
+	kc delete pvc verify-v15-luks --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	kc delete secret verify-nbd-luks-secret --ignore-not-found >/dev/null 2>&1 || true
+
+	# GPFS-specific checks: ioBackend=auto selects NBD, and loop+directIO=required is refused
+	if [[ $mount_a == *" gpfs"* ]]; then
+		pvc verify-v15-auto "$SC_NAME-nbd-auto" 1Gi
+		wait_for 120 "V15 auto PVC bound" pvc_bound verify-v15-auto
+		V15_AUTO_VOL=$(kc get pvc verify-v15-auto -o jsonpath='{.spec.volumeName}')
+		run_pod verify-v15-auto-a "$NODE_A" verify-v15-auto
+		if wait_for 180 "V15 auto pod on $NODE_A" pod_running_on verify-v15-auto-a "$NODE_A"; then
+			V15_AUTO_SRC=$(on_node "$NODE_A" grep "$V15_AUTO_VOL" /proc/mounts | head -1 | awk '{print $1}' || true)
+			if [[ $V15_AUTO_SRC == /dev/nbd* ]]; then
+				pass "V15 ioBackend=auto on GPFS automatically selected NBD ($V15_AUTO_SRC)"
+			else
+				fail "V15 ioBackend=auto on GPFS expected /dev/nbd*, got '$V15_AUTO_SRC'"
+			fi
+		else
+			fail "V15 ioBackend=auto pod did not start on $NODE_A"
+		fi
+		kc delete pod verify-v15-auto-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		kc delete pvc verify-v15-auto --wait=true --ignore-not-found >/dev/null 2>&1 || true
+
+		cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: $SC_NAME-gpfs-loop-dio}
+provisioner: $DRIVER
+parameters: {pool: $POOL_NAME, ioBackend: loop, directIO: required}
+EOF
+		pvc verify-v15-gpfs-dio "$SC_NAME-gpfs-loop-dio" 1Gi
+		wait_for 120 "V15 GPFS loop directIO PVC bound" pvc_bound verify-v15-gpfs-dio
+		run_pod verify-v15-gpfs-dio-a "$NODE_A" verify-v15-gpfs-dio
+		if refused_with verify-v15-gpfs-dio-a "gpfs|direct|O_DIRECT|nbd" 90; then
+			pass "V15 GPFS loop directIO=required guard safely refused mount"
+		else
+			fail "V15 GPFS loop directIO=required was not refused"
+		fi
+		del_pod verify-v15-gpfs-dio-a
+		kc delete pvc verify-v15-gpfs-dio --wait=true --ignore-not-found >/dev/null 2>&1 || true
+	fi
+fi
 
 restarts_after=$(kc get pod -l app.kubernetes.io/name=loop-csi -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
 if [[ -n $restarts_after && -z $(tr ' ' '\n' <<<"$restarts_after" | grep -v '^0$' | grep -v '^$') ]]; then
