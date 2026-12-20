@@ -18,7 +18,7 @@ helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
 ```
 
 > **IBM Storage Scale (GPFS) 部署建议**：
-> * **推荐高性能配置**：在已加载内核 `nbd` 模块的节点上，开启 `node.hostNetwork: true` 并在 StorageClass 中设置 `ioBackend: nbd`（或 `auto`）与 `directIO: required`，安全启用多连接用户态 NBD + `O_DIRECT` + 4 MiB GPFS 写合并器，4K 并发随机读提升 **11–42×**，同时支持无上限 `/dev/nbdN`、在线扩容与节点插件滚动升级零中断重连。
+> * **推荐高性能配置**：在已加载内核 `nbd` 模块的节点上，开启 `node.hostNetwork: true` 并在 StorageClass 中设置 `ioBackend: nbd`（或 `auto`）与 `directIO: required`，安全启用多连接用户态 NBD + `O_DIRECT` + 4 MiB GPFS 写合并器，4K 并发随机读提升 **12–29×**，同时支持无上限 `/dev/nbdN`、在线扩容与节点插件滚动升级零中断重连。
 > * **保守内核 Loop 模式**：若宿主机未加载 `nbd` 模块而使用默认 `ioBackend: loop`，请将 `directIO` 设为 `"off"`（或 `preferred`），并确认宿主机内核不受 IBM APAR `IJ60020` 影响。
 
 ---
@@ -213,7 +213,7 @@ metrics:
 | `leaseInterval` / `leaseTTL` | `10s` / `90s` | 节点聚合租约续期间隔（每节点每池一次小写入）与失效判定 TTL（须严格大于 `nbd.deadConnTimeout`） |
 | `freezeTimeout` / `freezeWait` / `freezePollInterval` | `30s` / `5s` / `100ms` | 在线冻结持有超时、等待 `freeze.ack` 超时与节点信箱轮询周期 |
 | `copyBandwidthLimit` | `"0"` | 控制器 `--copy-bandwidth-limit` 拷贝限速（`"0"` 不限速） |
-| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | 控制器周期孤儿 GC 间隔与过期阈值（仅扫描 `.staging/` 与旧版位置，由 `.gc.lock` 持有者执行） |
+| `orphanCleanupInterval` / `orphanMinAge` | `1h` / `1h` | 控制器周期孤儿临时文件/孤儿临时卷 GC 间隔与过期阈值（仅扫描 `.staging/` 与旧版位置，由 `.gc.lock` 持有者执行；设为 `0` 仅禁用孤儿清理，若配置了 `trashRetention > 0` 仍会自动按周期清理过期 `.trash`） |
 | `orphanEphemeralGrace` | `1h` | 失联节点的 CSI 临时卷自动回收宽限期；负 Go 时长（如 `"-1s"`）禁用 |
 | `imageTemplates` | `true` | 控制器 `--image-templates`：缓存预格式化模板（`<pool>/.templates/`）加速建卷 |
 | `legacyFreezeWindow` | `10m` | 节点启动后兼容轮询旧版按卷 `freeze.req` 的滚动升级过渡窗口；负 Go 时长（如 `"-1s"`）禁用 |
@@ -222,7 +222,7 @@ metrics:
 | `operationTimeout` / `healthPort` | `600s` / `9808` | CSI sidecar 操作超时与 `livenessprobe` `/healthz` 端口 |
 | `metrics.enabled` / `metrics.port` | `true` / `9809` | 开启时传入 `--metrics-addr=:<port>` 并创建 `<fullname>-{controller,node}-metrics` Service |
 | `metrics.serviceMonitor` | `{enabled: false, interval: 30s, labels: {}}` | 创建 `monitoring.coreos.com/v1` `ServiceMonitor` |
-| `metrics.prometheusRule` | `{enabled: false, labels: {}, poolLowSpaceThresholdPercent: 15}` | 创建 `monitoring.coreos.com/v1` `PrometheusRule`（含自隔离、文件系统强制 shutdown、租约超期、存储池不可用/低空间、fsck 失败等告警） |
+| `metrics.prometheusRule` | `{enabled: false, labels: {}, poolLowSpaceThresholdPercent: 15, leaseAgeThresholdSeconds: 30}` | 创建 `monitoring.coreos.com/v1` `PrometheusRule`（含自隔离、文件系统强制 shutdown、租约超期、存储池不可用/低空间、fsck 失败等告警） |
 | `logLevel` | `info` | 日志级别：`debug`、`info`、`warn`、`error` |
 
 ---

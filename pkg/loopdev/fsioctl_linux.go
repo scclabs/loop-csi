@@ -30,9 +30,11 @@ import (
 
 // Filesystem ioctls golang.org/x/sys does not export (linux/fs.h).
 const (
-	ioctlFIFREEZE = 0xC0045877 // _IOWR('X', 119, int)
-	ioctlFITHAW   = 0xC0045878 // _IOWR('X', 120, int)
-	ioctlFITRIM   = 0xC0185879 // _IOWR('X', 121, struct fstrim_range)
+	ioctlFIFREEZE         = 0xC0045877 // _IOWR('X', 119, int)
+	ioctlFITHAW           = 0xC0045878 // _IOWR('X', 120, int)
+	ioctlFITRIM           = 0xC0185879 // _IOWR('X', 121, struct fstrim_range)
+	ioctlFSGoingDown      = 0x8004587D // _IOR('X', 125, uint32) — EXT4_IOC_SHUTDOWN / XFS_IOC_GOINGDOWN
+	fsGoingDownNoLogFlush = uint32(2)  // EXT4_GOING_FLAGS_NOLOGFLUSH / XFS_FSOP_GOING_FLAGS_NOLOGFLUSH
 )
 
 type fstrimRange struct {
@@ -66,7 +68,10 @@ func isMountRootByDev(f *os.File, mountpoint string) bool {
 	if err := unix.Fstat(int(f.Fd()), &dirSt); err != nil {
 		return false
 	}
-	if err := unix.Lstat(filepath.Dir(clean), &parentSt); err != nil {
+	// Resolve ".." relative to the open directory fd in the VFS mount tree,
+	// avoiding symlink confusion and path TOCTOU when an ancestor of mountpoint
+	// is a cross-filesystem symlink.
+	if err := unix.Fstatat(int(f.Fd()), "..", &parentSt, 0); err != nil {
 		return false
 	}
 	return dirSt.Dev != parentSt.Dev
@@ -128,6 +133,50 @@ func Freeze(mountpoint string) error {
 	}
 	if err := unix.IoctlSetInt(int(f.Fd()), ioctlFIFREEZE, 0); err != nil {
 		return fmt.Errorf("FIFREEZE %s: %w", mountpoint, err)
+	}
+	return nil
+}
+
+// EmergencyShutdown forces an immediate ext4/XFS filesystem shutdown without
+// flushing the log (EXT4_IOC_SHUTDOWN / XFS_IOC_GOINGDOWN with NOLOGFLUSH).
+// Used during local self-fencing when MS_REMOUNT|MS_RDONLY fails with EBUSY
+// because active workloads hold writable file descriptors open, or when backing
+// shared storage is unresponsive.
+func EmergencyShutdown(mountpoint string) error {
+	f, isMount, err := openMountRoot(mountpoint)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if !isMount {
+		return fmt.Errorf("FS_IOC_GOINGDOWN %s: not a mount point", mountpoint)
+	}
+	flags := fsGoingDownNoLogFlush
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), ioctlFSGoingDown, uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return fmt.Errorf("FS_IOC_GOINGDOWN %s: %w", mountpoint, errno)
+	}
+	return nil
+}
+
+// SetBlockReadOnly marks a Linux block device read-only via BLKROSET so the
+// kernel rejects further write bios (used to self-fence raw block and loop
+// volumes when lease renewal fails).
+func SetBlockReadOnly(devPath string) error {
+	fd, err := unix.Open(devPath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", devPath, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fstat %s: %w", devPath, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return fmt.Errorf("%s is not a block device", devPath)
+	}
+	if err := unix.IoctlSetPointerInt(fd, unix.BLKROSET, 1); err != nil {
+		return fmt.Errorf("BLKROSET %s: %w", devPath, err)
 	}
 	return nil
 }

@@ -192,7 +192,9 @@ copyBandwidthLimit: "0"
 poolReservePercent: 0
 overprovisionRatio: 1.0
 
-# Background orphan temporary file garbage collection in controller.
+# Background orphan temporary file and ephemeral volume garbage collection in
+# controller (0 disables orphan temp/ephemeral GC; trashRetention still purges
+# expired .trash entries).
 orphanCleanupInterval: 1h
 orphanMinAge: 1h
 # CSI ephemeral volumes whose node is gone (no lock, stale volume and node
@@ -255,6 +257,7 @@ metrics:
     enabled: false
     labels: {}
     poolLowSpaceThresholdPercent: 15
+    leaseAgeThresholdSeconds: 30
 
 # Controller containers (driver and sidecars) always run with seccomp
 # RuntimeDefault, allowPrivilegeEscalation: false, readOnlyRootFilesystem and

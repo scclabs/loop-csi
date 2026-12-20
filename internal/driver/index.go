@@ -173,15 +173,30 @@ func (ix *nameIndex) remove(pool, name string) {
 // preventing a concurrent List* scan from evicting an object that Create* just
 // committed and added.
 func (ix *nameIndex) removeIfGen(pool, name string, gen uint64) {
+	ix.removeBatchIfGen(pool, []string{name}, gen)
+}
+
+// removeBatchIfGen evicts all vanished names observed at generation gen in a
+// single generation bump so one page can self-heal multiple stale entries.
+func (ix *nameIndex) removeBatchIfGen(pool string, names []string, gen uint64) {
+	if len(names) == 0 {
+		return
+	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	pn := ix.pools[pool]
 	if pn == nil || pn.gen != gen {
 		return
 	}
-	if i, found := slices.BinarySearch(pn.names, name); found {
-		pn.names = slices.Delete(pn.names, i, i+1)
-		delete(pn.sources, name)
+	removedAny := false
+	for _, name := range names {
+		if i, found := slices.BinarySearch(pn.names, name); found {
+			pn.names = slices.Delete(pn.names, i, i+1)
+			delete(pn.sources, name)
+			removedAny = true
+		}
+	}
+	if removedAny {
 		pn.gen++
 	}
 }

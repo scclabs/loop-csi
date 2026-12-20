@@ -41,6 +41,8 @@ type blockingTrimNBDHost struct {
 	trimStarted chan struct{}
 	trimRelease chan struct{}
 	remountedRO map[string]bool
+	fencedDevs  map[string]bool
+	remountErr  error
 	fsHealthErr error
 	sfMu        sync.Mutex
 }
@@ -51,6 +53,7 @@ func newBlockingTrimNBDHost() *blockingTrimNBDHost {
 		trimStarted: make(chan struct{}, 1),
 		trimRelease: make(chan struct{}),
 		remountedRO: map[string]bool{},
+		fencedDevs:  map[string]bool{},
 	}
 }
 
@@ -65,11 +68,26 @@ func (h *blockingTrimNBDHost) Trim(_ string, _ uint64) (uint64, error) {
 
 func (h *blockingTrimNBDHost) RemountReadOnly(target string) error {
 	h.sfMu.Lock()
+	if h.remountErr != nil {
+		err := h.remountErr
+		h.sfMu.Unlock()
+		return err
+	}
 	h.remountedRO[target] = true
 	h.sfMu.Unlock()
 	h.mu.Lock()
 	h.readOnly[target] = true
 	h.mu.Unlock()
+	return nil
+}
+
+func (h *blockingTrimNBDHost) FenceBlockDevice(devPath string) error {
+	h.sfMu.Lock()
+	if h.fencedDevs == nil {
+		h.fencedDevs = map[string]bool{}
+	}
+	h.fencedDevs[devPath] = true
+	h.sfMu.Unlock()
 	return nil
 }
 

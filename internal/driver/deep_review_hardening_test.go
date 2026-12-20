@@ -626,7 +626,7 @@ func TestDeepReviewCheckRepublishMountFlagsAfterFirstTargetRemoved(t *testing.T)
 	// Target 1 (with noexec) was unpublished, leaving only Target 2 (no flags).
 	// Target 3 requesting noexec must still be accepted because v.MountFlags has noexec.
 	opts3 := newTargetOpts(false, false, false, FSTypeExt4, []string{mountOptNoexec})
-	if err := checkRepublish(v, v.VolumeID, "/t3", ModeReadWrite, false, false, FSTypeExt4, true, false, nil, opts3); err != nil {
+	if err := (&NodeServer{}).checkRepublish(t.Context(), v, v.VolumeID, "/t3", ModeReadWrite, false, false, FSTypeExt4, true, false, nil, opts3); err != nil {
 		t.Fatalf("checkRepublish rejected valid restrictive flag present on mount: %v", err)
 	}
 }

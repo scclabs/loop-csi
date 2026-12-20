@@ -31,6 +31,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -192,7 +193,8 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 	flag.Float64Var(&cfg.overprovisionRatio, "overprovision-ratio", 1.0,
 		"Capacity overprovisioning multiplier reported in GetCapacity (>= 1.0).")
 	flag.DurationVar(&cfg.orphanCleanupInterval, "orphan-cleanup-interval", time.Hour,
-		"Interval for controller background orphan temp file cleanup (0 disables).")
+		"Interval for controller background orphan temp/ephemeral GC "+
+			"(0 disables orphan cleanup; --trash-retention still purges expired trash).")
 	flag.DurationVar(&cfg.orphanMinAge, "orphan-min-age", time.Hour,
 		"Minimum age before an orphan temporary file is removed by garbage collection.")
 	flag.DurationVar(&cfg.orphanEphemeralGrace, "orphan-ephemeral-grace", time.Hour,
@@ -375,73 +377,24 @@ func validDriverName(name string) bool {
 }
 
 func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
+	if cfg.mode != modeController && cfg.mode != modeNode {
+		return 0, fmt.Errorf("--mode must be controller or node, not %q", cfg.mode)
+	}
 	if !validDriverName(cfg.driverName) {
 		return 0, fmt.Errorf("invalid --driver-name %q", cfg.driverName)
 	}
 	if len(cfg.pools) == 0 {
 		return 0, errors.New(poolRequiredMsg)
 	}
-	if cfg.mode == modeController {
-		if node.LeaseTTL <= 0 {
-			return 0, fmt.Errorf("--lease-ttl must be positive, got %s", node.LeaseTTL)
-		}
-	} else {
-		if node.LeaseInterval <= 0 {
-			return 0, fmt.Errorf("--lease-interval must be positive, got %s", node.LeaseInterval)
-		}
-		if node.LeaseTTL <= node.LeaseInterval {
-			return 0, fmt.Errorf("--lease-ttl (%s) must be greater than --lease-interval (%s)",
-				node.LeaseTTL, node.LeaseInterval)
-		}
+	if err := validateModeLeaseConfig(cfg, node); err != nil {
+		return 0, err
 	}
-	if cfg.freezeTimeout <= 0 || cfg.freezeTimeout > driver.MaxFreezeTimeout {
-		return 0, fmt.Errorf("--freeze-timeout must be positive and at most %s, got %s",
-			driver.MaxFreezeTimeout, cfg.freezeTimeout)
-	}
-	if cfg.freezeWait <= 0 {
-		return 0, fmt.Errorf("--freeze-wait must be positive, got %s", cfg.freezeWait)
-	}
-	if node.FreezePollInterval <= 0 {
-		return 0, fmt.Errorf("--freeze-poll-interval must be positive, got %s", node.FreezePollInterval)
+	if err := validateFreezeAndLimitsConfig(cfg, node); err != nil {
+		return 0, err
 	}
 	copyBW, err := driver.ParseByteRate(cfg.copyBandwidthLimit)
 	if err != nil {
 		return 0, fmt.Errorf("invalid --copy-bandwidth-limit %q: %w", cfg.copyBandwidthLimit, err)
-	}
-	if cfg.poolReservePercent < 0 || cfg.poolReservePercent > 95 {
-		return 0, fmt.Errorf("--pool-reserve-percent must be between 0 and 95, got %d", cfg.poolReservePercent)
-	}
-	if math.IsNaN(cfg.overprovisionRatio) || math.IsInf(cfg.overprovisionRatio, 0) || cfg.overprovisionRatio < 1.0 {
-		return 0, fmt.Errorf("--overprovision-ratio must be >= 1.0, got %v", cfg.overprovisionRatio)
-	}
-	if cfg.maxVolumesPerNode < 0 {
-		return 0, fmt.Errorf("--max-volumes-per-node must not be negative")
-	}
-	if cfg.orphanCleanupInterval < 0 {
-		return 0, fmt.Errorf("--orphan-cleanup-interval must not be negative")
-	}
-	if cfg.orphanMinAge < 0 {
-		return 0, fmt.Errorf("--orphan-min-age must not be negative")
-	}
-	if cfg.maxConcurrentTrims < 0 {
-		return 0, fmt.Errorf("--max-concurrent-trims must not be negative")
-	}
-	if cfg.poolWaitTimeout < 0 {
-		return 0, fmt.Errorf("--pool-wait-timeout must not be negative")
-	}
-	if cfg.trashRetention < 0 {
-		return 0, fmt.Errorf("--trash-retention must not be negative")
-	}
-	if cfg.nbdDeadConnTimeout < 0 {
-		return 0, fmt.Errorf("--nbd-dead-conn-timeout must not be negative")
-	}
-	if cfg.nbdRequestTimeout < 0 {
-		return 0, fmt.Errorf("--nbd-request-timeout must not be negative")
-	}
-	if cfg.mode != modeController && cfg.nbdDeadConnTimeout > 0 && node.LeaseTTL <= cfg.nbdDeadConnTimeout {
-		return 0, fmt.Errorf(
-			"--lease-ttl (%s) must be greater than --nbd-dead-conn-timeout (%s) to prevent split-brain",
-			node.LeaseTTL, cfg.nbdDeadConnTimeout)
 	}
 	if cfg.nbdCoalesceMemoryLimit != "" {
 		if _, err := driver.ParseByteRate(cfg.nbdCoalesceMemoryLimit); err != nil {
@@ -449,6 +402,85 @@ func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
 		}
 	}
 	return copyBW, nil
+}
+
+func validateModeLeaseConfig(cfg *runConfig, node *driver.NodeServer) error {
+	if cfg.mode == modeController {
+		if node.LeaseTTL <= 0 {
+			return fmt.Errorf("--lease-ttl must be positive, got %s", node.LeaseTTL)
+		}
+		return nil
+	}
+	if cfg.stateDir != "" {
+		if strings.ContainsRune(cfg.stateDir, 0) || !filepath.IsAbs(cfg.stateDir) || filepath.Clean(cfg.stateDir) == "/" {
+			return fmt.Errorf("--state-dir %q must be a non-root absolute path", cfg.stateDir)
+		}
+	}
+	if node.LeaseInterval <= 0 {
+		return fmt.Errorf("--lease-interval must be positive, got %s", node.LeaseInterval)
+	}
+	if node.LeaseTTL <= node.LeaseInterval {
+		return fmt.Errorf("--lease-ttl (%s) must be greater than --lease-interval (%s)",
+			node.LeaseTTL, node.LeaseInterval)
+	}
+	if cfg.nbdDeadConnTimeout > 0 && node.LeaseTTL <= cfg.nbdDeadConnTimeout {
+		return fmt.Errorf(
+			"--lease-ttl (%s) must be greater than --nbd-dead-conn-timeout (%s) to prevent split-brain",
+			node.LeaseTTL, cfg.nbdDeadConnTimeout)
+	}
+	if cfg.nbdDeadConnTimeout == 0 && node.LeaseTTL <= time.Second {
+		return fmt.Errorf(
+			"--lease-ttl (%s) must be greater than 1s (minimum kernel NBD dead-connection timeout)",
+			node.LeaseTTL)
+	}
+	return nil
+}
+
+func validateFreezeAndLimitsConfig(cfg *runConfig, node *driver.NodeServer) error {
+	if cfg.freezeTimeout <= 0 || cfg.freezeTimeout > driver.MaxFreezeTimeout {
+		return fmt.Errorf("--freeze-timeout must be positive and at most %s, got %s",
+			driver.MaxFreezeTimeout, cfg.freezeTimeout)
+	}
+	if cfg.freezeWait <= 0 {
+		return fmt.Errorf("--freeze-wait must be positive, got %s", cfg.freezeWait)
+	}
+	if node.FreezePollInterval <= 0 {
+		return fmt.Errorf("--freeze-poll-interval must be positive, got %s", node.FreezePollInterval)
+	}
+	if cfg.poolReservePercent < 0 || cfg.poolReservePercent > 95 {
+		return fmt.Errorf("--pool-reserve-percent must be between 0 and 95, got %d", cfg.poolReservePercent)
+	}
+	if math.IsNaN(cfg.overprovisionRatio) || math.IsInf(cfg.overprovisionRatio, 0) || cfg.overprovisionRatio < 1.0 {
+		return fmt.Errorf("--overprovision-ratio must be >= 1.0, got %v", cfg.overprovisionRatio)
+	}
+	if cfg.maxVolumesPerNode < 0 {
+		return fmt.Errorf("--max-volumes-per-node must not be negative")
+	}
+	if cfg.orphanCleanupInterval < 0 {
+		return fmt.Errorf("--orphan-cleanup-interval must not be negative")
+	}
+	if cfg.orphanMinAge < 0 {
+		return fmt.Errorf("--orphan-min-age must not be negative")
+	}
+	if cfg.maxConcurrentTrims < 0 {
+		return fmt.Errorf("--max-concurrent-trims must not be negative")
+	}
+	if cfg.poolWaitTimeout < 0 {
+		return fmt.Errorf("--pool-wait-timeout must not be negative")
+	}
+	if cfg.trashRetention < 0 {
+		return fmt.Errorf("--trash-retention must not be negative")
+	}
+	if cfg.nbdDeadConnTimeout < 0 {
+		return fmt.Errorf("--nbd-dead-conn-timeout must not be negative")
+	}
+	if cfg.nbdDeadConnTimeout > 0 && cfg.nbdDeadConnTimeout < time.Second {
+		return fmt.Errorf("--nbd-dead-conn-timeout (%s) must be 0 or at least 1s", cfg.nbdDeadConnTimeout)
+	}
+	if cfg.nbdRequestTimeout < 0 {
+		return fmt.Errorf("--nbd-request-timeout must not be negative")
+	}
+	return nil
 }
 
 func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
@@ -598,6 +630,9 @@ func runNodeMode(
 		return fmt.Errorf("recover node state: %w", err)
 	}
 	defer node.Close()
+	if ctx.Err() != nil {
+		return nil
+	}
 	metrics.RegisterNodeCollector(node.MetricSnapshot)
 	return driver.ServeWithOptions(ctx, cfg.endpoint, identity, nil, node,
 		driver.ServeOptions{Metrics: metrics})

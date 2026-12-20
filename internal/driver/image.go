@@ -682,9 +682,6 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := out.Sync(); err != nil {
-		return "", err
-	}
 	if opts.postCopy != nil {
 		if err := opts.postCopy(tmp); err != nil {
 			return "", err
@@ -692,9 +689,9 @@ func copyImageIn(ctx context.Context, src, dst, staging string, strategy Snapsho
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if err := out.Sync(); err != nil {
-			return "", err
-		}
+	}
+	if err := out.Sync(); err != nil {
+		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

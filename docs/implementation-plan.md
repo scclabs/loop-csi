@@ -324,7 +324,7 @@ flowchart LR
 | 验证层级 | 验证手段与命令 | 通过门禁标准（Exit Criteria） |
 |---|---|---|
 | **静态分析与安全审计** | `make lint`（`golangci-lint` + `gosec` + `govulncheck` + `helm lint`） | 0 警告、0 安全告警、无 `devbox` 残留（`git grep -i devbox` 结果为空，本方案历史对照说明除外） |
-| **并发竞态与模糊测试** | `go test -race ./...` + 新增 `FuzzParseVolumeID`、`FuzzParseMountInfo`、`FuzzBuildResizedDMTable`、`FuzzSuperblockUUID` | `-race` 100% 通过，Fuzz 持续运行无 panic、无越界、无字符串密钥残留 |
+| **并发竞态与模糊测试** | `go test -race ./...` + 新增 `FuzzParseVolumeID`、`FuzzParseMountInfo`、`FuzzBuildResizedDMTable`、`FuzzReadFSUUID` | `-race` 100% 通过，Fuzz 持续运行无 panic、无越界、无字符串密钥残留 |
 | **故障注入与边界单测** | 覆盖 TOCTOU 符号链接攻击拦截、XFS 脏日志在线克隆 UUID 唯一性、ext4 MMP 在线恢复 $<5\text{ ms}$、LUKS2 `/dev/dm-X` `io.max` 生效、`NodeUnpublish` `EBUSY` 失败恢复、死节点 `.ephemeral` 回收 | 核心包行覆盖率 $\ge 85\%$，第 6、7 节全部安全项与 Bug 均有独立断网/注入回归用例 |
 | **10,000× 规模与性能基准** | 新增 `internal/driver/scale_bench_test.go`（模拟 $10^6$ 卷索引与分页、$10^4$ 卷节点心跳/信箱与 `mountinfo` 快照采集）+ `hack/loop-csi-bench.sh` | $10^6$ 卷下 `ListVolumes(50)` $< 50\ \mu\text{s}$ 且 `0 B/op` 磁盘读取；$2,000$ 卷 `/metrics` 快照 $< 100\ \mu\text{s}$；单节点 $1,000$ 卷空闲后台 MDS IOPS $\le 2\text{ ops/s}$；在线 MMP 快照恢复 $< 5\text{ ms}$ |
-| **Linux 内核 E2E 与 `bz1-dev1` 集群实测** | `make test-e2e` + 在开发集群 `bz1-dev1` 部署更新后的 Helm Release 并运行扩展版 `hack/loop-csi-cluster-verify.sh` | 覆盖 `ext4`/`xfs`/Raw Block/LUKS2 加密 + QoS 实际限速测量/在线快照与克隆双挂载（验证 XFS & ext4 无 UUID 冲突且无 42s 阻塞）/在线扩容/临时卷/节点故障接管/CSIStorageCapacity/Metrics 全项 **100% 通过（0 失败）** |
+| **Linux 内核 E2E 与 `bz1-dev1` 集群实测** | `make test-e2e-linux` + 在开发集群 `bz1-dev1` 部署更新后的 Helm Release 并运行扩展版 `hack/loop-csi-cluster-verify.sh` | 覆盖 `ext4`/`xfs`/Raw Block/LUKS2 加密 + QoS 实际限速测量/在线快照与克隆双挂载（验证 XFS & ext4 无 UUID 冲突且无 42s 阻塞）/在线扩容/临时卷/节点故障接管/CSIStorageCapacity/Metrics 全项 **100% 通过（0 失败）** |

@@ -8,7 +8,7 @@
 
 * **内核 `loop` 后端（默认，适用于 NFS / CephFS）**：强制 4 KiB 逻辑块大小并回读校验 `LO_FLAGS_DIRECT_IO`（支持 `directIO: required | preferred | "off"`）；内置 `statfs(0x47504653)` 检测拦截 GPFS 内核 `loop` `O_DIRECT` 避免 `mmfs26 dioRdWr` 崩溃；自动应用块队列调优（`nomerges=0`、`wbt_lat_usec=0`、`nr_requests=256`）。
 * **多连接用户态 NBD 后端（`ioBackend: nbd` / `auto`，GPFS 强烈推荐）**：
-  * 在节点进程内通过 **8 条 `AF_UNIX` socket × 16 workers** 安全执行用户态 `O_DIRECT`（`current->mm != NULL`），将 GPFS Raw Block 4K 随机读提升 **42.0×**、Filesystem 4K 随机读达原生 GPFS **98.0%**；
+  * 在节点进程内通过 **8 条 `AF_UNIX` socket × 16 workers** 安全执行用户态 `O_DIRECT`（`current->mm != NULL`），实测将 GPFS Raw Block 4K 随机读提升 **28.6×**（35,276 IOPS）、Filesystem 4K 随机读达原生 GPFS **1.24×**（49,835 IOPS）；
   * 内置 **GPFS 4 MiB 对齐写合并器**（支持 `writeCoalesce: auto | sync | off`；全局节点脏内存预算上限默认 `128Mi`，写失败锁存防陈旧读，瞬时错误自动重试，`ESTALE` 透明重开句柄），消除 4 MiB 未写入区段 RMW 惩罚；
   * 配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件并行优雅刷盘 + 3–4 ms 零中断重连**（单次请求超时默认 `120s` 容忍存储抖动；可启用 `--nbd-require-netlink` 禁止静默降级）。
 
@@ -50,6 +50,6 @@
 
 ## 5. 百万卷规模架构、高可用与可观测性
 
-* **百万卷规模优化**：256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历、无锁 Singleflight 内存有序索引与游标分页（百万卷翻页 `1.26 µs`）、事件驱动零分配挂载表缓存与低频节点协程。
-* **高可用与容量调度**：默认 2 副本控制器 + sidecar 选主 + `PodDisruptionBudget` + 软 `podAntiAffinity` + 可选 `topologySpreadConstraints` + 控制器/节点 `readinessProbe`/`startupProbe` 与优雅退出宽限期；支持 `<driverName>/pool-<pool>` 拓扑调度、`CSIStorageCapacity`（预留水位与超售比）及 `.gc.lock` 选主孤儿 GC。
+* **百万卷规模优化**：256×256 两级分片布局（原地兼容旧版扁平池）、16 并发分片遍历、无锁 Singleflight 内存有序索引与游标分页（百万卷翻页 `1.55 µs`）、事件驱动零分配挂载表缓存与低频节点协程。
+* **高可用与容量调度**：默认 2 副本控制器 + sidecar 选主 + `PodDisruptionBudget` + 软 `podAntiAffinity` + 可选 `topologySpreadConstraints` + 控制器 `livenessProbe`/`readinessProbe` 与节点 `startupProbe`/`livenessProbe`/`readinessProbe` 与优雅退出宽限期；支持 `<driverName>/pool-<pool>` 拓扑调度、`CSIStorageCapacity`（预留水位与超售比）及 `.gc.lock` 选主孤儿 GC。
 * **可观测性与运维巡检**：控制器与节点均暴露独立注册表的 Prometheus `/metrics`（默认 `:9809`）与 `/healthz`（附 `ServiceMonitor` 与内置关键告警 `PrometheusRule`，支持检测 `self_fenced`、`fs_shutdown` 等异常），内置 `loop-csi inspect --json / --clean-temp / --restore-trash` 存储池运维工具。

@@ -220,7 +220,14 @@ func cleanStaging(poolRoot string, minAge time.Duration, now time.Time) (int, er
 		full := filepath.Join(dir, name)
 		if e.IsDir() && strings.HasPrefix(name, deletingDirPrefix) {
 			fst, err := os.Lstat(full)
-			if err != nil || !fst.IsDir() || fst.Mode()&os.ModeSymlink != 0 || now.Sub(fst.ModTime()) < minAge {
+			if err != nil || !fst.IsDir() || fst.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			ts := fst.ModTime()
+			if parsedTS, ok := parseDeletingDirTime(name); ok {
+				ts = parsedTS
+			}
+			if now.Sub(ts) < minAge {
 				continue
 			}
 			if err := os.RemoveAll(full); err != nil {
@@ -316,13 +323,30 @@ const orphanEphemeralGrace = time.Hour
 //   - the directory itself is older than grace (not being created now).
 const deletingDirPrefix = ".deleting-"
 
+func parseDeletingDirTime(name string) (time.Time, bool) {
+	rest, ok := strings.CutPrefix(name, deletingDirPrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	tsStr, _, found := strings.Cut(rest, "-")
+	if !found {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0).UTC(), true
+}
+
 // renameDirToTombstone moves dir out of its canonical path into a unique
-// tombstone inside <poolRoot>/.staging (or dir's parent on EXDEV) while the
-// caller still holds an exclusive lock on disk.img, so no node can open the
-// canonical path during teardown.
+// timestamped tombstone inside <poolRoot>/.staging (or dir's parent on EXDEV)
+// while the caller still holds an exclusive lock on disk.img, so no node can
+// open the canonical path during teardown. Embedding the Unix timestamp avoids
+// bypassing cleanStaging's minAge guard due to preserved directory mtime.
 func renameDirToTombstone(poolRoot, dir, label string) (string, error) {
 	suffix := newFreezeID()
-	name := deletingDirPrefix + label + "-" + suffix
+	name := fmt.Sprintf("%s%d-%s-%s", deletingDirPrefix, time.Now().UTC().Unix(), label, suffix)
 	if sd := stagingDir(poolRoot); sd != "" {
 		tomb := filepath.Join(sd, name)
 		err := os.Rename(dir, tomb)
@@ -343,6 +367,15 @@ func renameDirToTombstone(poolRoot, dir, label string) (string, error) {
 		return "", err
 	}
 	return sib, nil
+}
+
+// removeStaleVolRuntimeFiles strips lease and freeze coordination files from a
+// stopped volume directory (under lock) before moving to or restoring from
+// .trash so a recovered volume never revives a zombie lease or stale freeze.
+func removeStaleVolRuntimeFiles(dir string) {
+	for _, name := range []string{LeaseName, freezeReqName, freezeAckName} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // removeLockedVolumeDir atomically deletes dir while holding an exclusive OFD
@@ -415,6 +448,7 @@ func moveLockedVolumeDirToTrash(poolRoot, dir, volName string, now time.Time, ch
 		}
 		return "", fmt.Errorf("cannot prepare trash directory under %s", poolRoot)
 	}
+	removeStaleVolRuntimeFiles(dir)
 	entryName := fmt.Sprintf("%d-%s-%s", now.UTC().Unix(), volName, newFreezeID())
 	dst := filepath.Join(td, entryName)
 	rErr := os.Rename(dir, dst)
@@ -541,8 +575,10 @@ func CleanPoolTrash(pool Pool, retention time.Duration, now time.Time) (int, err
 		if now.Sub(deletedAt) < retention {
 			continue
 		}
-		if rmErr := os.RemoveAll(full); rmErr != nil {
-			errs = append(errs, rmErr)
+		if rmErr := removeLockedVolumeDir(root, full, "trash-"+name, nil); rmErr != nil {
+			if !errors.Is(rmErr, ErrLocked) {
+				errs = append(errs, rmErr)
+			}
 			continue
 		}
 		removed++
@@ -572,6 +608,20 @@ func RestoreTrashEntry(pool Pool, entryName string) (VolumeID, error) {
 	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return VolumeID{}, fmt.Errorf("trash entry %q is not a directory", entryName)
 	}
+	// Hold an exclusive OFD lock on src/disk.img across destination checks and
+	// rename so CleanPoolTrash cannot purge the entry concurrently mid-restore.
+	img := filepath.Join(src, ImageName)
+	lockF, lErr := openNoFollowRegular(img, os.O_RDWR)
+	if lErr != nil && !errors.Is(lErr, os.ErrNotExist) {
+		return VolumeID{}, lErr
+	}
+	if lockF != nil {
+		if err := lockFile(lockF, true); err != nil {
+			_ = lockF.Close()
+			return VolumeID{}, err
+		}
+		defer func() { _ = lockF.Close() }()
+	}
 	dst := shardedPath(root, VolumesDir, volName)
 	if err := ensurePoolPathSafe(root, dst); err != nil {
 		return VolumeID{}, err
@@ -581,9 +631,21 @@ func RestoreTrashEntry(pool Pool, entryName string) (VolumeID, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return VolumeID{}, err
 	}
+	if !reservedPoolEntries[volName] {
+		legacy := filepath.Join(root, volName)
+		if err := ensurePoolPathSafe(root, legacy); err != nil {
+			return VolumeID{}, err
+		}
+		if _, err := os.Lstat(legacy); err == nil {
+			return VolumeID{}, fmt.Errorf("volume %s/%s already exists (legacy layout)", pool.Name, volName)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return VolumeID{}, err
+		}
+	}
 	if err := mkdirShardParents(dst); err != nil {
 		return VolumeID{}, err
 	}
+	removeStaleVolRuntimeFiles(src)
 	if err := os.Rename(src, dst); err != nil {
 		return VolumeID{}, err
 	}
@@ -593,8 +655,15 @@ func RestoreTrashEntry(pool Pool, entryName string) (VolumeID, error) {
 }
 
 func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, error) {
+	return cleanOrphanEphemeralWithClock(pool, grace, now, false)
+}
+
+func cleanOrphanEphemeralWithClock(pool Pool, grace time.Duration, now time.Time, useServerClock bool) (int, error) {
 	if grace <= 0 {
 		grace = orphanEphemeralGrace
+	}
+	if now.IsZero() {
+		now = time.Now()
 	}
 	root := filepath.Clean(pool.Path)
 	entries, err := enumerateLayout(root, ShardEphemeralDir)
@@ -616,7 +685,7 @@ func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, e
 			if lErr != nil {
 				return lErr
 			}
-			if l != nil && leaseAlive(root, l, now, grace) {
+			if l != nil && leaseAliveWithClock(root, l, now, grace, nil, useServerClock) {
 				return ErrLocked
 			}
 			return nil

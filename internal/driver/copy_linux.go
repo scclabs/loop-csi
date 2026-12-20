@@ -27,7 +27,13 @@ import (
 )
 
 func reflink(out, in *os.File) error {
-	err := unix.IoctlFileClone(int(out.Fd()), int(in.Fd()))
+	var err error
+	for {
+		err = unix.IoctlFileClone(int(out.Fd()), int(in.Fd()))
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
 	switch {
 	case err == nil:
 		return nil
@@ -44,7 +50,12 @@ func preallocateFile(f *os.File, off, length int64) error {
 	if length <= 0 {
 		return nil
 	}
-	return unix.Fallocate(int(f.Fd()), 0, off, length)
+	for {
+		err := unix.Fallocate(int(f.Fd()), 0, off, length)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
 }
 
 // maxCopyFileRangeChunk caps CopyFileRange transfers so context cancellation
@@ -121,6 +132,9 @@ func copyRangeCtx(ctx context.Context, out, in *os.File, off, end int64, limiter
 		roff, woff := off, off
 		n, err := unix.CopyFileRange(int(in.Fd()), &roff, int(out.Fd()), &woff, int(chunk), 0)
 		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
 			if errors.Is(err, unix.EXDEV) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
 				return copyRangeSkippingZerosCtx(ctx, out, in, off, end, limiter)
 			}

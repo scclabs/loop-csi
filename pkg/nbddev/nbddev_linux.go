@@ -163,6 +163,7 @@ func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
 // Manager tracks all active in-process NBD device servers in a node plugin.
 type Manager struct {
 	mu       sync.Mutex
+	closed   bool
 	sessions map[string]*session      // devPath (/dev/nbdN) -> session
 	pending  map[string]chan struct{} // in-flight attach/reconnect/detach per devPath
 	pool     *alignedBufPool
@@ -204,6 +205,9 @@ func (m *Manager) Fence(devPath string) error {
 func (m *Manager) tryReserve(devPath string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
 	if m.pending == nil {
 		m.pending = make(map[string]chan struct{})
 	}
@@ -219,16 +223,6 @@ func (m *Manager) tryReserve(devPath string) bool {
 
 func (m *Manager) unreserve(devPath string) {
 	m.mu.Lock()
-	if ch, ok := m.pending[devPath]; ok {
-		delete(m.pending, devPath)
-		close(ch)
-	}
-	m.mu.Unlock()
-}
-
-func (m *Manager) commitReserved(devPath string, s *session) {
-	m.mu.Lock()
-	m.sessions[devPath] = s
 	if ch, ok := m.pending[devPath]; ok {
 		delete(m.pending, devPath)
 		close(ch)
@@ -319,7 +313,7 @@ func (b sessionBlockIO) fdatasync() error {
 	return b.withFD(true, unix.Fdatasync)
 }
 
-func (b sessionBlockIO) punchHole(off, length int64) error {
+func (b sessionBlockIO) punchHole(off, length int64, fua bool) error {
 	if length <= 0 {
 		return nil
 	}
@@ -328,7 +322,16 @@ func (b sessionBlockIO) punchHole(off, length int64) error {
 		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if fua {
+			if b.s.fenced.Load() {
+				return unix.EROFS
+			}
+			return unix.Fdatasync(fd)
+		}
+		return nil
 	})
 }
 
@@ -338,24 +341,27 @@ func (b sessionBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
 	}
 	mode := uint32(unix.FALLOC_FL_PUNCH_HOLE | unix.FALLOC_FL_KEEP_SIZE)
 	if noHole {
-		mode = unix.FALLOC_FL_ZERO_RANGE
+		mode = unix.FALLOC_FL_ZERO_RANGE | unix.FALLOC_FL_KEEP_SIZE
 	}
 	return b.withFD(true, func(fd int) error {
 		err := unix.Fallocate(fd, mode, off, length)
 		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
-			err = writeZeroesFallback(fd, b.s.pool, off, length)
+			err = writeZeroesFallback(fd, b.s.pool, &b.s.fenced, off, length)
 		}
 		if err != nil {
 			return err
 		}
 		if fua {
+			if b.s.fenced.Load() {
+				return unix.EROFS
+			}
 			return unix.Fdatasync(fd)
 		}
 		return nil
 	})
 }
 
-func writeZeroesFallback(fd int, pool *alignedBufPool, off, length int64) error {
+func writeZeroesFallback(fd int, pool *alignedBufPool, fenced *atomic.Bool, off, length int64) error {
 	chunkSize := int(min(length, int64(medBufSize)))
 	var bp *[]byte
 	var buf []byte
@@ -367,6 +373,9 @@ func writeZeroesFallback(fd int, pool *alignedBufPool, off, length int64) error 
 	}
 	clear(buf)
 	for remaining := length; remaining > 0; {
+		if fenced != nil && fenced.Load() {
+			return unix.EROFS
+		}
 		n := int(min(remaining, int64(len(buf))))
 		if err := pwriteFull(fd, buf[:n], off); err != nil {
 			return err
@@ -567,6 +576,12 @@ func (m *Manager) Reconnect(devPath string, file *os.File, opts Options) (*Devic
 }
 
 func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Options) (*Device, error) {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return nil, fmt.Errorf("NBD manager is closed: %w", ErrNBDUnavailable)
+	}
 	opts = normalizeOpts(file, opts)
 
 	var st unix.Stat_t
@@ -652,18 +667,46 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 	tuneNBDQueue(s.index)
 
 	if reserved {
-		m.commitReserved(s.devPath, s)
-	} else {
 		m.mu.Lock()
-		_, exists := m.sessions[s.devPath]
-		_, busy := m.pending[s.devPath]
-		if exists || busy {
+		if m.closed {
+			if ch, ok := m.pending[s.devPath]; ok {
+				delete(m.pending, s.devPath)
+				close(ch)
+			}
 			m.mu.Unlock()
-			_ = s.detach(false)
-			return nil, fmt.Errorf("NBD device %s is already attached", s.devPath)
+			_ = s.detach(!s.netlink || s.deadTimeout == 0)
+			return nil, fmt.Errorf("NBD manager is closed: %w", ErrNBDUnavailable)
 		}
 		m.sessions[s.devPath] = s
+		if ch, ok := m.pending[s.devPath]; ok {
+			delete(m.pending, s.devPath)
+			close(ch)
+		}
 		m.mu.Unlock()
+	} else {
+		// Wait for any concurrent Detach finishing its trailing fdatasync on
+		// a kernel-reused /dev/nbdN index before committing this session.
+		for {
+			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				_ = s.detach(true)
+				return nil, fmt.Errorf("NBD manager is closed: %w", ErrNBDUnavailable)
+			}
+			if ch, busy := m.pending[s.devPath]; busy {
+				m.mu.Unlock()
+				<-ch
+				continue
+			}
+			if _, exists := m.sessions[s.devPath]; exists {
+				m.mu.Unlock()
+				_ = s.detach(false)
+				return nil, fmt.Errorf("NBD device %s is already attached", s.devPath)
+			}
+			m.sessions[s.devPath] = s
+			m.mu.Unlock()
+			break
+		}
 	}
 
 	return &Device{
@@ -726,8 +769,14 @@ func (m *Manager) attachNetlink(s *session, size uint64, reqIndex int, reconnect
 	if reqIndex >= 0 {
 		ab.putU32(nbdAttrIndex, uint32(reqIndex))
 	}
-	ab.putU64(nbdAttrSizeBytes, size)
-	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
+	if !reconnect {
+		// Omit size/blocksize during NBD_CMD_RECONFIGURE: on Linux,
+		// nbd_genl_reconfigure updates size (freezing the blk-mq queue) before
+		// reconnecting sockets, which deadlocks if disk.img grew while paused.
+		alignedSize := (size / uint64(s.blockSize)) * uint64(s.blockSize)
+		ab.putU64(nbdAttrSizeBytes, alignedSize)
+		ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
+	}
 	ab.putU64(nbdAttrTimeout, s.reqTimeout)
 	if s.deadTimeout > 0 {
 		ab.putU64(nbdAttrDeadConnTimeout, s.deadTimeout)
@@ -846,8 +895,14 @@ func runIoctlDeviceLoop(devFD int, s *session, devPath string, size uint64, kern
 	// Kernel holds its own references to kernelFDs via sockfd_lookup.
 	closeFDs(kernelFDs)
 
-	blocks := int(size / uint64(s.blockSize))
-	if err := setIoctlDeviceParams(devFD, s, devPath, blocks); err != nil {
+	uBlocks := size / uint64(s.blockSize)
+	if uBlocks > uint64(math.MaxInt) {
+		_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+		closeFDs(userFDs)
+		setupDone <- fmt.Errorf("NBD_SET_SIZE_BLOCKS %s: block count %d overflows int", devPath, uBlocks)
+		return
+	}
+	if err := setIoctlDeviceParams(devFD, s, devPath, int(uBlocks)); err != nil {
 		_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
 		closeFDs(userFDs)
 		setupDone <- err
@@ -920,8 +975,11 @@ func (m *Manager) Resize(devPath string, newSize int64) error {
 		}
 	}
 	if !s.netlink {
-		blocks := int(newSize / int64(s.blockSize))
-		if err := unix.IoctlSetInt(s.devFD, nbdIoctlSetSizeBlocks, blocks); err != nil {
+		uBlocks := uint64(newSize) / uint64(s.blockSize)
+		if uBlocks > uint64(math.MaxInt) {
+			return fmt.Errorf("NBD_SET_SIZE_BLOCKS %s: block count %d overflows int", devPath, uBlocks)
+		}
+		if err := unix.IoctlSetInt(s.devFD, nbdIoctlSetSizeBlocks, int(uBlocks)); err != nil {
 			return fmt.Errorf("NBD_SET_SIZE_BLOCKS %s (online resize in ioctl mode requires netlink / hostNetwork): %w", devPath, err)
 		}
 		return nil
@@ -932,9 +990,10 @@ func (m *Manager) Resize(devPath string, newSize int64) error {
 	// nbd_genl_reconfigure only replaces sockets marked dead; passing fresh
 	// sockets while existing ones are alive and then closing the old sockets
 	// would drop all live connections.)
+	alignedSize := (uint64(newSize) / uint64(s.blockSize)) * uint64(s.blockSize)
 	var ab nlBuf
 	ab.putU32(nbdAttrIndex, uint32(s.index))
-	ab.putU64(nbdAttrSizeBytes, uint64(newSize))
+	ab.putU64(nbdAttrSizeBytes, alignedSize)
 	ab.putU64(nbdAttrBlockSizeBytes, uint64(s.blockSize))
 	ab.putU64(nbdAttrTimeout, s.reqTimeout)
 	if s.deadTimeout > 0 {
@@ -1044,6 +1103,7 @@ func nbdBackendMatches(sysBlockDir string, idx int, backendID string) bool {
 // reconnected by the replacement process.
 func (m *Manager) Close() {
 	m.mu.Lock()
+	m.closed = true
 	list := make([]*session, 0, len(m.sessions))
 	for k, s := range m.sessions {
 		list = append(list, s)
@@ -1052,7 +1112,9 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, s := range list {
-		disconnect := !s.netlink || s.deadTimeout == 0
+		// Always disconnect self-fenced sessions so a replacement plugin
+		// restart can never reconnect a fenced device unfenced.
+		disconnect := !s.netlink || s.deadTimeout == 0 || s.fenced.Load()
 		wg.Go(func() {
 			_ = s.detach(disconnect)
 		})
@@ -1278,9 +1340,9 @@ func (s *session) execReq(rawIO sessionBlockIO, r nbdReq) (rbp *[]byte, rdata []
 			return nil, nil, unix.EINVAL
 		}
 		if s.coalescer != nil {
-			return nil, nil, s.coalescer.trim(int64(r.from), int64(r.length))
+			return nil, nil, s.coalescer.trim(int64(r.from), int64(r.length), fua)
 		}
-		return nil, nil, rawIO.punchHole(int64(r.from), int64(r.length))
+		return nil, nil, rawIO.punchHole(int64(r.from), int64(r.length), fua)
 	case nbdCmdWriteZeroes:
 		if s.readOnly || s.fenced.Load() {
 			return nil, nil, unix.EROFS

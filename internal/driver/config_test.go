@@ -667,7 +667,7 @@ func TestValidateMountFlags(t *testing.T) {
 
 	xfsFlags := []string{
 		"noatime", "relatime", "nodiratime", "discard", "nodiscard",
-		"allocsize=64k", "allocsize=1Mi", "logbsize=32k", "logbsize=65536",
+		"allocsize=64k", "allocsize=1m", "logbsize=32k", "logbsize=65536",
 		"inode32", "inode64", "nodev", "nosuid", "noexec", testFlagRO, "rw", "sync", "dirsync",
 	}
 	if got, err := ValidateMountFlags(string(FSTypeXFS), xfsFlags); err != nil || !slices.Equal(got, xfsFlags) {
@@ -696,6 +696,7 @@ func TestValidateMountFlags(t *testing.T) {
 		{string(FSTypeXFS), []string{"data=ordered"}},
 		{string(FSTypeXFS), []string{"commit=5"}},
 		{string(FSTypeXFS), []string{"allocsize=0"}},
+		{string(FSTypeXFS), []string{"allocsize=1Mi"}},
 		{string(FSTypeXFS), []string{"allocsize="}},
 		{string(FSTypeXFS), []string{"logbsize=-32k"}},
 		{string(FSTypeXFS), []string{"logbsize=32kb"}},

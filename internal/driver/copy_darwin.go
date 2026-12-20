@@ -37,16 +37,24 @@ func preallocateFile(f *os.File, off, length int64) error {
 	if length <= 0 {
 		return nil
 	}
-	store := &unix.Fstore_t{
-		Flags:   unix.F_ALLOCATEALL,
-		Posmode: unix.F_PEOFPOSMODE,
-		Offset:  0,
-		Length:  length,
-	}
-	if err := unix.FcntlFstore(f.Fd(), unix.F_PREALLOCATE, store); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EINVAL) {
+	target := off + length
+	st, err := f.Stat()
+	if err != nil {
 		return err
 	}
-	return f.Truncate(off + length)
+	if delta := target - st.Size(); delta > 0 {
+		store := &unix.Fstore_t{
+			Flags:   unix.F_ALLOCATEALL,
+			Posmode: unix.F_PEOFPOSMODE,
+			Offset:  0,
+			Length:  delta,
+		}
+		if err := unix.FcntlFstore(f.Fd(), unix.F_PREALLOCATE, store); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EINVAL) {
+			return err
+		}
+		return f.Truncate(target)
+	}
+	return nil
 }
 
 func sparseCopyCtx(ctx context.Context, out, in *os.File, rateLimitBytesPerSec int64) error {

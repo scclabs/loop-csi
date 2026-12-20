@@ -101,6 +101,12 @@ func AttachFile(file *os.File, opts Options) (*Device, *os.File, error) {
 			_ = dev.Close()
 			return nil, nil, fmt.Errorf("configure /dev/loop%d for %s: %w", num, backing, err)
 		}
+		// Clear any stale BLKROSET flag left on a reused /dev/loopN (for
+		// example after self-fencing a previous volume on the same index);
+		// LOOP_CONFIGURE updates GD_READ_ONLY but not bdev->bd_read_only.
+		if !opts.ReadOnly {
+			_ = unix.IoctlSetPointerInt(int(dev.Fd()), unix.BLKROSET, 0)
+		}
 		info, err := unix.IoctlLoopGetStatus64(int(dev.Fd()))
 		if err != nil {
 			_ = unix.IoctlSetInt(int(dev.Fd()), unix.LOOP_CLR_FD, 0)
@@ -405,6 +411,12 @@ func Detach(devPath string) error {
 	err = unix.IoctlSetInt(int(f.Fd()), unix.LOOP_CLR_FD, 0)
 	if err != nil && !errors.Is(err, unix.ENXIO) {
 		return fmt.Errorf("LOOP_CLR_FD %s: %w", devPath, err)
+	}
+	// If the loop device is now unbound (cleared now or auto-cleared on
+	// unmount), reset BLKROSET so a previously self-fenced /dev/loopN does
+	// not remain stuck read-only for subsequent host users.
+	if _, statErr := unix.IoctlLoopGetStatus64(int(f.Fd())); errors.Is(statErr, unix.ENXIO) {
+		_ = unix.IoctlSetPointerInt(int(f.Fd()), unix.BLKROSET, 0)
 	}
 	return nil
 }

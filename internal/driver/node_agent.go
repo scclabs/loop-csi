@@ -19,9 +19,12 @@ package driver
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,13 +43,24 @@ const inboxFullScanInterval = time.Second
 // only catches edits made by hand or by an older controller.
 const attrsResyncFactor = 30
 
+// fenceSyncWait bounds how long fencePoolVolumes waits for local per-volume
+// fencing operations before returning so fast remounts/NBD fences complete
+// synchronously while a D-state mount cannot stall other pools.
+const (
+	fenceSyncWait        = time.Second
+	agentWorkerDrainWait = time.Second
+)
+
 // agentPool is the node agent's view of one pool with active read-write
 // volumes.
 type agentPool struct {
 	root          string
 	vols          map[string]*nodeVolume // by volume name (non-ephemeral only)
 	active        int
-	leased        bool
+	mu            sync.Mutex // guards lastRenewMono, lastMtime, lastScan
+	leased        atomic.Bool
+	renewInFlight atomic.Bool
+	scanInFlight  atomic.Bool
 	lastRenewMono int64
 	lastMtime     time.Time
 	lastScan      time.Time
@@ -74,17 +88,34 @@ func (n *NodeServer) agentConfig() agentSettings {
 	return s
 }
 
-// runAgent is the node's single background loop for shared-filesystem I/O
-// that does not depend on the number of volumes: it renews one node lease
-// per pool and watches one inbox directory per pool, waking the volume a
-// request is for. Per-volume goroutines only run timers (trim) and, while a
-// freeze is active, poll their own request.
+// runAgent is the node's single background coordinator for shared-filesystem
+// I/O that does not depend on the number of volumes: it renews one node lease
+// per pool asynchronously (so one hung pool cannot starve healthy sibling
+// pools), runs a local monotonic self-fence watchdog that fires even when
+// storage syscalls block in D-state, and watches one inbox directory per pool.
 func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<- struct{}) {
-	defer close(done)
+	var workerWG sync.WaitGroup
+	defer func() {
+		drained := make(chan struct{})
+		go func() {
+			workerWG.Wait()
+			close(drained)
+		}()
+		timer := time.NewTimer(agentWorkerDrainWait)
+		select {
+		case <-drained:
+			timer.Stop()
+		case <-timer.C:
+		}
+		close(done)
+	}()
 	leaseT := time.NewTicker(cfg.leaseInterval)
 	defer leaseT.Stop()
 	pollT := time.NewTicker(cfg.pollInterval)
 	defer pollT.Stop()
+	fenceInterval := min(max(cfg.leaseInterval/2, 25*time.Millisecond), time.Second)
+	fenceT := time.NewTicker(fenceInterval)
+	defer fenceT.Stop()
 
 	pools := map[string]*agentPool{}
 	started := cfg.now()
@@ -92,7 +123,7 @@ func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<
 		n.rebuildAgentPools(pools)
 	}
 	rebuild()
-	n.renewNodeLeases(pools, started, cfg.now())
+	n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
 	for {
 		select {
 		case <-ctx.Done():
@@ -100,19 +131,28 @@ func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<
 		case <-n.agentKick:
 			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
-			n.renewNodeLeases(pools, started, cfg.now())
+			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
 		case <-leaseT.C:
 			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
-			n.renewNodeLeases(pools, started, cfg.now())
+			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
+		case <-fenceT.C:
+			n.agentLastBeat.Store(n.monoNow())
+			if n.SelfFence {
+				for root, p := range pools {
+					if p.active > 0 {
+						n.maybeSelfFencePool(root, p)
+					}
+				}
+			}
 		case <-pollT.C:
 			n.agentLastBeat.Store(n.monoNow())
 			if n.agentDirty.Swap(false) {
 				rebuild()
 			}
 			for _, p := range pools {
-				if p.active > 0 {
-					n.scanInbox(p)
+				if p.active > 0 && len(p.vols) > 0 {
+					n.scheduleScanInbox(ctx, &workerWG, p)
 				}
 			}
 		}
@@ -156,12 +196,21 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 		p.active = 0
 		clear(p.vols)
 	}
+	var newlyRecovered []*agentPool
 	n.mu.RLock()
 	for id, v := range n.vols {
-		hb := v.heartbeat.Load()
-		if hb == nil || hb.stopped() || v.Lease == "" {
+		rw := v.Mode == ModeReadWrite || (v.Mode == ModeBlock && !v.ReadOnly)
+		if !rw || v.Lease == "" || v.selfFenced.Load() {
 			continue
 		}
+		v.mu.Lock()
+		nbdFailed := v.nbdReconnectFailed
+		recovered := v.recovered
+		v.mu.Unlock()
+		if nbdFailed {
+			continue
+		}
+		hb := v.heartbeat.Load()
 		root := v.poolRoot
 		if root == "" {
 			root = n.poolRootOf(v.Image)
@@ -173,13 +222,53 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 		if p == nil {
 			p = &agentPool{root: root, vols: map[string]*nodeVolume{}, lastRenewMono: n.monoNow()}
 			pools[root] = p
+			if recovered {
+				newlyRecovered = append(newlyRecovered, p)
+			}
 		}
+		// Keep the node lease active until the volume is removed by forget()
+		// (including during teardown FITRIM/Unmount after hb.stopped()).
 		p.active++
-		if !v.Ephemeral {
+		if !v.Ephemeral && hb != nil && !hb.stopped() {
 			p.vols[id.Name] = v
 		}
 	}
 	n.mu.RUnlock()
+
+	for _, p := range newlyRecovered {
+		n.seedRecoveredPoolRenewTime(p)
+	}
+}
+
+// seedRecoveredPoolRenewTime initializes lastRenewMono for a pool whose volumes
+// were recovered across a plugin restart from the existing on-disk node lease
+// age so restarting mid-outage cannot reset the self-fence countdown to zero.
+func (n *NodeServer) seedRecoveredPoolRenewTime(p *agentPool) {
+	if !validNodeName(n.NodeID) {
+		return
+	}
+	nl, nlMtime, err := readNodeLeaseWithMtime(p.root, n.NodeID)
+	if err != nil || nl == nil {
+		return
+	}
+	if n.bootID != "" && nl.BootID != "" && nl.BootID != n.bootID {
+		return
+	}
+	var elapsed time.Duration
+	if n.Now == nil && !nlMtime.IsZero() {
+		if serverNow, ok := poolServerNow(p.root); ok {
+			elapsed = serverNow.Sub(nlMtime)
+		} else {
+			elapsed = n.now().Sub(nl.Heartbeat)
+		}
+	} else {
+		elapsed = n.now().Sub(nl.Heartbeat)
+	}
+	if elapsed > 0 {
+		p.mu.Lock()
+		p.lastRenewMono = n.monoNow() - int64(elapsed)
+		p.mu.Unlock()
+	}
 }
 
 func (n *NodeServer) poolByRoot(root string) (Pool, bool) {
@@ -191,55 +280,88 @@ func (n *NodeServer) poolByRoot(root string) (Pool, bool) {
 	return Pool{}, false
 }
 
-// renewNodeLeases writes the node lease of every pool with active volumes
-// and drops the lease of pools that no longer have any.
+// renewNodeLeases synchronously runs one renewal pass across pools (used by
+// tests and callers expecting completion before return).
 func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now time.Time) {
+	var wg sync.WaitGroup
+	n.renewNodeLeasesAsync(context.Background(), &wg, pools, started, now)
+	wg.Wait()
+}
+
+// renewNodeLeasesAsync schedules asynchronous per-pool node lease renewal for
+// every pool with active volumes and drops the lease of pools that no longer
+// have any.
+func (n *NodeServer) renewNodeLeasesAsync(ctx context.Context, wg *sync.WaitGroup, pools map[string]*agentPool, started, now time.Time) {
 	if !validNodeName(n.NodeID) {
 		return
 	}
 	for root, p := range pools {
 		if p.active == 0 {
-			if p.leased {
-				if err := removeNodeLease(root, n.NodeID, n.bootID); err != nil {
-					n.Log.V(1).Info("Failed to remove idle node lease", "pool", root, "err", err.Error())
-				}
+			if p.leased.Swap(false) {
+				r := root
+				wg.Go(func() {
+					if err := removeNodeLease(r, n.NodeID, n.bootID); err != nil {
+						n.Log.V(1).Info("Failed to remove idle node lease", "pool", r, "err", err.Error())
+					}
+				})
 			}
 			delete(pools, root)
 			continue
 		}
-		if pool, ok := n.poolByRoot(root); ok {
-			if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
-				n.Metrics.IncLeaseRenewalFailure()
-				n.Log.Error(err, "Pool is not on a shared filesystem; skipping node lease renewal", "pool", root)
-				n.maybeSelfFencePool(root, p)
-				continue
-			}
-		}
-		var err error
-		if !p.leased {
-			// First lease of this pool: create and check the node's
-			// directories once; renewals then only rewrite the lease.
-			err = ensureNodeDirs(root, n.NodeID)
-		}
-		if err == nil {
-			err = writeNodeLease(root, &NodeLease{
-				Node:          n.NodeID,
-				BootID:        n.bootID,
-				Started:       started,
-				Heartbeat:     now,
-				ActiveVolumes: p.active,
-			})
-		}
-		if err != nil {
-			n.Metrics.IncLeaseRenewalFailure()
-			n.Log.Error(err, "Failed to renew node lease", "pool", root)
+		if !p.renewInFlight.CompareAndSwap(false, true) {
+			// Prior renewal is still in flight (e.g. stalled storage); check
+			// self-fence immediately without spawning duplicate workers.
 			n.maybeSelfFencePool(root, p)
 			continue
 		}
-		p.leased = true
-		p.lastRenewMono = n.monoNow()
-		n.markRenewed(root, now)
+		active := p.active
+		wasLeased := p.leased.Load()
+		r, pool := root, p
+		wg.Go(func() {
+			n.renewOnePool(ctx, r, pool, started, now, active, wasLeased)
+		})
 	}
+}
+
+func (n *NodeServer) renewOnePool(ctx context.Context, root string, p *agentPool, started, now time.Time, active int, wasLeased bool) {
+	defer p.renewInFlight.Store(false)
+	if ctx.Err() != nil {
+		return
+	}
+	if pool, ok := n.poolByRoot(root); ok {
+		if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
+			n.Metrics.IncLeaseRenewalFailure()
+			n.Log.Error(err, "Pool is not on a shared filesystem; skipping node lease renewal", "pool", root)
+			n.maybeSelfFencePool(root, p)
+			return
+		}
+	}
+	var err error
+	if !wasLeased {
+		// First lease of this pool: create and check the node's
+		// directories once; renewals then only rewrite the lease.
+		err = ensureNodeDirs(root, n.NodeID)
+	}
+	if err == nil {
+		err = writeNodeLease(root, &NodeLease{
+			Node:          n.NodeID,
+			BootID:        n.bootID,
+			Started:       started,
+			Heartbeat:     now,
+			ActiveVolumes: active,
+		})
+	}
+	if err != nil {
+		n.Metrics.IncLeaseRenewalFailure()
+		n.Log.Error(err, "Failed to renew node lease", "pool", root)
+		n.maybeSelfFencePool(root, p)
+		return
+	}
+	p.leased.Store(true)
+	p.mu.Lock()
+	p.lastRenewMono = n.monoNow()
+	p.mu.Unlock()
+	n.markRenewed(root, now)
 }
 
 // maybeSelfFencePool actively blocks local writes on all active RW volumes of
@@ -250,7 +372,10 @@ func (n *NodeServer) maybeSelfFencePool(root string, p *agentPool) {
 	if !n.SelfFence || n.startedAt.IsZero() {
 		return
 	}
-	age := time.Duration(n.monoNow() - p.lastRenewMono)
+	p.mu.Lock()
+	last := p.lastRenewMono
+	p.mu.Unlock()
+	age := time.Duration(n.monoNow() - last)
 	threshold := n.selfFenceThreshold()
 	if age < threshold {
 		return
@@ -263,7 +388,7 @@ func (n *NodeServer) fencePoolVolumes(root string, age, threshold time.Duration)
 	var targets []*nodeVolume
 	for _, v := range n.vols {
 		rw := v.Mode == ModeReadWrite || (v.Mode == ModeBlock && !v.ReadOnly)
-		if !rw || v.Lease == "" {
+		if !rw || v.Lease == "" || v.fenceDone.Load() {
 			continue
 		}
 		if v.poolRoot == root || (v.poolRoot == "" && underDir(v.Image, root)) {
@@ -271,29 +396,99 @@ func (n *NodeServer) fencePoolVolumes(root string, age, threshold time.Duration)
 		}
 	}
 	n.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
 
 	nh, hasNBD := n.nbdHost()
 	sfh, hasSFH := n.Host.(SelfFenceHost)
+	var wg sync.WaitGroup
 	for _, v := range targets {
-		if !v.selfFenced.CompareAndSwap(false, true) {
+		if !v.fenceInFlight.CompareAndSwap(false, true) {
 			continue
 		}
-		n.Log.Error(errors.New("lease renewal failure reached self-fence threshold"),
-			"Self-fencing local volume to prevent split-brain writes",
-			"volumeID", v.VolumeID, "pool", root,
-			"sinceLastRenew", age.Round(time.Second).String(),
-			"threshold", threshold.Round(time.Second).String())
-		switch {
-		case v.Backend == IOBackendNBD && hasNBD && v.Device != "":
-			if err := nh.FenceNBD(v.Device); err != nil {
-				n.Log.Error(err, "Failed to self-fence NBD device", "volumeID", v.VolumeID, logKeyDevice, v.Device)
+		wg.Go(func() {
+			defer v.fenceInFlight.Store(false)
+			// Apply the kernel/NBD fence BEFORE publishing v.selfFenced and
+			// persisting state.json so writes are blocked immediately without
+			// waiting for state fsync, and NodeGetVolumeStats never reports
+			// "self-fenced" while the mount is still writable.
+			fencedOK := n.fenceOneVolume(v, nh, hasNBD, sfh, hasSFH)
+			if fencedOK {
+				v.fenceDone.Store(true)
 			}
-		case v.Mode == ModeReadWrite && hasSFH && v.Mount != "":
-			if err := sfh.RemountReadOnly(v.Mount); err != nil {
-				n.Log.Error(err, "Failed to remount volume read-only during self-fence", "volumeID", v.VolumeID, "mount", v.Mount)
+			if v.selfFenced.CompareAndSwap(false, true) {
+				v.mu.Lock()
+				v.SelfFenced = true
+				v.mu.Unlock()
+				if id, idErr := recoveredVolumeID(v); idErr == nil {
+					if sErr := n.saveIfNotTearingDown(id, v); sErr != nil {
+						n.Log.Error(sErr, "Failed to persist self-fenced volume state", "volumeID", v.VolumeID)
+					}
+				}
+				n.Log.Error(errors.New("lease renewal failure reached self-fence threshold"),
+					"Self-fencing local volume to prevent split-brain writes",
+					"volumeID", v.VolumeID, "pool", root,
+					"sinceLastRenew", age.Round(time.Second).String(),
+					"threshold", threshold.Round(time.Second).String())
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(fenceSyncWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+func (n *NodeServer) fenceOneVolume(v *nodeVolume, nh NBDHost, hasNBD bool, sfh SelfFenceHost, hasSFH bool) bool {
+	if v.Backend == IOBackendNBD {
+		if !hasNBD || v.Device == "" {
+			return true
+		}
+		if err := nh.FenceNBD(v.Device); err != nil {
+			n.Log.Error(err, "Failed to self-fence NBD device", "volumeID", v.VolumeID, logKeyDevice, v.Device)
+			return false
+		}
+		return true
+	}
+	if !hasSFH {
+		return true
+	}
+	ok := true
+	// Mark backing block devices read-only first (pure in-memory kernel
+	// BLKROSET; never blocks on shared storage and covers ModeBlock volumes).
+	if v.CryptName != "" {
+		if dm := n.crypt().DevicePath(v.CryptName); dm != "" {
+			if err := sfh.FenceBlockDevice(dm); err != nil {
+				n.Log.Error(err, "Failed to mark encrypted mapper read-only during self-fence", "volumeID", v.VolumeID, logKeyDevice, dm)
+				if v.Mode == ModeBlock {
+					ok = false
+				}
 			}
 		}
 	}
+	if v.Device != "" {
+		if err := sfh.FenceBlockDevice(v.Device); err != nil {
+			n.Log.Error(err, "Failed to mark loop device read-only during self-fence", "volumeID", v.VolumeID, logKeyDevice, v.Device)
+			if v.Mode == ModeBlock {
+				ok = false
+			}
+		}
+	}
+	if v.Mode == ModeReadWrite && v.Mount != "" {
+		if err := sfh.RemountReadOnly(v.Mount); err != nil {
+			n.Log.Error(err, "Failed to remount volume read-only during self-fence", "volumeID", v.VolumeID, "mount", v.Mount)
+			ok = false
+		}
+	}
+	return ok
 }
 
 // markRenewed records a successful renewal on every active volume of the
@@ -312,9 +507,27 @@ func (n *NodeServer) markRenewed(root string, now time.Time) {
 	}
 }
 
+func (n *NodeServer) scheduleScanInbox(ctx context.Context, wg *sync.WaitGroup, p *agentPool) {
+	if !p.scanInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	vols := maps.Clone(p.vols)
+	wg.Go(func() {
+		defer p.scanInFlight.Store(false)
+		if ctx.Err() != nil {
+			return
+		}
+		n.scanInboxWithVols(p, vols)
+	})
+}
+
 // scanInbox reads the pool's inbox when its directory changed (or at least
 // every inboxFullScanInterval) and wakes the volumes requests are for.
 func (n *NodeServer) scanInbox(p *agentPool) {
+	n.scanInboxWithVols(p, p.vols)
+}
+
+func (n *NodeServer) scanInboxWithVols(p *agentPool, vols map[string]*nodeVolume) {
 	if !validNodeName(n.NodeID) {
 		return
 	}
@@ -327,15 +540,20 @@ func (n *NodeServer) scanInbox(p *agentPool) {
 		return
 	}
 	wall := time.Now()
-	if st.ModTime().Equal(p.lastMtime) && wall.Sub(p.lastScan) < inboxFullScanInterval {
+	p.mu.Lock()
+	unchanged := st.ModTime().Equal(p.lastMtime) && wall.Sub(p.lastScan) < inboxFullScanInterval
+	p.mu.Unlock()
+	if unchanged {
 		return
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	p.mu.Lock()
 	p.lastMtime = st.ModTime()
 	p.lastScan = wall
+	p.mu.Unlock()
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || !e.Type().IsRegular() {
@@ -345,7 +563,7 @@ func (n *NodeServer) scanInbox(p *agentPool) {
 		case strings.HasSuffix(name, inboxFreezeExt):
 			volName := strings.TrimSuffix(name, inboxFreezeExt)
 			full := filepath.Join(dir, name)
-			if v := p.vols[volName]; v != nil && v.Mode == ModeReadWrite {
+			if v := vols[volName]; v != nil && v.Mode == ModeReadWrite {
 				v.wake()
 			} else if fst, fErr := os.Lstat(full); fErr == nil && wall.Sub(fst.ModTime()) > time.Minute {
 				_ = os.Remove(full)
@@ -353,7 +571,7 @@ func (n *NodeServer) scanInbox(p *agentPool) {
 		case strings.HasSuffix(name, inboxAttrsExt):
 			volName := strings.TrimSuffix(name, inboxAttrsExt)
 			full := filepath.Join(dir, name)
-			if v := p.vols[volName]; v != nil {
+			if v := vols[volName]; v != nil {
 				if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 					continue
 				}

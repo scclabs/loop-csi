@@ -321,6 +321,10 @@ func (m *Metrics) RegisterNodeCollector(fn func() NodeMetricSnapshot) {
 	if m == nil || fn == nil {
 		return
 	}
+	// Pre-initialize node fsck result series to 0 so Prometheus increase()
+	// alerts (e.g. LoopCSIFsckFailed) fire on the very first failure.
+	m.fsckRuns.WithLabelValues(metricResultRepaired)
+	m.fsckRuns.WithLabelValues(metricResultFailed)
 	m.reg.MustRegister(&nodeCollector{
 		fn: fn,
 		publishedDesc: prometheus.NewDesc(

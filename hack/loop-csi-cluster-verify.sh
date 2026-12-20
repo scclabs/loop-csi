@@ -25,7 +25,7 @@
 # needs that mount; use a pool path that is not on the node's local disk.
 #
 #   NODE_A=gn-1 NODE_B=gn-2 \
-#   IMAGE=ghcr.io/scclabs/loop-csi:0.2.0 \
+#   IMAGE=ghcr.io/scclabs/loop-csi:0.3.0 \
 #   POOL_DIR=/mnt/vast/loop-csi-pool ./hack/loop-csi-cluster-verify.sh
 #
 # Env:
@@ -514,8 +514,8 @@ fi
 if [[ $VERIFY_NBD == 1 ]]; then
 	cat >>"$VERIFY_TMP/values.yaml" <<EOF
   resources:
-    requests: {cpu: 10m, memory: 64Mi}
-    limits: {cpu: 1000m, memory: 512Mi}
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "4", memory: 512Mi}
 EOF
 fi
 if [[ -n $PULL_SECRET_SRC ]]; then
@@ -1888,9 +1888,9 @@ fi
 
 restarts_after=$(kc get pod -l app.kubernetes.io/name=loop-csi -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
 if [[ -n $restarts_after && -z $(tr ' ' '\n' <<<"$restarts_after" | grep -v '^0$' | grep -v '^$') ]]; then
-	pass "post-V14 zero driver container restarts across full verification suite"
+	pass "post-suite zero driver container restarts across full verification suite"
 else
-	fail "post-V14 driver containers restarted: $restarts_after"
+	fail "post-suite driver containers restarted: $restarts_after"
 fi
 
 section "summary"

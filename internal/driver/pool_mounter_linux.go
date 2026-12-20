@@ -42,8 +42,24 @@ func (linuxPoolMounterOps) IsMounted(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	st := parseMountTable(data)[filepath.Clean(path)]
-	return st.Mounted, nil
+	clean := filepath.Clean(path)
+	table := parseMountTable(data)
+	if table[clean].Mounted {
+		return true, nil
+	}
+	// Resolve symlinks in ancestor directories (e.g. /var/run -> /run) without
+	// following a leaf symlink so mountinfo's canonical mountpoint matches and
+	// repeated checks never stack duplicate bind mounts.
+	if st, lErr := os.Lstat(clean); lErr == nil && st.Mode()&os.ModeSymlink != 0 {
+		return false, nil
+	}
+	if resolvedParent, rErr := filepath.EvalSymlinks(filepath.Dir(clean)); rErr == nil {
+		canon := filepath.Join(resolvedParent, filepath.Base(clean))
+		if canon != clean && table[canon].Mounted {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (linuxPoolMounterOps) StatIdentity(path string) (fileIdentity, error) {
@@ -74,16 +90,16 @@ func (linuxPoolMounterOps) BindMountPrivate(source, target string) error {
 		return fmt.Errorf("bind mount %s -> %s: %w", source, target, err)
 	}
 	if err := unix.Mount("", target, "", unix.MS_PRIVATE, ""); err != nil {
-		_ = unix.Unmount(target, unix.MNT_DETACH)
+		_ = unix.Unmount(target, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 		return fmt.Errorf("set private mount propagation on %s: %w", target, err)
 	}
 	return nil
 }
 
 func (linuxPoolMounterOps) Unmount(target string, lazy bool) error {
-	flags := 0
+	flags := unix.UMOUNT_NOFOLLOW
 	if lazy {
-		flags = unix.MNT_DETACH
+		flags |= unix.MNT_DETACH
 	}
 	err := unix.Unmount(target, flags)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {

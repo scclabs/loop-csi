@@ -283,13 +283,24 @@ func leaseAliveWithClock(poolRoot string, l *Lease, now time.Time, ttl time.Dura
 		}
 		if useServerClock && !nlMtime.IsZero() {
 			if serverNow, ok := poolServerNow(poolRoot); ok {
-				return serverNow.Sub(nlMtime) < ttl
+				if serverNow.Sub(nlMtime) < ttl {
+					return true
+				}
+				if !l.mtime.IsZero() {
+					return serverNow.Sub(l.mtime) < ttl
+				}
+				return l.Fresh(now, ttl)
 			}
 		}
 		if now.Sub(nl.Heartbeat) < ttl {
 			return true
 		}
 		return l.Fresh(now, ttl)
+	}
+	if useServerClock && !l.mtime.IsZero() {
+		if serverNow, ok := poolServerNow(poolRoot); ok {
+			return serverNow.Sub(l.mtime) < ttl
+		}
 	}
 	return l.Fresh(now, ttl)
 }
@@ -298,6 +309,8 @@ func leaseAliveWithClock(poolRoot string, l *Lease, now time.Time, ttl time.Dura
 // lease itself was renewed within ttl (v0.x nodes), or the holder's node
 // lease in the same pool was, and the holder has not rebooted since it
 // claimed the volume.
+//
+//nolint:unparam // ttl is parameterized to mirror leaseAliveWithClock
 func leaseAlive(poolRoot string, l *Lease, now time.Time, ttl time.Duration) bool {
 	return leaseAliveWithClock(poolRoot, l, now, ttl, nil, false)
 }

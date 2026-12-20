@@ -93,6 +93,7 @@ type CryptManager interface {
 	IsLuks(ctx context.Context, devPath string) (bool, error)
 	Format(ctx context.Context, devPath string, passphrase []byte) error
 	Open(ctx context.Context, devPath, mapperName string, passphrase []byte, readOnly bool) (string, error)
+	VerifyPassphrase(ctx context.Context, devPath string, passphrase []byte) error
 	Close(ctx context.Context, mapperName string) error
 	Resize(ctx context.Context, mapperName string) error
 	IsOpen(mapperName string) bool
@@ -312,6 +313,28 @@ func (m cryptManager) Open(ctx context.Context, devPath, mapperName string, pass
 		return "", err
 	}
 	return m.DevicePath(mapperName), nil
+}
+
+func (m cryptManager) VerifyPassphrase(ctx context.Context, devPath string, passphrase []byte) error {
+	if err := validateCryptDevice(devPath); err != nil {
+		return err
+	}
+	if err := validatePassphrase(passphrase); err != nil {
+		return err
+	}
+	release, err := acquireCryptSlot(ctx, m.sem)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = m.runner.runBin(
+		ctx,
+		cryptsetupBin,
+		passphrase,
+		"open", cryptTypeFlag, cryptLuks2, "--test-passphrase",
+		cryptKeyFileFlag, cryptKeyStdin, cryptArgEnd, devPath,
+	)
+	return err
 }
 
 func (m cryptManager) Close(ctx context.Context, mapperName string) error {

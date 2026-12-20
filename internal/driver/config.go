@@ -633,12 +633,31 @@ func isPositiveUint(raw string) bool {
 	return err == nil && v > 0
 }
 
+// validateAnyFSMountFlags accepts flags that are valid for at least one
+// supported filesystem (ext4 or xfs), used on controller paths where fsType
+// is omitted and later inherited or defaulted.
+func validateAnyFSMountFlags(flags []string) ([]string, error) {
+	if len(flags) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(flags))
+	for _, f := range flags {
+		if validateSingleMountFlag(FSTypeExt4, f) != nil && validateSingleMountFlag(FSTypeXFS, f) != nil {
+			return nil, fmt.Errorf("mount flag %q is not allowed for %s or %s", f, FSTypeExt4, FSTypeXFS)
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
 func isPositiveMountSize(raw string) bool {
 	if raw == "" {
 		return false
 	}
 	numStr := raw
-	for _, s := range []string{"Ki", "Mi", "Gi", "k", "K", "m", "M", "g", "G"} {
+	// Linux kernel fs/xfs/xfs_super.c:suffix_kstrtoint() only accepts single-char
+	// suffixes (k/K/m/M/g/G); Ki/Mi/Gi are rejected with -EINVAL at mount time.
+	for _, s := range []string{"k", "K", "m", "M", "g", "G"} {
 		if prefix, ok := strings.CutSuffix(raw, s); ok {
 			numStr = prefix
 			break
@@ -790,6 +809,7 @@ func parseVolumeParams(in map[string]string, strict bool) (VolumeParams, error) 
 		CloneStrategy: StrategyAuto,
 		VolumeMode:    VolModeFilesystem,
 		IOBackend:     IOBackendLoop,
+		WriteCoalesce: nbddev.CoalesceAuto,
 	}
 	for k, v := range in {
 		if isQoSParam(k) || k == ParamFsType || k == csiParamFsType {

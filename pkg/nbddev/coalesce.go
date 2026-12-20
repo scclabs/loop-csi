@@ -62,13 +62,10 @@ func (b *coalesceBudget) tryAcquire(n int64) bool {
 	if b == nil || n <= 0 {
 		return true
 	}
-	lim := b.limit.Load()
-	if lim <= 0 {
-		return true
-	}
 	for {
+		lim := b.limit.Load()
 		cur := b.used.Load()
-		if cur+n > lim {
+		if lim > 0 && cur+n > lim {
 			return false
 		}
 		if b.used.CompareAndSwap(cur, cur+n) {
@@ -100,7 +97,7 @@ type blockIO interface {
 	pread(dst []byte, off int64) error
 	pwrite(src []byte, off int64) error
 	fdatasync() error
-	punchHole(off, length int64) error
+	punchHole(off, length int64, fua bool) error
 	writeZeroes(off, length int64, fua, noHole bool) error
 }
 
@@ -161,13 +158,14 @@ func (p *alignedBufPool) put(bp *[]byte) {
 }
 
 type coalesceSlot struct {
-	blkIdx    int64
-	bp        *[]byte
-	buf       []byte
-	start     int64 // relative to blkIdx*stripeSize
-	end       int64
-	lastTouch time.Time
-	op        *flushOp
+	blkIdx     int64
+	bp         *[]byte
+	buf        []byte
+	start      int64 // relative to blkIdx*stripeSize
+	end        int64
+	lastTouch  time.Time
+	op         *flushOp
+	asyncAcked bool // true if any buffered write returned nil before pwrite
 }
 
 // writeCoalescer merges contiguous sub-stripe writes into full stripeSize
@@ -319,7 +317,7 @@ func (c *writeCoalescer) writeSlot(sl *coalesceSlot, op *flushOp) error {
 	c.pool.put(sl.bp)
 	c.budget.release(c.stripeSize)
 	c.mu.Lock()
-	if err != nil {
+	if err != nil && sl.asyncAcked {
 		if c.writeErr == nil {
 			c.writeErr = err
 		}
@@ -526,6 +524,9 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 					c.mu.Unlock()
 					return c.writeSlot(sl, op)
 				}
+				if !c.syncCommit {
+					sl.asyncAcked = true
+				}
 				c.mu.Unlock()
 				if c.syncCommit {
 					<-op.done
@@ -598,6 +599,9 @@ func (c *writeCoalescer) writeStripeChunk(blk, rel, chunkEnd int64, src []byte) 
 			c.mu.Unlock()
 			return c.writeSlot(sl, op)
 		}
+		if !c.syncCommit {
+			sl.asyncAcked = true
+		}
 		c.slots[blk] = sl
 		c.updateActiveLocked()
 		c.mu.Unlock()
@@ -613,56 +617,61 @@ func (c *writeCoalescer) flushAll() error {
 	if c.activeCount.Load() == 0 {
 		return c.takeWriteErr()
 	}
-	var firstErr error
-	for {
-		var toFlush []pendingFlush
-		var waitOp *flushOp
-		c.mu.Lock()
+	// Snapshot all stripes already buffered or flushing when flushAll starts
+	// and drain them in one pass without looping on brand-new writes that
+	// arrive concurrently afterward (preventing flush livelock under sustained
+	// sequential writes in CoalesceAuto).
+	var (
+		toFlush []pendingFlush
+		waitOps []*flushOp
+	)
+	c.mu.Lock()
+	if len(c.flushing) > 0 {
+		waitOps = make([]*flushOp, 0, len(c.flushing))
+		for _, op := range c.flushing {
+			waitOps = append(waitOps, op)
+		}
+	}
+	if len(c.slots) > 0 {
+		toFlush = make([]pendingFlush, 0, len(c.slots))
 		for blk, sl := range c.slots {
 			delete(c.slots, blk)
 			c.flushing[blk] = sl.op
 			toFlush = append(toFlush, pendingFlush{sl: sl, op: sl.op})
 		}
-		if len(toFlush) == 0 {
-			for _, op := range c.flushing {
-				waitOp = op
-				break
-			}
-		}
-		c.updateActiveLocked()
-		c.mu.Unlock()
-
-		if len(toFlush) > 0 {
-			var wg sync.WaitGroup
-			var batchErr atomic.Pointer[error]
-			for _, pf := range toFlush {
-				wg.Add(1)
-				go func(p pendingFlush) {
-					defer wg.Done()
-					if err := c.writeSlot(p.sl, p.op); err != nil {
-						batchErr.CompareAndSwap(nil, &err)
-					}
-				}(pf)
-			}
-			wg.Wait()
-			if ep := batchErr.Load(); ep != nil && firstErr == nil {
-				firstErr = *ep
-			}
-			continue
-		}
-		if waitOp != nil {
-			<-waitOp.done
-			if waitOp.err != nil && firstErr == nil {
-				firstErr = waitOp.err
-			}
-			continue
-		}
-		latched := c.takeWriteErr()
-		if firstErr != nil {
-			return firstErr
-		}
-		return latched
 	}
+	c.updateActiveLocked()
+	c.mu.Unlock()
+
+	var firstErr error
+	if len(toFlush) > 0 {
+		var wg sync.WaitGroup
+		var batchErr atomic.Pointer[error]
+		for _, pf := range toFlush {
+			wg.Add(1)
+			go func(p pendingFlush) {
+				defer wg.Done()
+				if err := c.writeSlot(p.sl, p.op); err != nil {
+					batchErr.CompareAndSwap(nil, &err)
+				}
+			}(pf)
+		}
+		wg.Wait()
+		if ep := batchErr.Load(); ep != nil {
+			firstErr = *ep
+		}
+	}
+	for _, op := range waitOps {
+		<-op.done
+		if op.err != nil && firstErr == nil {
+			firstErr = op.err
+		}
+	}
+	latched := c.takeWriteErr()
+	if firstErr != nil {
+		return firstErr
+	}
+	return latched
 }
 
 func (c *writeCoalescer) flush() error {
@@ -672,7 +681,7 @@ func (c *writeCoalescer) flush() error {
 	return c.io.fdatasync()
 }
 
-func (c *writeCoalescer) trim(off, length int64) error {
+func (c *writeCoalescer) trim(off, length int64, fua bool) error {
 	if length <= 0 {
 		return nil
 	}
@@ -681,7 +690,7 @@ func (c *writeCoalescer) trim(off, length int64) error {
 	if err := c.waitAndEvict(firstBlk, lastBlk); err != nil {
 		return err
 	}
-	return c.io.punchHole(off, length)
+	return c.io.punchHole(off, length, fua)
 }
 
 func (c *writeCoalescer) writeZeroes(off, length int64, fua, noHole bool) error {

@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -96,9 +97,15 @@ type ServeOptions struct {
 func ServeWithOptions(ctx context.Context, endpoint string, identity csi.IdentityServer,
 	controller csi.ControllerServer, node csi.NodeServer, opts ServeOptions) error {
 	log := logr.FromContextOrDiscard(ctx)
+	if ctx.Err() != nil {
+		return nil
+	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "unix" {
 		return fmt.Errorf("endpoint %q must be unix:///path", endpoint)
+	}
+	if u.Host != "" && u.Path != "" {
+		return fmt.Errorf("endpoint %q must use unix:///path (unexpected host %q)", endpoint, u.Host)
 	}
 	path := u.Path
 	if path == "" {
@@ -136,10 +143,15 @@ func ServeWithOptions(ctx context.Context, endpoint string, identity csi.Identit
 	if node != nil {
 		csi.RegisterNodeServer(srv, node)
 	}
-	const grpcGracefulStopTimeout = 15 * time.Second
+	const (
+		grpcGracefulStopTimeout = 15 * time.Second
+		grpcForceStopDrain      = 2 * time.Second
+	)
 	serveDone := make(chan struct{})
+	stopDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
+		defer close(stopDone)
 		select {
 		case <-ctx.Done():
 		case <-serveDone:
@@ -155,17 +167,39 @@ func ServeWithOptions(ctx context.Context, endpoint string, identity csi.Identit
 		case <-time.After(grpcGracefulStopTimeout):
 			log.Info("GracefulStop timed out; forcing gRPC server stop", "timeout", grpcGracefulStopTimeout)
 			srv.Stop()
-			<-stopped
+			timer := time.NewTimer(grpcForceStopDrain)
+			select {
+			case <-stopped:
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
 	}()
 	log.Info("Serving CSI", "endpoint", endpoint)
-	return srv.Serve(lis)
+	serveErr := srv.Serve(lis)
+	if ctx.Err() != nil {
+		<-stopDone
+		if errors.Is(serveErr, grpc.ErrServerStopped) {
+			return nil
+		}
+	}
+	return serveErr
 }
 
 func logInterceptor(log logr.Logger, metrics *Metrics) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		start := time.Now()
-		resp, err := handler(ctx, req)
+		defer func() {
+			if r := recover(); r != nil {
+				elapsed := time.Since(start)
+				err = status.Error(codes.Internal, "internal server error")
+				resp = nil
+				metrics.ObserveRPC(info.FullMethod, codes.Internal.String(), elapsed)
+				log.Error(fmt.Errorf("panic: %v", r), "Recovered panic in CSI handler",
+					"method", info.FullMethod, "stack", string(debug.Stack()))
+			}
+		}()
+		resp, err = handler(ctx, req)
 		elapsed := time.Since(start)
 		metrics.ObserveRPC(info.FullMethod, status.Code(err).String(), elapsed)
 		l := log.WithValues("method", info.FullMethod, "duration", elapsed.Round(time.Millisecond).String())
