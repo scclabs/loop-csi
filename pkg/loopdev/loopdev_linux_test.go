@@ -26,6 +26,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func sectors(t *testing.T, d *Device) int64 {
@@ -144,4 +146,53 @@ func attachPath(path string, opts Options) (*Device, *os.File, error) {
 	}
 	defer func() { _ = f.Close() }()
 	return AttachFile(f, opts)
+}
+
+func TestExpectedLoopRdevMaxPart(t *testing.T) {
+	root := t.TempDir()
+	sysBlock := filepath.Join(root, "sysblock")
+	maxPart := filepath.Join(root, "max_part")
+
+	// Fallback to num when neither sysfs dev nor max_part is present.
+	if got := expectedLoopRdev(sysBlock, maxPart, 3); got != unix.Mkdev(loopMajor, 3) {
+		t.Fatalf("default rdev = %d:%d, want 7:3", unix.Major(got), unix.Minor(got))
+	}
+
+	// max_part=15 -> fls(15)=4 -> minor = 3 << 4 = 48.
+	if err := os.WriteFile(maxPart, []byte("15\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := expectedLoopRdev(sysBlock, maxPart, 3); got != unix.Mkdev(loopMajor, 48) {
+		t.Fatalf("max_part=15 rdev = %d:%d, want 7:48", unix.Major(got), unix.Minor(got))
+	}
+
+	// Explicit /sys/block/loop3/dev takes precedence.
+	loop3 := filepath.Join(sysBlock, "loop3")
+	if err := os.MkdirAll(loop3, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loop3, "dev"), []byte("7:96\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := expectedLoopRdev(sysBlock, maxPart, 3); got != unix.Mkdev(loopMajor, 96) {
+		t.Fatalf("sysfs dev rdev = %d:%d, want 7:96", unix.Major(got), unix.Minor(got))
+	}
+}
+
+func TestIsMountRootByDevFailClosedOnRegularDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not-a-mount")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if isMountRootByDev(f, dir) {
+		t.Fatal("expected regular subdirectory on same filesystem to fail closed (false)")
+	}
+	if isMountRootByDev(f, "/") {
+		t.Fatal("expected '/' to return false")
+	}
 }

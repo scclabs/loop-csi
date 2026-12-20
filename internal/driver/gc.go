@@ -214,10 +214,23 @@ func cleanStaging(poolRoot string, minAge time.Duration, now time.Time) (int, er
 	removed := 0
 	var errs []error
 	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(dir, name)
+		if e.IsDir() && strings.HasPrefix(name, deletingDirPrefix) {
+			fst, err := os.Lstat(full)
+			if err != nil || !fst.IsDir() || fst.Mode()&os.ModeSymlink != 0 || now.Sub(fst.ModTime()) < minAge {
+				continue
+			}
+			if err := os.RemoveAll(full); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			removed++
+			continue
+		}
 		if !e.Type().IsRegular() {
 			continue
 		}
-		full := filepath.Join(dir, e.Name())
 		fst, err := os.Lstat(full)
 		if err != nil || !fst.Mode().IsRegular() || now.Sub(fst.ModTime()) < minAge {
 			continue
@@ -299,6 +312,73 @@ const orphanEphemeralGrace = time.Hour
 //   - the owner node's lease (<pool>/.nodes/<node>.lease), if any, is older
 //     than grace;
 //   - the directory itself is older than grace (not being created now).
+const deletingDirPrefix = ".deleting-"
+
+// renameDirToTombstone moves dir out of its canonical path into a unique
+// tombstone inside <poolRoot>/.staging (or dir's parent on EXDEV) while the
+// caller still holds an exclusive lock on disk.img, so no node can open the
+// canonical path during teardown.
+func renameDirToTombstone(poolRoot, dir, label string) (string, error) {
+	suffix := newFreezeID()
+	name := deletingDirPrefix + label + "-" + suffix
+	if sd := stagingDir(poolRoot); sd != "" {
+		tomb := filepath.Join(sd, name)
+		err := os.Rename(dir, tomb)
+		if err == nil {
+			return tomb, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+			// Fall back to sibling directory on EXDEV or staging permission error.
+			sib := filepath.Join(filepath.Dir(dir), name)
+			if sErr := os.Rename(dir, sib); sErr == nil {
+				return sib, nil
+			}
+		}
+		return "", err
+	}
+	sib := filepath.Join(filepath.Dir(dir), name)
+	if err := os.Rename(dir, sib); err != nil {
+		return "", err
+	}
+	return sib, nil
+}
+
+// removeLockedVolumeDir atomically deletes dir while holding an exclusive OFD
+// lock on its disk.img (when present) across check and rename to a tombstone,
+// then closes the fd before os.RemoveAll so NFS never leaves .nfs* files.
+func removeLockedVolumeDir(poolRoot, dir, label string, checkUnderLock func() error) error {
+	img := filepath.Join(dir, ImageName)
+	f, err := openNoFollowRegular(img, os.O_RDWR)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if f != nil {
+		if lErr := lockFile(f, true); lErr != nil {
+			_ = f.Close()
+			return lErr
+		}
+	}
+	if checkUnderLock != nil {
+		if cErr := checkUnderLock(); cErr != nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			return cErr
+		}
+	}
+	tomb, rErr := renameDirToTombstone(poolRoot, dir, label)
+	if f != nil {
+		_ = f.Close()
+	}
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return nil
+		}
+		return rErr
+	}
+	return os.RemoveAll(tomb)
+}
+
 func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, error) {
 	if grace <= 0 {
 		grace = orphanEphemeralGrace
@@ -318,23 +398,20 @@ func CleanOrphanEphemeral(pool Pool, grace time.Duration, now time.Time) (int, e
 		if err != nil || !dst.IsDir() || now.Sub(dst.ModTime()) < grace {
 			continue
 		}
-		img := filepath.Join(e.Dir, ImageName)
-		if held, _, pErr := probeLock(img); pErr == nil && held {
-			continue
-		} else if pErr != nil && !errors.Is(pErr, os.ErrNotExist) {
-			continue
-		}
-		l, lErr := readLease(filepath.Join(e.Dir, LeaseName))
-		if lErr != nil {
-			continue
-		}
-		if l != nil {
-			if leaseAlive(root, l, now, grace) {
-				continue
+		err = removeLockedVolumeDir(root, e.Dir, "eph-"+e.Name, func() error {
+			l, lErr := readLease(filepath.Join(e.Dir, LeaseName))
+			if lErr != nil {
+				return lErr
 			}
-		}
-		if err := os.RemoveAll(e.Dir); err != nil {
-			errs = append(errs, err)
+			if l != nil && leaseAlive(root, l, now, grace) {
+				return ErrLocked
+			}
+			return nil
+		})
+		if err != nil {
+			if !errors.Is(err, ErrLocked) {
+				errs = append(errs, err)
+			}
 			continue
 		}
 		removed++

@@ -112,8 +112,8 @@ sequenceDiagram
     participant OLD as 旧版 loop-csi-node Pod
     participant NEW as 新版 loop-csi-node Pod
 
-    OLD->>OLD: 1. 收到 SIGTERM，Flush 4 MiB 写合并器脏条带
-    OLD->>KERN: 2. 仅关闭用户态 AF_UNIX socket (不发送 NBD_CMD_DISCONNECT)
+    OLD->>KERN: 1. 收到 SIGTERM，先关闭用户态 AF_UNIX socket 并等待在途 worker 排空 (不发送 NBD_CMD_DISCONNECT)
+    OLD->>OLD: 2. Flush 4 MiB 写合并器全部脏条带并执行 fdatasync(fileFD)
     Note over POD,KERN: 内核标记 socket 为 dead，保持 /dev/nbdN 挂载并暂停在途 I/O (不返回 EIO)
     OLD-->>OLD: 3. 优雅退出，保留节点状态文件与静态卷声明
     NEW->>NEW: 4. 启动 recover()，重新打开 disk.img 并获取 F_OFD_SETLK 锁
@@ -207,3 +207,4 @@ sequenceDiagram
 * **暂存区**：仅镜像级别大临时文件放入 `.staging/`；小元数据临时文件留在目标同级目录，确保单目录原子重命名。
 * **`openat2`**：覆盖存储池与状态目录下所有文件打开；目录创建/重命名/删除仍先逐级 `Lstat` 校验再按路径执行，且存储池根目录按次打开不长期持有 fd，防止共享文件系统重新挂载后旧 fd 失效。
 * **内存索引**：每池每种对象采用单一有序切片 + 无锁 Singleflight 按 TTL 刷新（百万卷单页查询约 `1.26 µs`），无需 64 路分片。
+* **加密、快照元数据与租约参数**：LUKS2 实际采用 `argon2id` 64 MiB 内存配额并配合全局 2 并发信号量（未使用 `mlock`）；文件快照元数据文件名为 `meta.json`；默认节点租约过期阈值 `leaseTTL` 为 `45s`。

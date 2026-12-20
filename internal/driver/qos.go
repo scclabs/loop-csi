@@ -139,17 +139,31 @@ type podCgroupCache struct {
 	dirs map[string]string
 }
 
-func (c *podCgroupCache) find(root, podUID string) (string, error) {
+func (c *podCgroupCache) find(root, podUID string, allowWalk bool) (string, error) {
 	if c == nil {
-		return findPodCgroupDir(root, podUID)
+		return findPodCgroupDir(root, podUID, allowWalk)
 	}
 	c.mu.Lock()
 	dir, ok := c.dirs[podUID]
 	c.mu.Unlock()
-	if ok && isRealDir(dir) {
+	if ok {
+		if isRealDir(dir) {
+			return dir, nil
+		}
+		// Pod cgroup was cached and has disappeared (e.g. pod terminated);
+		// check fast standard paths without walking the whole cgroup tree
+		// unless allowWalk is requested.
+		dir, err := findPodCgroupDir(root, podUID, allowWalk)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err != nil {
+			delete(c.dirs, podUID)
+			return "", err
+		}
+		c.dirs[podUID] = dir
 		return dir, nil
 	}
-	dir, err := findPodCgroupDir(root, podUID)
+	dir, err := findPodCgroupDir(root, podUID, allowWalk)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err != nil {
@@ -163,7 +177,7 @@ func (c *podCgroupCache) find(root, podUID string) (string, error) {
 	return dir, nil
 }
 
-func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
+func (w qosIOMaxWriter) applyWithWalk(podUID, devPath string, limits QoSLimits, allowWalk bool) error {
 	if err := validatePodUID(podUID); err != nil {
 		return err
 	}
@@ -181,7 +195,13 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 		root = DefaultCgroupRoot
 	}
 	root = filepath.Clean(root)
-	podDir, err := w.cache.find(root, podUID)
+	// Verify root cgroup v2 io controller support BEFORE searching pod cgroups
+	// so hosts without the io controller fail gracefully with ErrQoSUnsupported
+	// rather than walking /sys/fs/cgroup and returning os.ErrNotExist.
+	if err := checkCgroupRootIOSupport(root); err != nil {
+		return err
+	}
+	podDir, err := w.cache.find(root, podUID, allowWalk)
 	if err != nil {
 		return err
 	}
@@ -197,8 +217,15 @@ func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
 	return writeIOMaxFile(ioMaxPath, line)
 }
 
+func (w qosIOMaxWriter) apply(podUID, devPath string, limits QoSLimits) error {
+	return w.applyWithWalk(podUID, devPath, limits, true)
+}
+
 func (w qosIOMaxWriter) clear(podUID, devPath string) error {
-	return w.apply(podUID, devPath, QoSLimits{})
+	// On teardown when cache is active, avoid full-tree /sys/fs/cgroup walks
+	// for pods whose cgroup was already torn down by the container runtime.
+	allowWalk := w.cache == nil
+	return w.applyWithWalk(podUID, devPath, QoSLimits{}, allowWalk)
 }
 
 func validatePodUID(podUID string) error {
@@ -271,7 +298,7 @@ func matchesPodCgroupName(dirName, uidDash, uidUnder string) bool {
 // non-standard layouts.
 const maxCgroupWalkDepth = 5
 
-func findPodCgroupDir(root, podUID string) (string, error) {
+func findPodCgroupDir(root, podUID string, allowWalk bool) (string, error) {
 	if err := validatePodUID(podUID); err != nil {
 		return "", err
 	}
@@ -321,6 +348,10 @@ func findPodCgroupDir(root, podUID string) (string, error) {
 				return cand, nil
 			}
 		}
+	}
+
+	if !allowWalk {
+		return "", fmt.Errorf("pod cgroup directory for %q not found under %s: %w", podUID, cleanRoot, os.ErrNotExist)
 	}
 
 	searchRoots := []string{
@@ -408,6 +439,31 @@ func hasCgroupIOController(controllersPath string) (bool, error) {
 		return false, err
 	}
 	return slices.Contains(strings.Fields(string(b)), cgroupIOController), nil
+}
+
+func checkCgroupRootIOSupport(root string) error {
+	st, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: cgroup root %s does not exist", ErrQoSUnsupported, root)
+	}
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("cgroup root %s: %w", root, ErrSymlink)
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("cgroup root %s is not a directory", root)
+	}
+	ctrlPath := filepath.Join(root, cgroupControllersFile)
+	ok, err := hasCgroupIOController(ctrlPath)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: %s does not enable %q", ErrQoSUnsupported, ctrlPath, cgroupIOController)
+	}
+	return nil
 }
 
 func checkCgroupV2IOMax(root, podDir string) (string, error) {

@@ -45,7 +45,7 @@ func TestIsNBDDevicePath(t *testing.T) {
 			t.Errorf("ParseNBDIndex(%q) = (%d, %v), want (%d, true)", tc.p, idx, ok, tc.idx)
 		}
 	}
-	invalid := []string{"", "/dev/nbd", "/dev/nbd0p1", "/dev/nbd-1", "/dev/loop0", "/tmp/nbd0", "/dev/nbd0/foo"}
+	invalid := []string{"", "/dev/nbd", "/dev/nbd00", "/dev/nbd01", "/dev/nbd4294967296", "/dev/nbd0p1", "/dev/nbd-1", "/dev/loop0", "/tmp/nbd0", "/dev/nbd0/foo"}
 	for _, p := range invalid {
 		if IsNBDDevicePath(p) {
 			t.Errorf("IsNBDDevicePath(%q) = true, want false", p)
@@ -75,8 +75,11 @@ type memBlockIO struct {
 	trimCalls      atomic.Int64
 	zeroCalls      atomic.Int64
 	zeroFUACalls   atomic.Int64
+	zeroNoHole     atomic.Int64
 	writeSizeMu    sync.Mutex
 	failNextPwrite atomic.Pointer[error]
+	blockPwrite    chan struct{}
+	pwriteStarted  chan struct{}
 }
 
 func newMemBlockIO(size int) *memBlockIO {
@@ -91,6 +94,15 @@ func (m *memBlockIO) pread(dst []byte, off int64) error {
 }
 
 func (m *memBlockIO) pwrite(src []byte, off int64) error {
+	if m.pwriteStarted != nil {
+		select {
+		case m.pwriteStarted <- struct{}{}:
+		default:
+		}
+	}
+	if m.blockPwrite != nil {
+		<-m.blockPwrite
+	}
 	if ep := m.failNextPwrite.Swap(nil); ep != nil {
 		return *ep
 	}
@@ -117,11 +129,14 @@ func (m *memBlockIO) punchHole(off, length int64) error {
 	return nil
 }
 
-func (m *memBlockIO) writeZeroes(off, length int64, fua bool) error {
+func (m *memBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
 	m.mu.Lock()
 	clear(m.data[off : off+length])
 	m.mu.Unlock()
 	m.zeroCalls.Add(1)
+	if noHole {
+		m.zeroNoHole.Add(1)
+	}
 	if fua {
 		m.zeroFUACalls.Add(1)
 		m.syncCalls.Add(1)
@@ -343,11 +358,11 @@ func TestWriteCoalescerWriteZeroesEvictsAndHonorsFUA(t *testing.T) {
 	if err := c.write(payload, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.writeZeroes(0, 128<<10, true); err != nil {
+	if err := c.writeZeroes(0, 128<<10, true, true); err != nil {
 		t.Fatalf("writeZeroes: %v", err)
 	}
-	if mem.zeroCalls.Load() != 1 || mem.zeroFUACalls.Load() != 1 {
-		t.Fatalf("zeroCalls=%d zeroFUACalls=%d want 1,1", mem.zeroCalls.Load(), mem.zeroFUACalls.Load())
+	if mem.zeroCalls.Load() != 1 || mem.zeroFUACalls.Load() != 1 || mem.zeroNoHole.Load() != 1 {
+		t.Fatalf("zeroCalls=%d zeroFUACalls=%d zeroNoHole=%d want 1,1,1", mem.zeroCalls.Load(), mem.zeroFUACalls.Load(), mem.zeroNoHole.Load())
 	}
 	got := make([]byte, 256<<10)
 	if err := c.read(got, 0); err != nil {
@@ -358,5 +373,97 @@ func TestWriteCoalescerWriteZeroesEvictsAndHonorsFUA(t *testing.T) {
 	}
 	if !bytes.Equal(got[128<<10:], bytes.Repeat([]byte{0xAA}, 128<<10)) {
 		t.Fatal("unzeroed tail corrupted")
+	}
+}
+
+func TestWriteCoalescerPropagatesInFlightFlushErrorToWaiters(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(2 * stripe)
+	mem.blockPwrite = make(chan struct{})
+	mem.pwriteStarted = make(chan struct{}, 1)
+	injected := errors.New("simulated EIO during in-flight flush")
+	mem.failNextPwrite.Store(&injected)
+
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	// Buffer a partial stripe; bgFlushLoop starts flushing after coalesceIdleExpire
+	// and blocks inside pwrite.
+	payload := bytes.Repeat([]byte{0xAB}, 128<<10)
+	if err := c.write(payload, 0, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	select {
+	case <-mem.pwriteStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for background flush to start")
+	}
+
+	// Start a read on the flushing stripe so it waits on flushOp.done.
+	readErrCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		readErrCh <- c.read(buf, 0)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Unblock pwrite so it fails with injected error.
+	close(mem.blockPwrite)
+
+	select {
+	case err := <-readErrCh:
+		if !errors.Is(err, injected) {
+			t.Fatalf("read() error = %v, want %v (must not return stale pre-write data)", err, injected)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read did not unblock after in-flight flush failed")
+	}
+}
+
+func TestWriteCoalescerFlushAllDrainsPreExistingFlushingOnError(t *testing.T) {
+	const stripe = 1 << 20
+	mem := newMemBlockIO(4 * stripe)
+	c := newWriteCoalescer(mem, stripe, 4, newAlignedBufPool())
+	defer func() { _ = c.close() }()
+
+	// Put stripe 0 into c.flushing manually to simulate an in-flight bgFlushLoop write.
+	preOp := &flushOp{done: make(chan struct{})}
+	c.mu.Lock()
+	c.flushing[0] = preOp
+	c.updateActiveLocked()
+	c.mu.Unlock()
+
+	// Buffer stripe 1 and inject a failure for its pwrite.
+	injected := errors.New("stripe 1 EIO")
+	mem.failNextPwrite.Store(&injected)
+	if err := c.write(bytes.Repeat([]byte{0x77}, 128<<10), stripe, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- c.flushAll()
+	}()
+
+	// flushAll must NOT return early while preOp (stripe 0) is still flushing.
+	select {
+	case err := <-doneCh:
+		t.Fatalf("flushAll returned early (%v) while stripe 0 was still flushing", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	c.mu.Lock()
+	delete(c.flushing, 0)
+	close(preOp.done)
+	c.updateActiveLocked()
+	c.mu.Unlock()
+
+	select {
+	case err := <-doneCh:
+		if !errors.Is(err, injected) {
+			t.Fatalf("flushAll error = %v, want %v", err, injected)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flushAll did not return after stripe 0 completed")
 	}
 }

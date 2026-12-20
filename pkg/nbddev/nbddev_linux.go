@@ -26,6 +26,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,7 +50,18 @@ const (
 	nbdCmdTrim        = 4
 	nbdCmdWriteZeroes = 6
 
-	nbdCmdFlagFUA = 1 << 0
+	nbdCmdFlagFUA    = 1 << 0
+	nbdCmdFlagNoHole = 1 << 1
+
+	// Standard NBD wire error codes (NBD protocol specification).
+	nbdErrPerm     uint32 = 1
+	nbdErrIO       uint32 = 5
+	nbdErrNoMem    uint32 = 12
+	nbdErrInval    uint32 = 22
+	nbdErrNoSpc    uint32 = 28
+	nbdErrOverflow uint32 = 75
+	nbdErrNotSup   uint32 = 95
+	nbdErrShutdown uint32 = 108
 
 	nbdFlagHasFlags        = 1 << 0
 	nbdFlagReadOnly        = 1 << 1
@@ -60,15 +72,15 @@ const (
 	nbdFlagCanMultiConn    = 1 << 8
 
 	// NBD ioctls (include/uapi/linux/nbd.h).
-	nbdIoctlSetSock       = 0xab00
-	nbdIoctlSetBlksize    = 0xab01
-	nbdIoctlDoIt          = 0xab03
-	nbdIoctlClearSock     = 0xab04
-	nbdIoctlClearQue      = 0xab05
-	nbdIoctlSetSizeBlocks = 0xab07
-	nbdIoctlDisconnect    = 0xab08
-	nbdIoctlSetTimeout    = 0xab09
-	nbdIoctlSetFlags      = 0xab0a
+	nbdIoctlSetSock       = nbdIoctlNone | 0xab00
+	nbdIoctlSetBlksize    = nbdIoctlNone | 0xab01
+	nbdIoctlDoIt          = nbdIoctlNone | 0xab03
+	nbdIoctlClearSock     = nbdIoctlNone | 0xab04
+	nbdIoctlClearQue      = nbdIoctlNone | 0xab05
+	nbdIoctlSetSizeBlocks = nbdIoctlNone | 0xab07
+	nbdIoctlDisconnect    = nbdIoctlNone | 0xab08
+	nbdIoctlSetTimeout    = nbdIoctlNone | 0xab09
+	nbdIoctlSetFlags      = nbdIoctlNone | 0xab0a
 
 	// NBD generic netlink commands (include/uapi/linux/nbd-netlink.h).
 	nbdNLCmdConnect     = 1
@@ -150,7 +162,8 @@ func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
 // Manager tracks all active in-process NBD device servers in a node plugin.
 type Manager struct {
 	mu       sync.Mutex
-	sessions map[string]*session // devPath (/dev/nbdN) -> session
+	sessions map[string]*session      // devPath (/dev/nbdN) -> session
+	pending  map[string]chan struct{} // in-flight attach/reconnect/detach per devPath
 	pool     *alignedBufPool
 }
 
@@ -158,7 +171,66 @@ type Manager struct {
 func NewManager() *Manager {
 	return &Manager{
 		sessions: make(map[string]*session),
+		pending:  make(map[string]chan struct{}),
 		pool:     newAlignedBufPool(),
+	}
+}
+
+func (m *Manager) tryReserve(devPath string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pending == nil {
+		m.pending = make(map[string]chan struct{})
+	}
+	if _, active := m.sessions[devPath]; active {
+		return false
+	}
+	if _, busy := m.pending[devPath]; busy {
+		return false
+	}
+	m.pending[devPath] = make(chan struct{})
+	return true
+}
+
+func (m *Manager) unreserve(devPath string) {
+	m.mu.Lock()
+	if ch, ok := m.pending[devPath]; ok {
+		delete(m.pending, devPath)
+		close(ch)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) commitReserved(devPath string, s *session) {
+	m.mu.Lock()
+	m.sessions[devPath] = s
+	if ch, ok := m.pending[devPath]; ok {
+		delete(m.pending, devPath)
+		close(ch)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) waitAndClaimDetach(devPath string, match func(*session) bool) (*session, bool) {
+	for {
+		m.mu.Lock()
+		if m.pending == nil {
+			m.pending = make(map[string]chan struct{})
+		}
+		if ch, busy := m.pending[devPath]; busy {
+			m.mu.Unlock()
+			<-ch
+			continue
+		}
+		s := m.sessions[devPath]
+		if s != nil && match != nil && !match(s) {
+			m.mu.Unlock()
+			return nil, false
+		}
+		delete(m.sessions, devPath)
+		m.pending[devPath] = make(chan struct{})
+		m.mu.Unlock()
+		return s, true
 	}
 }
 
@@ -181,11 +253,15 @@ func (f fdBlockIO) punchHole(off, length int64) error {
 	return err
 }
 
-func (f fdBlockIO) writeZeroes(off, length int64, fua bool) error {
+func (f fdBlockIO) writeZeroes(off, length int64, fua, noHole bool) error {
 	if length <= 0 {
 		return nil
 	}
-	err := unix.Fallocate(f.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+	mode := uint32(unix.FALLOC_FL_PUNCH_HOLE | unix.FALLOC_FL_KEEP_SIZE)
+	if noHole {
+		mode = unix.FALLOC_FL_ZERO_RANGE
+	}
+	err := unix.Fallocate(f.fd, mode, off, length)
 	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
 		err = writeZeroesFallback(f.fd, f.pool, off, length)
 	}
@@ -241,13 +317,12 @@ type session struct {
 	coalescer *writeCoalescer
 	pool      *alignedBufPool
 
-	opMu      sync.RWMutex // serializes Resize against detach/close
-	mu        sync.Mutex
-	userFDs   map[int]struct{}
-	kernelFDs []int // ioctl mode only
-	wg        sync.WaitGroup
-	doItDone  chan error
-	closed    bool
+	opMu     sync.RWMutex // serializes Resize against detach/close
+	mu       sync.Mutex
+	userFDs  map[int]struct{}
+	wg       sync.WaitGroup
+	doItDone chan error
+	closed   bool
 }
 
 func normalizeOpts(file *os.File, opts Options) Options {
@@ -277,6 +352,7 @@ func resolveCoalesceStripe(fd int, dio, readOnly bool, reqStripe int64) int64 {
 		return 0
 	}
 	if reqStripe > 0 {
+		reqStripe = min(reqStripe, MaxCoalesceStripeSize)
 		if reqStripe%pageAlign != 0 {
 			reqStripe = (reqStripe + pageAlign - 1) / pageAlign * pageAlign
 		}
@@ -289,7 +365,7 @@ func resolveCoalesceStripe(fd int, dio, readOnly bool, reqStripe int64) int64 {
 	if err := unix.Fstatfs(fd, &stfs); err != nil {
 		return 0
 	}
-	bs := stfs.Bsize
+	bs := int64(stfs.Bsize) //nolint:unconvert // Bsize is int32 on 32-bit Linux architectures
 	if bs >= MinAutoCoalesceBlockSize {
 		return min(bs, MaxCoalesceStripeSize)
 	}
@@ -314,13 +390,19 @@ func (m *Manager) Reconnect(devPath string, file *os.File, opts Options) (*Devic
 	if !ok {
 		return nil, fmt.Errorf("invalid NBD device path %q", devPath)
 	}
-	m.mu.Lock()
-	_, exists := m.sessions[devPath]
-	m.mu.Unlock()
-	if exists {
+	opts = normalizeOpts(file, opts)
+	if !nbdBackendMatches("/sys/block", idx, opts.BackendID) {
+		return nil, fmt.Errorf("NBD device %s backend identifier does not match %q", devPath, opts.BackendID)
+	}
+	if !m.tryReserve(devPath) {
 		return nil, fmt.Errorf("NBD device %s is already attached", devPath)
 	}
-	return m.attach(file, idx, true, opts)
+	dev, err := m.attach(file, idx, true, opts)
+	if err != nil {
+		m.unreserve(devPath)
+		return nil, err
+	}
+	return dev, nil
 }
 
 func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Options) (*Device, error) {
@@ -330,8 +412,8 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
 		return nil, fmt.Errorf("fstat %s: %w", file.Name(), err)
 	}
-	if st.Size <= 0 {
-		return nil, fmt.Errorf("backing file %s is empty", file.Name())
+	if st.Size < int64(opts.BlockSize) {
+		return nil, fmt.Errorf("backing file %s size %d is smaller than block size %d", file.Name(), st.Size, opts.BlockSize)
 	}
 
 	dupFD, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
@@ -371,6 +453,7 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 
 	// Prefer Generic Netlink (supports dynamic device indices > nbds_max,
 	// dead-connection pause across plugin restarts, and online resize).
+	reserved := reconnect
 	if fam, nlErr := resolveNBDFamily(); nlErr == nil {
 		s.netlink = true
 		s.nlFamily = fam
@@ -387,18 +470,25 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 			cleanupSession()
 			return nil, err
 		}
+		reserved = true
 	}
 
 	tuneNBDQueue(s.index)
 
-	m.mu.Lock()
-	if prev := m.sessions[s.devPath]; prev != nil {
+	if reserved {
+		m.commitReserved(s.devPath, s)
+	} else {
+		m.mu.Lock()
+		_, exists := m.sessions[s.devPath]
+		_, busy := m.pending[s.devPath]
+		if exists || busy {
+			m.mu.Unlock()
+			_ = s.detach(false)
+			return nil, fmt.Errorf("NBD device %s is already attached", s.devPath)
+		}
+		m.sessions[s.devPath] = s
 		m.mu.Unlock()
-		_ = s.detach(false)
-		return nil, fmt.Errorf("NBD device %s is already attached", s.devPath)
 	}
-	m.sessions[s.devPath] = s
-	m.mu.Unlock()
 
 	return &Device{
 		Path:        s.devPath,
@@ -490,7 +580,7 @@ func (m *Manager) attachNetlink(s *session, size uint64, reqIndex int, reconnect
 	}
 	assigned := reqIndex
 	if attrs := parseNLAttrs(resp); len(attrs[nbdAttrIndex]) >= 4 {
-		assigned = int(binary.LittleEndian.Uint32(attrs[nbdAttrIndex][:4]))
+		assigned = int(binary.NativeEndian.Uint32(attrs[nbdAttrIndex][:4]))
 	}
 	if assigned < 0 {
 		s.stopUserSockets()
@@ -510,19 +600,22 @@ func (m *Manager) attachIoctl(s *session, size uint64) error {
 	var lastErr error
 	for _, idx := range idxs {
 		devPath := fmt.Sprintf("/dev/nbd%d", idx)
-		m.mu.Lock()
-		_, inUse := m.sessions[devPath]
-		m.mu.Unlock()
-		if inUse || isNBDInUseSysfs(idx) {
+		if !m.tryReserve(devPath) {
+			continue
+		}
+		if isNBDInUseSysfs(idx) {
+			m.unreserve(devPath)
 			continue
 		}
 		devFD, oErr := openNBDDevice(devPath)
 		if oErr != nil {
+			m.unreserve(devPath)
 			lastErr = oErr
 			continue
 		}
 		if err := configureIoctlDevice(devFD, s, idx, devPath, size); err != nil {
 			_ = unix.Close(devFD)
+			m.unreserve(devPath)
 			lastErr = err
 			continue
 		}
@@ -538,7 +631,59 @@ func (m *Manager) attachIoctl(s *session, size uint64) error {
 }
 
 func configureIoctlDevice(devFD int, s *session, idx int, devPath string, size uint64) error {
+	kernelFDs, userFDs, err := makeSocketPairs(s.conns)
+	if err != nil {
+		return err
+	}
+	setupDone := make(chan error, 1)
+	s.doItDone = make(chan error, 1)
+	go runIoctlDeviceLoop(devFD, s, devPath, size, kernelFDs, userFDs, setupDone)
+	if err := <-setupDone; err != nil {
+		s.doItDone = nil
+		return err
+	}
+	return waitIoctlDeviceActive(devFD, s, idx, devPath)
+}
+
+func runIoctlDeviceLoop(devFD int, s *session, devPath string, size uint64, kernelFDs, userFDs []int, setupDone chan<- error) {
+	// Pin to one OS thread across all NBD_SET_SOCK ioctls and NBD_DO_IT:
+	// Linux's nbd_add_socket records nbd->task_setup = current and rejects
+	// subsequent setup calls from a different thread with EBUSY.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	added := 0
+	for i, kfd := range kernelFDs {
+		if err := unix.IoctlSetInt(devFD, nbdIoctlSetSock, kfd); err != nil {
+			// Only clear sockets if this thread actually acquired task_setup;
+			// calling NBD_CLEAR_SOCK on a foreign busy device would disconnect it.
+			if added > 0 {
+				_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+			}
+			closeFDs(kernelFDs)
+			closeFDs(userFDs)
+			setupDone <- fmt.Errorf("NBD_SET_SOCK[%d] %s: %w", i, devPath, err)
+			return
+		}
+		added++
+	}
+	// Kernel holds its own references to kernelFDs via sockfd_lookup.
+	closeFDs(kernelFDs)
+
 	blocks := int(size / uint64(s.blockSize))
+	if err := setIoctlDeviceParams(devFD, s, devPath, blocks); err != nil {
+		_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
+		closeFDs(userFDs)
+		setupDone <- err
+		return
+	}
+
+	s.startServers(userFDs)
+	setupDone <- nil
+	s.doItDone <- unix.IoctlSetInt(devFD, nbdIoctlDoIt, 0)
+}
+
+func setIoctlDeviceParams(devFD int, s *session, devPath string, blocks int) error {
 	if err := unix.IoctlSetInt(devFD, nbdIoctlSetBlksize, int(s.blockSize)); err != nil {
 		return fmt.Errorf("NBD_SET_BLKSIZE %s: %w", devPath, err)
 	}
@@ -549,27 +694,10 @@ func configureIoctlDevice(devFD int, s *session, idx int, devPath string, size u
 		return fmt.Errorf("NBD_SET_FLAGS %s: %w", devPath, err)
 	}
 	_ = unix.IoctlSetInt(devFD, nbdIoctlSetTimeout, DefaultRequestTimeoutSeconds)
+	return nil
+}
 
-	kernelFDs, userFDs, err := makeSocketPairs(s.conns)
-	if err != nil {
-		return err
-	}
-	for i, kfd := range kernelFDs {
-		if err := unix.IoctlSetInt(devFD, nbdIoctlSetSock, kfd); err != nil {
-			_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
-			closeFDs(kernelFDs)
-			closeFDs(userFDs)
-			return fmt.Errorf("NBD_SET_SOCK[%d] %s: %w", i, devPath, err)
-		}
-	}
-
-	s.kernelFDs = kernelFDs
-	s.startServers(userFDs)
-	s.doItDone = make(chan error, 1)
-	go func() {
-		s.doItDone <- unix.IoctlSetInt(devFD, nbdIoctlDoIt, 0)
-	}()
-
+func waitIoctlDeviceActive(devFD int, s *session, idx int, devPath string) error {
 	// Wait briefly for kernel to mark device active (pid file appears) or fail.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -577,8 +705,6 @@ func configureIoctlDevice(devFD int, s *session, idx int, devPath string, size u
 		case dErr := <-s.doItDone:
 			_ = unix.IoctlSetInt(devFD, nbdIoctlClearSock, 0)
 			s.stopUserSockets()
-			closeFDs(kernelFDs)
-			s.kernelFDs = nil
 			s.doItDone = nil
 			s.wg.Wait()
 			if dErr == nil {
@@ -598,17 +724,17 @@ func configureIoctlDevice(devFD int, s *session, idx int, devPath string, size u
 // Resize updates the exposed block device capacity online after the backing
 // file has been grown.
 func (m *Manager) Resize(devPath string, newSize int64) error {
-	if newSize <= 0 {
-		return fmt.Errorf("invalid NBD size %d", newSize)
-	}
 	m.mu.Lock()
 	s := m.sessions[devPath]
 	m.mu.Unlock()
 	if s == nil {
 		return fmt.Errorf("NBD device %s is not managed by this node", devPath)
 	}
-	s.opMu.RLock()
-	defer s.opMu.RUnlock()
+	if newSize < int64(s.blockSize) {
+		return fmt.Errorf("invalid NBD size %d (must be >= block size %d)", newSize, s.blockSize)
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.closed {
 		return fmt.Errorf("NBD device %s is detached", devPath)
 	}
@@ -655,10 +781,8 @@ func (m *Manager) Detach(devPath string) error {
 	if !ok {
 		return fmt.Errorf("invalid NBD device path %q", devPath)
 	}
-	m.mu.Lock()
-	s := m.sessions[devPath]
-	delete(m.sessions, devPath)
-	m.mu.Unlock()
+	s, _ := m.waitAndClaimDetach(devPath, nil)
+	defer m.unreserve(devPath)
 
 	if s == nil {
 		// Device may belong to a crashed process before reconnect: disconnect
@@ -666,8 +790,7 @@ func (m *Manager) Detach(devPath string) error {
 		if fam, err := resolveNBDFamily(); err == nil {
 			var ab nlBuf
 			ab.putU32(nbdAttrIndex, uint32(idx))
-			_ = nlCallIgnoreMissing(fam, nbdNLCmdDisconnect, ab.b)
-			return nil
+			return nlCallIgnoreMissing(fam, nbdNLCmdDisconnect, ab.b)
 		}
 		if devFD, err := openNBDDevice(devPath); err == nil {
 			_ = unix.IoctlSetInt(devFD, nbdIoctlDisconnect, 0)
@@ -692,24 +815,24 @@ func (m *Manager) DetachMatching(devPath, imagePath, backendID string) error {
 	var imgSt unix.Stat_t
 	hasStat := imagePath != "" && unix.Lstat(imagePath, &imgSt) == nil
 
-	m.mu.Lock()
-	s := m.sessions[devPath]
+	s, claimed := m.waitAndClaimDetach(devPath, func(cur *session) bool {
+		return (hasStat && cur.backingDev == imgSt.Dev && cur.backingIno == imgSt.Ino) ||
+			(backendID != "" && cur.backendID == backendID)
+	})
+	if !claimed {
+		return nil
+	}
+	defer m.unreserve(devPath)
 	if s != nil {
-		matched := (hasStat && s.backingDev == imgSt.Dev && s.backingIno == imgSt.Ino) ||
-			(backendID != "" && s.backendID == backendID)
-		if !matched {
-			m.mu.Unlock()
-			return nil
-		}
-		delete(m.sessions, devPath)
-		m.mu.Unlock()
 		return s.detach(true)
 	}
-	m.mu.Unlock()
 
-	// Not managed by this process: only disconnect a paused kernel netlink
-	// device if the kernel confirms its NBD_ATTR_BACKEND_IDENTIFIER matches.
-	if backendID == "" {
+	// Not managed by this process: require sysfs /sys/block/nbdN/backend to
+	// match backendID before issuing NBD_CMD_DISCONNECT. Linux's
+	// nbd_genl_reconfigure skips NBD_ATTR_BACKEND_IDENTIFIER checks whenever
+	// nbd->backend == NULL, so netlink probing alone cannot distinguish an
+	// unrelated host NBD device without a backend ID.
+	if !nbdBackendMatches("/sys/block", idx, backendID) {
 		return nil
 	}
 	fam, err := resolveNBDFamily()
@@ -725,6 +848,18 @@ func (m *Manager) DetachMatching(devPath, imagePath, backendID string) error {
 	var disc nlBuf
 	disc.putU32(nbdAttrIndex, uint32(idx))
 	return nlCallIgnoreMissing(fam, nbdNLCmdDisconnect, disc.b)
+}
+
+func nbdBackendMatches(sysBlockDir string, idx int, backendID string) bool {
+	if idx < 0 || backendID == "" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(sysBlockDir, fmt.Sprintf("nbd%d", idx), "backend"))
+	if err != nil {
+		return false
+	}
+	got := strings.TrimSpace(string(b))
+	return got != "" && got == backendID
 }
 
 // Close stops all in-process NBD servers during node plugin shutdown. Netlink
@@ -856,8 +991,6 @@ func (s *session) detach(disconnect bool) error {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	closeFDs(s.kernelFDs)
-	s.kernelFDs = nil
 	s.wg.Wait()
 
 	var flushErr error
@@ -952,10 +1085,11 @@ func (s *session) execReq(rawIO fdBlockIO, r nbdReq) (rbp *[]byte, rdata []byte,
 		if !validNBDRange(r.from, r.length) {
 			return nil, nil, unix.EINVAL
 		}
+		noHole := r.flags&nbdCmdFlagNoHole != 0
 		if s.coalescer != nil {
-			return nil, nil, s.coalescer.writeZeroes(int64(r.from), int64(r.length), fua)
+			return nil, nil, s.coalescer.writeZeroes(int64(r.from), int64(r.length), fua, noHole)
 		}
-		return nil, nil, rawIO.writeZeroes(int64(r.from), int64(r.length), fua)
+		return nil, nil, rawIO.writeZeroes(int64(r.from), int64(r.length), fua, noHole)
 	default:
 		return nil, nil, unix.EINVAL
 	}
@@ -1142,6 +1276,9 @@ func writevFull(fd int, hdr, payload []byte) error {
 		if err != nil {
 			return err
 		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 		if len(hdr) > 0 {
 			if n >= len(hdr) {
 				n -= len(hdr)
@@ -1166,6 +1303,9 @@ func writeFull(fd int, b []byte) error {
 		}
 		if err != nil {
 			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
 		}
 		b = b[n:]
 	}
@@ -1217,6 +1357,9 @@ func pwriteFull(fd int, b []byte, off int64) error {
 		if err != nil {
 			return err
 		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 		b = b[n:]
 		off += int64(n)
 	}
@@ -1227,10 +1370,28 @@ func errnoToNBD(err error) uint32 {
 	if err == nil {
 		return 0
 	}
-	if e, ok := errors.AsType[syscall.Errno](err); ok {
-		return uint32(e)
+	e, ok := errors.AsType[syscall.Errno](err)
+	if !ok {
+		return nbdErrIO
 	}
-	return uint32(unix.EIO)
+	switch e {
+	case unix.EPERM, unix.EROFS, unix.EACCES:
+		return nbdErrPerm
+	case unix.ENOMEM:
+		return nbdErrNoMem
+	case unix.EINVAL:
+		return nbdErrInval
+	case unix.ENOSPC, unix.EDQUOT:
+		return nbdErrNoSpc
+	case unix.EOVERFLOW:
+		return nbdErrOverflow
+	case unix.EOPNOTSUPP, unix.ENOSYS:
+		return nbdErrNotSup
+	case unix.ESHUTDOWN:
+		return nbdErrShutdown
+	default:
+		return nbdErrIO
+	}
 }
 
 type nlBuf struct {
@@ -1247,21 +1408,21 @@ func (n *nlBuf) putAttr(typ uint16, payload []byte) {
 	start := len(n.b)
 	n.b = append(n.b, 0, 0, 0, 0)
 	n.b = append(n.b, payload...)
-	binary.LittleEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
-	binary.LittleEndian.PutUint16(n.b[start+2:start+4], typ)
+	binary.NativeEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
+	binary.NativeEndian.PutUint16(n.b[start+2:start+4], typ)
 	n.pad4()
 }
 
 //nolint:unparam // distinct netlink attribute constants (NBD_ATTR_INDEX, NBD_SOCK_FD) share value 1
 func (n *nlBuf) putU32(typ uint16, v uint32) {
 	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], v)
+	binary.NativeEndian.PutUint32(b[:], v)
 	n.putAttr(typ, b[:])
 }
 
 func (n *nlBuf) putU64(typ uint16, v uint64) {
 	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], v)
+	binary.NativeEndian.PutUint64(b[:], v)
 	n.putAttr(typ, b[:])
 }
 
@@ -1272,12 +1433,12 @@ func (n *nlBuf) putString(typ uint16, s string) {
 func (n *nlBuf) beginNested(typ uint16) int {
 	start := len(n.b)
 	n.b = append(n.b, 0, 0, 0, 0)
-	binary.LittleEndian.PutUint16(n.b[start+2:start+4], typ|nlaFNested)
+	binary.NativeEndian.PutUint16(n.b[start+2:start+4], typ|nlaFNested)
 	return start
 }
 
 func (n *nlBuf) endNested(start int) {
-	binary.LittleEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
+	binary.NativeEndian.PutUint16(n.b[start:start+2], uint16(len(n.b)-start))
 	n.pad4()
 }
 
@@ -1292,10 +1453,10 @@ func nlCall(family uint16, cmd uint8, attrs []byte) ([]byte, error) {
 	}
 	totalLen := uint32(unix.NLMSG_HDRLEN + 4 + len(attrs))
 	msg := make([]byte, totalLen)
-	binary.LittleEndian.PutUint32(msg[0:4], totalLen)
-	binary.LittleEndian.PutUint16(msg[4:6], family)
-	binary.LittleEndian.PutUint16(msg[6:8], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
-	binary.LittleEndian.PutUint32(msg[8:12], 1)
+	binary.NativeEndian.PutUint32(msg[0:4], totalLen)
+	binary.NativeEndian.PutUint16(msg[4:6], family)
+	binary.NativeEndian.PutUint16(msg[6:8], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
+	binary.NativeEndian.PutUint32(msg[8:12], 1)
 	msg[16] = cmd
 	msg[17] = 1
 	copy(msg[20:], attrs)
@@ -1315,8 +1476,8 @@ func nlCall(family uint16, cmd uint8, attrs []byte) ([]byte, error) {
 		}
 		p := buf[:n]
 		for len(p) >= unix.NLMSG_HDRLEN {
-			mlen := int(binary.LittleEndian.Uint32(p[0:4]))
-			mtype := binary.LittleEndian.Uint16(p[4:6])
+			mlen := int(binary.NativeEndian.Uint32(p[0:4]))
+			mtype := binary.NativeEndian.Uint16(p[4:6])
 			if mlen < unix.NLMSG_HDRLEN || mlen > len(p) {
 				break
 			}
@@ -1324,7 +1485,7 @@ func nlCall(family uint16, cmd uint8, attrs []byte) ([]byte, error) {
 				if mlen < unix.NLMSG_HDRLEN+4 {
 					return nil, errors.New("short NLMSG_ERROR")
 				}
-				code := int32(binary.LittleEndian.Uint32(p[unix.NLMSG_HDRLEN : unix.NLMSG_HDRLEN+4]))
+				code := int32(binary.NativeEndian.Uint32(p[unix.NLMSG_HDRLEN : unix.NLMSG_HDRLEN+4]))
 				if code != 0 {
 					return nil, syscall.Errno(-code)
 				}
@@ -1353,8 +1514,8 @@ func nlCallIgnoreMissing(family uint16, cmd uint8, attrs []byte) error {
 func parseNLAttrs(b []byte) map[uint16][]byte {
 	out := make(map[uint16][]byte)
 	for len(b) >= 4 {
-		alen := int(binary.LittleEndian.Uint16(b[0:2]))
-		atyp := binary.LittleEndian.Uint16(b[2:4]) &^ nlaFNested
+		alen := int(binary.NativeEndian.Uint16(b[0:2]))
+		atyp := binary.NativeEndian.Uint16(b[2:4]) &^ nlaFNested
 		if alen < 4 || alen > len(b) {
 			break
 		}
@@ -1380,5 +1541,5 @@ func resolveNBDFamily() (uint16, error) {
 	if !ok || len(idB) < 2 {
 		return 0, ErrNBDUnavailable
 	}
-	return binary.LittleEndian.Uint16(idB[:2]), nil
+	return binary.NativeEndian.Uint16(idB[:2]), nil
 }

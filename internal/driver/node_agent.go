@@ -178,6 +178,15 @@ func (n *NodeServer) rebuildAgentPools(pools map[string]*agentPool) {
 	n.mu.RUnlock()
 }
 
+func (n *NodeServer) poolByRoot(root string) (Pool, bool) {
+	for _, p := range n.Pools {
+		if p.Path == root {
+			return p, true
+		}
+	}
+	return Pool{}, false
+}
+
 // renewNodeLeases writes the node lease of every pool with active volumes
 // and drops the lease of pools that no longer have any.
 func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now time.Time) {
@@ -193,6 +202,13 @@ func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now t
 			}
 			delete(pools, root)
 			continue
+		}
+		if pool, ok := n.poolByRoot(root); ok {
+			if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
+				n.Metrics.IncLeaseRenewalFailure()
+				n.Log.Error(err, "Pool is not on a shared filesystem; skipping node lease renewal", "pool", root)
+				continue
+			}
 		}
 		var err error
 		if !p.leased {
@@ -236,7 +252,13 @@ func (n *NodeServer) markRenewed(root string, now time.Time) {
 // scanInbox reads the pool's inbox when its directory changed (or at least
 // every inboxFullScanInterval) and wakes the volumes requests are for.
 func (n *NodeServer) scanInbox(p *agentPool) {
+	if !validNodeName(n.NodeID) {
+		return
+	}
 	dir := nodeInboxDir(p.root, n.NodeID)
+	if ensurePoolPathSafe(p.root, dir) != nil {
+		return
+	}
 	st, err := os.Lstat(dir)
 	if err != nil || !st.IsDir() {
 		return

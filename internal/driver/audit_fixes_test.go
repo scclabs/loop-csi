@@ -644,7 +644,7 @@ func TestAuditReadOnlyLUKSPassesReadOnlyFlag(t *testing.T) {
 		StateDir:           filepath.Join(t.TempDir(), "state"),
 		Host:               fh,
 		Crypt:              fc,
-		Runner:             &fakeRunner{t: t},
+		Runner:             newFeatureRunner(t),
 		LeaseInterval:      time.Hour,
 		LeaseTTL:           DefaultLeaseTTL,
 		FreezePollInterval: time.Hour,

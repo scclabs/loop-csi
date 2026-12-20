@@ -265,7 +265,12 @@ func bindMountReadOnly(source, target string, noDev bool) error {
 		_ = unix.Unmount(target, unix.UMOUNT_NOFOLLOW)
 		return fmt.Errorf("remount %s read-only: %w", target, err)
 	}
-	_ = unix.Mount("", target, "", unix.MS_PRIVATE, "")
+	// Do not switch directory targets (noDev==true, e.g. ModeRaw stageDir) to
+	// MS_PRIVATE after attaching: severing peer propagation on target would
+	// prevent subsequent submounts (target/disk.img) from propagating to host.
+	if !noDev {
+		_ = unix.Mount("", target, "", unix.MS_PRIVATE, "")
+	}
 	return nil
 }
 

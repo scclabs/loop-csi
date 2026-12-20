@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -46,12 +47,29 @@ func openMountRoot(mountpoint string) (*os.File, bool, error) {
 		return nil, false, fmt.Errorf("open %s: %w", mountpoint, err)
 	}
 	var sx unix.Statx_t
-	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &sx); err == nil {
-		if sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 && sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
-			return f, false, nil
-		}
+	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &sx); err == nil &&
+		sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 {
+		return f, sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0, nil
 	}
-	return f, true, nil
+	// Fail closed when statx is unavailable or does not report
+	// STATX_ATTR_MOUNT_ROOT: verify mountpoint is on a different device than
+	// its parent so FIFREEZE can never freeze the host root/kubelet filesystem.
+	return f, isMountRootByDev(f, mountpoint), nil
+}
+
+func isMountRootByDev(f *os.File, mountpoint string) bool {
+	clean := filepath.Clean(mountpoint)
+	if clean == "/" || clean == "." {
+		return false
+	}
+	var dirSt, parentSt unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &dirSt); err != nil {
+		return false
+	}
+	if err := unix.Lstat(filepath.Dir(clean), &parentSt); err != nil {
+		return false
+	}
+	return dirSt.Dev != parentSt.Dev
 }
 
 // Thaw unfreezes the filesystem mounted at mountpoint. A filesystem that is

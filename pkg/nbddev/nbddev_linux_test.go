@@ -148,3 +148,68 @@ func TestSessionDetachFlushesInFlightCoalescedWrites(t *testing.T) {
 		t.Fatal("acknowledged buffered write was lost during detach")
 	}
 }
+
+func TestNBDBackendMatchesSysfs(t *testing.T) {
+	sysBlock := t.TempDir()
+	nbd0 := filepath.Join(sysBlock, "nbd0")
+	nbd1 := filepath.Join(sysBlock, "nbd1")
+	nbd2 := filepath.Join(sysBlock, "nbd2")
+	for _, d := range []string{nbd0, nbd1, nbd2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(nbd0, "backend"), []byte("pool/vol-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// nbd1 has an empty backend file (nbd->backend == NULL).
+	if err := os.WriteFile(filepath.Join(nbd1, "backend"), []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// nbd2 has no backend file at all (ioctl / unrelated client).
+
+	if !nbdBackendMatches(sysBlock, 0, "pool/vol-a") {
+		t.Fatal("expected exact match on nbd0")
+	}
+	if nbdBackendMatches(sysBlock, 0, "pool/vol-b") {
+		t.Fatal("unexpected match for wrong backend ID")
+	}
+	if nbdBackendMatches(sysBlock, 1, "pool/vol-a") {
+		t.Fatal("empty sysfs backend must never match")
+	}
+	if nbdBackendMatches(sysBlock, 2, "pool/vol-a") {
+		t.Fatal("missing sysfs backend must never match")
+	}
+	if nbdBackendMatches(sysBlock, 0, "") {
+		t.Fatal("empty requested backendID must never match")
+	}
+}
+
+func TestErrnoToNBDWireCodes(t *testing.T) {
+	cases := []struct {
+		err  error
+		want uint32
+	}{
+		{nil, 0},
+		{unix.EROFS, nbdErrPerm},
+		{unix.EPERM, nbdErrPerm},
+		{unix.ENOMEM, nbdErrNoMem},
+		{unix.EINVAL, nbdErrInval},
+		{unix.ENOSPC, nbdErrNoSpc},
+		{unix.EOVERFLOW, nbdErrOverflow},
+		{unix.EOPNOTSUPP, nbdErrNotSup},
+		{unix.ESHUTDOWN, nbdErrShutdown},
+		{unix.ESTALE, nbdErrIO},
+	}
+	for _, tc := range cases {
+		if got := errnoToNBD(tc.err); got != tc.want {
+			t.Errorf("errnoToNBD(%v) = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestResolveCoalesceStripeOverflow(t *testing.T) {
+	if got := resolveCoalesceStripe(-1, true, false, math.MaxInt64); got != MaxCoalesceStripeSize {
+		t.Fatalf("resolveCoalesceStripe(MaxInt64) = %d, want %d", got, MaxCoalesceStripeSize)
+	}
+}

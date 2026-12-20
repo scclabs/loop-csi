@@ -104,10 +104,20 @@ func ServeWithOptions(ctx context.Context, endpoint string, identity csi.Identit
 	if path == "" {
 		path = u.Host
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if path == "" {
+		return fmt.Errorf("endpoint %q must specify a socket path", endpoint)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if st, err := os.Lstat(path); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("endpoint path %q exists and is not a unix socket", path)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	lis, err := net.Listen("unix", path)

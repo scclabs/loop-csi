@@ -79,7 +79,7 @@ func agentScaleNode(tb testing.TB, n int) (*NodeServer, map[string]*agentPool, s
 	tb.Helper()
 	root := tb.TempDir()
 	pools, _ := NewPools([]Pool{{Name: scalePoolName, Path: root}})
-	ns := &NodeServer{NodeID: "node-scale", bootID: "boot", Pools: pools, Log: logr.Discard(), vols: map[VolumeID]*nodeVolume{}}
+	ns := &NodeServer{NodeID: "node-scale", bootID: "boot", Pools: pools, AllowUnsharedPools: true, Log: logr.Discard(), vols: map[VolumeID]*nodeVolume{}}
 	for i := range n {
 		name := fmt.Sprintf("pvc-%06d", i)
 		img := filepath.Join(volumeDir(Pool{Name: scalePoolName, Path: root}, name), ImageName)

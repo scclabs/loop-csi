@@ -32,7 +32,7 @@ import (
 //	<pool>/snapshots/<h0>/<h1>/<name>/{disk.img,meta.json}
 //	<pool>/ephemeral/<h0>/<h1>/<name>/disk.img
 //	<pool>/.staging/              temporary images (create/copy), 0700
-//	<pool>/.templates/<key>/      pre-formatted image templates
+//	<pool>/.templates/<key>       pre-formatted image templates
 //	<pool>/.nodes/<node>.lease    node liveness lease
 //	<pool>/.nodes/<node>/inbox/   controller -> node requests
 //	<pool>/.gc.lock               OFD lock electing the GC leader

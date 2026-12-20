@@ -53,6 +53,7 @@ type indexRefresh struct {
 type poolNames struct {
 	names  []string // sorted, unique
 	loaded time.Time
+	gen    uint64
 	// sources caches the source volume of file snapshots for the current TTL
 	// window (cleared on refresh so HA name reuse never poisons the cache).
 	sources map[string]string
@@ -118,7 +119,11 @@ func (ix *nameIndex) ensureFresh(p Pool, now time.Time) error {
 			names = slices.Insert(names, i, name)
 		}
 	}
-	next := &poolNames{names: names, loaded: now, sources: make(map[string]string)}
+	var nextGen uint64 = 1
+	if prev := ix.pools[p.Name]; prev != nil {
+		nextGen = prev.gen + 1
+	}
+	next := &poolNames{names: names, loaded: now, gen: nextGen, sources: make(map[string]string)}
 	ix.pools[p.Name] = next
 	call.pn = next
 	close(call.done)
@@ -141,6 +146,8 @@ func (ix *nameIndex) add(pool, name string) {
 	if i, found := slices.BinarySearch(pn.names, name); !found {
 		pn.names = slices.Insert(pn.names, i, name)
 	}
+	delete(pn.sources, name)
+	pn.gen++
 }
 
 // remove forgets name after this replica deleted it.
@@ -159,12 +166,31 @@ func (ix *nameIndex) remove(pool, name string) {
 		pn.names = slices.Delete(pn.names, i, i+1)
 	}
 	delete(pn.sources, name)
+	pn.gen++
+}
+
+// removeIfGen removes name only if the pool's generation still matches gen,
+// preventing a concurrent List* scan from evicting an object that Create* just
+// committed and added.
+func (ix *nameIndex) removeIfGen(pool, name string, gen uint64) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	pn := ix.pools[pool]
+	if pn == nil || pn.gen != gen {
+		return
+	}
+	if i, found := slices.BinarySearch(pn.names, name); found {
+		pn.names = slices.Delete(pn.names, i, i+1)
+		delete(pn.sources, name)
+		pn.gen++
+	}
 }
 
 // pageRef is one object selected for a page.
 type pageRef struct {
 	Pool Pool
 	Name string
+	Gen  uint64
 }
 
 // idPrefix is the common prefix of all IDs of objects of a pool; snapshot
@@ -201,13 +227,14 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 				start++
 			}
 		}
+		gen := pn.gen
 		if keep == nil {
 			for _, name := range pn.names[start:] {
 				if limit > 0 && len(out) == limit {
 					ix.mu.Unlock()
 					return out, true, nil
 				}
-				out = append(out, pageRef{Pool: p, Name: name})
+				out = append(out, pageRef{Pool: p, Name: name, Gen: gen})
 			}
 			ix.mu.Unlock()
 			continue
@@ -222,7 +249,7 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 			if limit > 0 && len(out) == limit {
 				return out, true, nil
 			}
-			out = append(out, pageRef{Pool: p, Name: name})
+			out = append(out, pageRef{Pool: p, Name: name, Gen: gen})
 		}
 	}
 	return out, false, nil
@@ -233,7 +260,9 @@ func (ix *nameIndex) page(pools []Pool, prefix idPrefixFunc, token string, limit
 func (ix *nameIndex) source(pool, name string, load func() (string, bool)) (string, bool) {
 	ix.mu.Lock()
 	pn := ix.pools[pool]
+	var gen uint64
 	if pn != nil {
+		gen = pn.gen
 		if s, ok := pn.sources[name]; ok {
 			ix.mu.Unlock()
 			return s, true
@@ -242,9 +271,9 @@ func (ix *nameIndex) source(pool, name string, load func() (string, bool)) (stri
 	ix.mu.Unlock()
 
 	s, ok := load()
-	if ok {
+	if ok && pn != nil {
 		ix.mu.Lock()
-		if cur := ix.pools[pool]; cur != nil {
+		if cur := ix.pools[pool]; cur == pn && cur.gen == gen {
 			cur.sources[name] = s
 		}
 		ix.mu.Unlock()

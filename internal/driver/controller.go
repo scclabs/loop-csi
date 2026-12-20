@@ -52,6 +52,7 @@ const (
 	errFmtVolumeNotFound       = "volume %s does not exist"
 	errMsgNegativeMaxEntries   = "max_entries must not be negative"
 	errMsgCapabilitiesRequired = "volume_capabilities is required"
+	createLockName             = ".create.lock"
 )
 
 var topologySegmentTrue = strconv.FormatBool(true)
@@ -281,8 +282,14 @@ func (c *ControllerServer) GetCapacity(_ context.Context, req *csi.GetCapacityRe
 		if rawParams[ParamFsType] == "" && rawParams[csiParamFsType] == "" {
 			expectedFS = ""
 		}
-		if _, err := validateControllerCapabilities(req.GetVolumeCapabilities(), expectedFS, params.VolumeMode); err != nil {
+		capRes, err := validateControllerCapabilities(req.GetVolumeCapabilities(), expectedFS, params.VolumeMode)
+		if err != nil {
 			return nil, err
+		}
+		if capRes.hasBlock && params.VolumeMode != VolModeBlock && !params.AllowBlockMode {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"block volume capability requires StorageClass parameter %s=%s or %s=true",
+				ParamVolumeMode, VolModeBlock, ParamAllowBlockMode)
 		}
 	}
 
@@ -381,6 +388,9 @@ func parseContentSource(src *csi.VolumeContentSource) (parsedContentSource, erro
 	if src == nil {
 		return out, nil
 	}
+	if src.GetSnapshot() == nil && src.GetVolume() == nil {
+		return out, status.Error(codes.InvalidArgument, "volume_content_source must specify snapshot or volume")
+	}
 	if s := src.GetSnapshot(); s != nil {
 		if s.GetSnapshotId() == "" {
 			return out, status.Error(codes.InvalidArgument, "volume_content_source snapshot_id is required")
@@ -436,13 +446,60 @@ func (c *ControllerServer) checkOtherPoolsForVolume(targetPool, volName string) 
 	return nil
 }
 
+func isShardedVolumeDir(pool Pool, dir string) bool {
+	return filepath.Dir(dir) != filepath.Clean(pool.Path)
+}
+
+func isShardedSnapshotDir(pool Pool, dir string) bool {
+	return filepath.Dir(dir) != filepath.Join(filepath.Clean(pool.Path), LegacySnapshotsDir)
+}
+
+func tryAcquireCreateLock(dir string) (*os.File, error) {
+	p := filepath.Join(dir, createLockName)
+	f, err := openPoolLockFile(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockFile(f, true); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func probeCreateLock(dir string) (bool, error) {
+	held, _, err := probeLock(filepath.Join(dir, createLockName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return held, err
+}
+
+func validateCapabilitiesMountFlagsForFS(caps []*csi.VolumeCapability, fsType FSType) error {
+	for _, vc := range caps {
+		if m := vc.GetMount(); m != nil {
+			if _, err := ValidateMountFlags(string(fsType), m.GetMountFlags()); err != nil {
+				return status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+	return nil
+}
+
 func (c *ControllerServer) checkUncommittedOrLegacyVolume(id VolumeID, pool Pool, params VolumeParams, req *csi.CreateVolumeRequest, meta volumeMeta) (*csi.CreateVolumeResponse, bool, error) {
 	dir := volumeDir(pool, id.Name)
 	img := filepath.Join(dir, ImageName)
 	if err := ensurePoolPathSafe(pool.Path, img); err != nil {
 		return nil, true, status.Error(codes.Internal, err.Error())
 	}
-	isLegacyDir := filepath.Dir(dir) == filepath.Clean(pool.Path)
+	isLegacyDir := !isShardedVolumeDir(pool, dir)
+	if !isLegacyDir {
+		if held, pErr := probeCreateLock(dir); pErr != nil {
+			return nil, true, status.Error(codes.Internal, pErr.Error())
+		} else if held {
+			return nil, true, status.Errorf(codes.Aborted, "volume %s creation is already in progress on another replica", id)
+		}
+	}
 	st, err := os.Lstat(img)
 	if errors.Is(err, os.ErrNotExist) {
 		if !isLegacyDir {
@@ -595,6 +652,11 @@ func (c *ControllerServer) prepareCreateVolume(req *csi.CreateVolumeRequest) (Vo
 			params.FSType = capRes.capFS
 		}
 	}
+	if params.VolumeMode != VolModeBlock {
+		if err := validateCapabilitiesMountFlagsForFS(req.GetVolumeCapabilities(), params.FSType); err != nil {
+			return VolumeID{}, Pool{}, VolumeParams{}, 0, false, err
+		}
+	}
 
 	pool, err := c.pool(params.Pool, codes.InvalidArgument)
 	if err != nil {
@@ -609,7 +671,11 @@ func (c *ControllerServer) prepareCreateVolume(req *csi.CreateVolumeRequest) (Vo
 			}
 		}
 	}
-	size, err := RoundSize(req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes())
+	reqBytes, limitBytes := req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes()
+	if reqBytes < 0 || limitBytes < 0 {
+		return VolumeID{}, Pool{}, VolumeParams{}, 0, false, status.Error(codes.InvalidArgument, "capacity_range must not be negative")
+	}
+	size, err := RoundSize(reqBytes, limitBytes)
 	if err != nil {
 		return VolumeID{}, Pool{}, VolumeParams{}, 0, false, status.Error(codes.OutOfRange, err.Error())
 	}
@@ -675,8 +741,36 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	createLock, lockErr := tryAcquireCreateLock(dir)
+	if lockErr != nil {
+		if errors.Is(lockErr, ErrLocked) {
+			return nil, status.Errorf(codes.Aborted, "volume %s creation is already in progress on another replica", id)
+		}
+		if createdDir {
+			_ = os.RemoveAll(dir)
+		}
+		return nil, status.Error(codes.Internal, lockErr.Error())
+	}
+	releaseCreateLock := func() {
+		if createLock != nil {
+			_ = os.Remove(filepath.Join(dir, createLockName))
+			_ = createLock.Close()
+			createLock = nil
+		}
+	}
 	metaFile := filepath.Join(dir, VolumeMetaName)
+	// Re-check after acquiring .create.lock in case another HA replica committed
+	// volume.json right before we entered.
+	if !createdDir {
+		if _, mErr := os.Lstat(metaFile); mErr == nil {
+			releaseCreateLock()
+			if resp, found, err := c.checkExistingVolume(id, pool, params, req, meta, hasExplicitFS); err != nil || found {
+				return resp, err
+			}
+		}
+	}
 	cleanupOnErr := func() {
+		releaseCreateLock()
 		if !createdDir {
 			return
 		}
@@ -694,8 +788,9 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	capUnspecified := req.GetCapacityRange().GetRequiredBytes() == 0 && req.GetCapacityRange().GetLimitBytes() == 0
-	if err := c.populateVolumeImage(ctx, img, size, capUnspecified, &params, hasExplicitFS, parsedSrc, &meta); err != nil {
+	reqBytes := req.GetCapacityRange().GetRequiredBytes()
+	limitBytes := req.GetCapacityRange().GetLimitBytes()
+	if err := c.populateVolumeImage(ctx, img, size, reqBytes, limitBytes, req.GetVolumeCapabilities(), &params, hasExplicitFS, parsedSrc, &meta); err != nil {
 		cleanupOnErr()
 		return nil, err
 	}
@@ -718,6 +813,7 @@ func (c *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	releaseCreateLock()
 	c.volumeIndex().add(pool.Name, id.Name)
 	log.Info("Created volume", "bytes", meta.CapacityBytes, "fsType", meta.FSType, "volumeMode", meta.VolumeMode,
 		"encrypted", meta.Encrypted, "sourceSnapshot", meta.SourceSnapshot, "sourceVolume", meta.SourceVolume, "copyMethod", meta.CopyMethod)
@@ -753,16 +849,16 @@ func ensureVolumeDir(dir string, raw bool) (created bool, err error) {
 	return false, nil
 }
 
-func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, size int64, capUnspecified bool, params *VolumeParams, hasExplicitFS bool, src parsedContentSource, meta *volumeMeta) error {
+func (c *ControllerServer) populateVolumeImage(ctx context.Context, img string, size, reqBytes, limitBytes int64, caps []*csi.VolumeCapability, params *VolumeParams, hasExplicitFS bool, src parsedContentSource, meta *volumeMeta) error {
 	switch {
 	case src.rawSnap != "":
-		method, err := c.restoreSnapshot(ctx, src.snapID, img, size, capUnspecified, params, hasExplicitFS)
+		method, err := c.restoreSnapshot(ctx, src.snapID, img, size, reqBytes, limitBytes, caps, params, hasExplicitFS)
 		if err != nil {
 			return err
 		}
 		meta.CopyMethod = string(method)
 	case src.rawVol != "":
-		method, err := c.cloneVolume(ctx, src.volID, img, size, capUnspecified, params, hasExplicitFS)
+		method, err := c.cloneVolume(ctx, src.volID, img, size, reqBytes, limitBytes, caps, params, hasExplicitFS)
 		if err != nil {
 			return err
 		}
@@ -856,7 +952,7 @@ func (c *ControllerServer) volumeResponse(id VolumeID, pool Pool, volCtx map[str
 	return &csi.CreateVolumeResponse{Volume: vol}, nil
 }
 
-func validateCopySource(srcImg string, size int64, capUnspecified bool) (int64, error) {
+func validateCopySource(srcImg string, size, reqBytes, limitBytes int64) (int64, error) {
 	st, err := os.Lstat(srcImg)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, status.Errorf(codes.NotFound, "source image %s does not exist", srcImg)
@@ -867,8 +963,8 @@ func validateCopySource(srcImg string, size int64, capUnspecified bool) (int64, 
 	if st.Mode()&os.ModeSymlink != 0 {
 		return 0, status.Errorf(codes.Internal, "source image %s: %v", srcImg, ErrSymlink)
 	}
-	if capUnspecified {
-		inferred, rErr := RoundSize(st.Size(), 0)
+	if reqBytes == 0 {
+		inferred, rErr := RoundSize(st.Size(), limitBytes)
 		if rErr != nil {
 			return 0, status.Error(codes.OutOfRange, rErr.Error())
 		}
@@ -956,7 +1052,18 @@ func resolveSourceFS(srcImg string, mode VolMode, encrypted bool, recorded FSTyp
 	return recorded
 }
 
-func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, img string, size int64, capUnspecified bool, params *VolumeParams, hasExplicitFS bool) (CopyMethod, error) {
+func (c *ControllerServer) verifyNoLiveWriterLease(p Pool, volName string) error {
+	l, err := readLease(leasePath(p, volName))
+	if err != nil {
+		return err
+	}
+	if leaseAlive(p.Path, l, c.now(), c.leaseTTL()) {
+		return ErrLocked
+	}
+	return nil
+}
+
+func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, img string, size, reqBytes, limitBytes int64, caps []*csi.VolumeCapability, params *VolumeParams, hasExplicitFS bool) (CopyMethod, error) {
 	sp, err := c.pool(sid.Pool, codes.NotFound)
 	if err != nil {
 		return "", err
@@ -965,19 +1072,23 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 	if err := ensurePoolPathSafe(sp.Path, srcImg); err != nil {
 		return "", status.Error(codes.Internal, err.Error())
 	}
-	size, err = validateCopySource(srcImg, size, capUnspecified)
+	size, err = validateCopySource(srcImg, size, reqBytes, limitBytes)
 	if err != nil {
 		return "", err
 	}
 	switch sid.Kind {
 	case SnapshotFile:
-		metaPath := filepath.Join(fileSnapshotDir(sp, sid.Name), SnapshotMetaName)
+		sdir := fileSnapshotDir(sp, sid.Name)
+		metaPath := filepath.Join(sdir, SnapshotMetaName)
 		if sm, mErr := readJSON[snapshotMeta](metaPath); mErr == nil {
 			srcFS := resolveSourceFS(srcImg, sm.VolumeMode, sm.Encrypted, sm.FSType)
 			if err := validateContentSourceCompatibility(sm.VolumeMode, sm.Encrypted, srcFS, params, hasExplicitFS, "snapshot", sid.String()); err != nil {
 				return "", err
 			}
 		} else if errors.Is(mErr, os.ErrNotExist) {
+			if isShardedSnapshotDir(sp, sdir) {
+				return "", status.Errorf(codes.NotFound, "source snapshot %s metadata does not exist", sid)
+			}
 			srcFS := resolveSourceFS(srcImg, VolModeFilesystem, false, "")
 			if err := validateContentSourceCompatibility(VolModeFilesystem, false, srcFS, params, hasExplicitFS, "snapshot", sid.String()); err != nil {
 				return "", err
@@ -986,6 +1097,7 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 			return "", status.Error(codes.Internal, mErr.Error())
 		}
 	case SnapshotCephDir:
+		vdir := volumeDir(sp, sid.Volume)
 		metaPath := filepath.Join(filepath.Dir(srcImg), VolumeMetaName)
 		if vm, mErr := readJSON[volumeMeta](metaPath); mErr == nil {
 			srcFS := resolveSourceFS(srcImg, vm.VolumeMode, vm.Encrypted, vm.FSType)
@@ -993,12 +1105,20 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 				return "", err
 			}
 		} else if errors.Is(mErr, os.ErrNotExist) {
+			if isShardedVolumeDir(sp, vdir) {
+				return "", status.Errorf(codes.NotFound, "source snapshot %s metadata does not exist", sid)
+			}
 			srcFS := resolveSourceFS(srcImg, VolModeFilesystem, false, "")
 			if err := validateContentSourceCompatibility(VolModeFilesystem, false, srcFS, params, hasExplicitFS, "snapshot", sid.String()); err != nil {
 				return "", err
 			}
 		} else {
 			return "", status.Error(codes.Internal, mErr.Error())
+		}
+	}
+	if params.VolumeMode != VolModeBlock {
+		if err := validateCapabilitiesMountFlagsForFS(caps, params.FSType); err != nil {
+			return "", err
 		}
 	}
 	start := time.Now()
@@ -1014,7 +1134,7 @@ func (c *ControllerServer) restoreSnapshot(ctx context.Context, sid SnapshotID, 
 	return method, nil
 }
 
-func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img string, size int64, capUnspecified bool, params *VolumeParams, hasExplicitFS bool) (CopyMethod, error) {
+func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img string, size, reqBytes, limitBytes int64, caps []*csi.VolumeCapability, params *VolumeParams, hasExplicitFS bool) (CopyMethod, error) {
 	vp, err := c.pool(vid.Pool, codes.NotFound)
 	if err != nil {
 		return "", err
@@ -1023,7 +1143,7 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 	if err := ensurePoolPathSafe(vp.Path, srcImg); err != nil {
 		return "", status.Error(codes.Internal, err.Error())
 	}
-	size, err = validateCopySource(srcImg, size, capUnspecified)
+	size, err = validateCopySource(srcImg, size, reqBytes, limitBytes)
 	if err != nil {
 		return "", err
 	}
@@ -1033,12 +1153,20 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 			return "", err
 		}
 	} else if errors.Is(mErr, os.ErrNotExist) {
+		if isShardedVolumeDir(vp, volumeDir(vp, vid.Name)) {
+			return "", status.Errorf(codes.NotFound, "source volume %s metadata does not exist", vid)
+		}
 		srcFS := resolveSourceFS(srcImg, VolModeFilesystem, false, "")
 		if err := validateContentSourceCompatibility(VolModeFilesystem, false, srcFS, params, hasExplicitFS, "volume", vid.String()); err != nil {
 			return "", err
 		}
 	} else {
 		return "", status.Error(codes.Internal, mErr.Error())
+	}
+	if params.VolumeMode != VolModeBlock {
+		if err := validateCapabilitiesMountFlagsForFS(caps, params.FSType); err != nil {
+			return "", err
+		}
 	}
 	use, err := c.inUse(vp, vid.Name)
 	if err != nil {
@@ -1053,8 +1181,16 @@ func (c *ControllerServer) cloneVolume(ctx context.Context, vid VolumeID, img st
 	var method CopyMethod
 	switch {
 	case !use.writer:
-		method, err = copyImageWithContext(ctx, srcImg, img, c.stagingFor(img), strategy, c.CopyBandwidthLimit)
+		method, err = copyImageLocked(ctx, srcImg, img, c.stagingFor(img), strategy, c.CopyBandwidthLimit, func() error {
+			return c.verifyNoLiveWriterLease(vp, vid.Name)
+		})
 		if err != nil {
+			if errors.Is(err, ErrLocked) {
+				c.Metrics.IncLockConflict(lockRoleController)
+				c.Metrics.ObserveSnapshot(string(strategy), true, snapResultRefused, time.Since(start))
+				return "", status.Errorf(codes.FailedPrecondition,
+					"source volume %s became active read-write during clone; retry or set %s", vid, ParamAllowLiveClone)
+			}
 			c.Metrics.ObserveSnapshot(string(strategy), false, snapResultError, time.Since(start))
 			return "", mapCopyError(err, false)
 		}
@@ -1132,26 +1268,47 @@ func (c *ControllerServer) DeleteVolume(_ context.Context, req *csi.DeleteVolume
 	} else if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	use, err := c.inUse(pool, id.Name)
+	err = removeLockedVolumeDir(pool.Path, dir, id.Name, func() error {
+		if l, lErr := readLease(filepath.Join(dir, LeaseName)); lErr != nil {
+			return lErr
+		} else if leaseAlive(pool.Path, l, c.now(), c.leaseTTL()) {
+			c.Metrics.IncLockConflict(lockRoleController)
+			return status.Errorf(codes.FailedPrecondition, "volume %s is leased by node %s", id, l.Node)
+		}
+		if snaps := cephSnapshots(dir); len(snaps) > 0 {
+			return status.Errorf(codes.FailedPrecondition, "volume %s still has CephFS snapshots %v", id, snaps)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if use.why != "" {
-		c.Metrics.IncLockConflict(lockRoleController)
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is %s", id, use.why)
-	}
-	if snaps := cephSnapshots(dir); len(snaps) > 0 {
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %s still has CephFS snapshots %v", id, snaps)
-	}
-	if err := os.RemoveAll(dir); err != nil {
+		if status.Code(err) != codes.Unknown {
+			return nil, err
+		}
+		if errors.Is(err, ErrLocked) {
+			c.Metrics.IncLockConflict(lockRoleController)
+			use, _ := c.inUse(pool, id.Name)
+			why := use.why
+			if why == "" {
+				why = "in use"
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "volume %s is %s", id, why)
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if !reservedPoolEntries[id.Name] {
 		legacyDir := filepath.Join(pool.Path, id.Name)
 		if legacyDir != dir && isRealDir(legacyDir) && ensurePoolPathSafe(pool.Path, legacyDir) == nil {
-			if lUse, lErr := c.inUse(pool, id.Name); lErr == nil && lUse.why == "" && len(cephSnapshots(legacyDir)) == 0 {
-				_ = os.RemoveAll(legacyDir)
-			}
+			_ = removeLockedVolumeDir(pool.Path, legacyDir, "legacy-"+id.Name, func() error {
+				if l, lErr := readLease(filepath.Join(legacyDir, LeaseName)); lErr != nil {
+					return lErr
+				} else if leaseAlive(pool.Path, l, c.now(), c.leaseTTL()) {
+					return ErrLocked
+				}
+				if len(cephSnapshots(legacyDir)) > 0 {
+					return ErrLocked
+				}
+				return nil
+			})
 		}
 	}
 	c.volumeIndex().remove(pool.Name, id.Name)
@@ -1192,7 +1349,11 @@ func (c *ControllerServer) ControllerExpandVolume(_ context.Context, req *csi.Co
 	if err != nil {
 		return nil, err
 	}
-	size, err := RoundSize(req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes())
+	reqBytes, limitBytes := req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes()
+	if reqBytes < 0 || limitBytes < 0 {
+		return nil, status.Error(codes.InvalidArgument, "capacity_range must not be negative")
+	}
+	size, err := RoundSize(reqBytes, limitBytes)
 	if err != nil {
 		return nil, status.Error(codes.OutOfRange, err.Error())
 	}
@@ -1209,11 +1370,14 @@ func (c *ControllerServer) ControllerExpandVolume(_ context.Context, req *csi.Co
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if limit := req.GetCapacityRange().GetLimitBytes(); limit > 0 && cur.Size() > limit {
-		return nil, status.Errorf(codes.OutOfRange, "volume %s already has %d bytes, exceeding limit %d", id, cur.Size(), limit)
+	if limitBytes > 0 && cur.Size() > limitBytes {
+		return nil, status.Errorf(codes.OutOfRange, "volume %s already has %d bytes, exceeding limit %d", id, cur.Size(), limitBytes)
 	}
 	if vc := req.GetVolumeCapability(); vc != nil {
-		volMode, volFS := c.existingVolumeModeAndFS(pool, id.Name, img)
+		volMode, volFS, _, mErr := c.existingVolumeModeAndFS(pool, id.Name, img)
+		if mErr != nil {
+			return nil, status.Error(codes.Internal, mErr.Error())
+		}
 		capRes, capErr := validateControllerCapabilities([]*csi.VolumeCapability{vc}, volFS, volMode)
 		if capErr != nil {
 			return nil, capErr
@@ -1265,27 +1429,66 @@ func (c *ControllerServer) recordCapacity(pool Pool, id VolumeID, size int64) er
 	return writeJSON(mp, m)
 }
 
-func (c *ControllerServer) existingVolumeModeAndFS(pool Pool, name, img string) (VolMode, FSType) {
+func (c *ControllerServer) existingVolumeModeAndFS(pool Pool, name, img string) (VolMode, FSType, bool, error) {
 	var volMode VolMode
 	var volFS FSType
-	if meta, mErr := readJSON[volumeMeta](volumeMetaPath(pool, name)); mErr == nil {
+	meta, mErr := readJSON[volumeMeta](volumeMetaPath(pool, name))
+	if mErr == nil {
 		volMode = normalizeVolMode(meta.VolumeMode)
 		if volMode != VolModeBlock {
 			volFS = meta.FSType
 		}
-	} else if errors.Is(mErr, os.ErrNotExist) {
-		if detected, dErr := detectFSType(img); dErr == nil {
-			volMode = VolModeFilesystem
-			volFS = detected
-		}
+		return volMode, volFS, meta.Encrypted, nil
 	}
-	return volMode, volFS
+	if !errors.Is(mErr, os.ErrNotExist) {
+		return "", "", false, mErr
+	}
+	if isShardedVolumeDir(pool, volumeDir(pool, name)) {
+		return "", "", false, os.ErrNotExist
+	}
+	if detected, dErr := detectFSType(img); dErr == nil {
+		volMode = VolModeFilesystem
+		volFS = detected
+	}
+	return volMode, volFS, false, nil
+}
+
+func checkValidateParamsMatch(poolName string, volMode VolMode, volFS FSType, encrypted bool, raw map[string]string, strict bool) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p VolumeParams
+	var err error
+	if strict {
+		p, err = ParseVolumeParams(raw)
+	} else {
+		p, err = parseVolumeContext(raw)
+	}
+	if err != nil {
+		return err.Error()
+	}
+	if p.Pool != "" && p.Pool != poolName {
+		return "parameter pool does not match volume pool"
+	}
+	if raw[ParamVolumeMode] != "" && normalizeVolMode(p.VolumeMode) != normalizeVolMode(volMode) {
+		return "parameter volumeMode does not match existing volume"
+	}
+	if raw[ParamEncrypted] != "" && p.Encrypted != encrypted {
+		return "parameter encrypted does not match existing volume"
+	}
+	if (raw[ParamFsType] != "" || raw[csiParamFsType] != "") && volMode != VolModeBlock && volFS != "" && p.FSType != volFS {
+		return "parameter fsType does not match existing volume"
+	}
+	return ""
 }
 
 // ValidateVolumeCapabilities confirms capabilities this driver supports.
 func (c *ControllerServer) ValidateVolumeCapabilities(_ context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	if len(req.GetVolumeCapabilities()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, errMsgCapabilitiesRequired)
 	}
 	id, err := ParseVolumeID(req.GetVolumeId())
 	if err != nil {
@@ -1302,16 +1505,20 @@ func (c *ControllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 	if st, statErr := os.Lstat(img); statErr != nil || !st.Mode().IsRegular() {
 		return nil, status.Errorf(codes.NotFound, errFmtVolumeNotFound, id)
 	}
-	if len(req.GetVolumeCapabilities()) == 0 {
-		return nil, status.Error(codes.InvalidArgument, errMsgCapabilitiesRequired)
-	}
-	if len(req.GetParameters()) > 0 {
-		if _, pErr := ParseVolumeParams(req.GetParameters()); pErr != nil {
-			return &csi.ValidateVolumeCapabilitiesResponse{Message: pErr.Error()}, nil
-		}
-	}
 
-	volMode, volFS := c.existingVolumeModeAndFS(pool, id.Name, img)
+	volMode, volFS, encrypted, mErr := c.existingVolumeModeAndFS(pool, id.Name, img)
+	if mErr != nil {
+		if errors.Is(mErr, os.ErrNotExist) {
+			return nil, status.Errorf(codes.NotFound, errFmtVolumeNotFound, id)
+		}
+		return nil, status.Error(codes.Internal, mErr.Error())
+	}
+	if msg := checkValidateParamsMatch(pool.Name, volMode, volFS, encrypted, req.GetParameters(), true); msg != "" {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: msg}, nil
+	}
+	if msg := checkValidateParamsMatch(pool.Name, volMode, volFS, encrypted, req.GetVolumeContext(), false); msg != "" {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: msg}, nil
+	}
 
 	capRes, err := validateControllerCapabilities(req.GetVolumeCapabilities(), volFS, volMode)
 	if err != nil {
@@ -1360,9 +1567,9 @@ func (c *ControllerServer) ListVolumes(_ context.Context, req *csi.ListVolumesRe
 			if e := c.buildVolumeEntry(r.Pool, r.Name, nlCache); e != nil {
 				entries = append(entries, e)
 			} else {
-				// Vanished or still being created: drop it from the index
-				// until the next rescan finds it complete.
-				c.volumeIndex().remove(r.Pool.Name, r.Name)
+				// Vanished or still being created: drop it from the index only if
+				// no concurrent CreateVolume advanced the pool's generation.
+				c.volumeIndex().removeIfGen(r.Pool.Name, r.Name, r.Gen)
 			}
 		}
 		if !more {
@@ -1704,6 +1911,15 @@ func (c *ControllerServer) createCephSnapshot(pool Pool, vid VolumeID, name stri
 	if _, err := c.verifySourceImage(pool, vid); err != nil {
 		return nil, err
 	}
+	if _, vmErr := readJSON[volumeMeta](volumeMetaPath(pool, vid.Name)); vmErr != nil {
+		if errors.Is(vmErr, os.ErrNotExist) {
+			if isShardedVolumeDir(pool, volumeDir(pool, vid.Name)) {
+				return nil, status.Errorf(codes.NotFound, "source volume %s metadata does not exist", vid)
+			}
+		} else {
+			return nil, status.Error(codes.Internal, vmErr.Error())
+		}
+	}
 	start := time.Now()
 	dir := filepath.Join(volumeDir(pool, vid.Name), CephSnapDir, name)
 	if err := ensurePoolPathSafe(pool.Path, dir); err != nil {
@@ -1747,6 +1963,23 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 	if err := c.checkSnapshotNameConflict(name, vid.String(), SnapshotFile); err != nil {
 		return nil, err
 	}
+
+	sdir := fileSnapshotDir(pool, name)
+	if err := ensurePoolPathSafe(pool.Path, sdir); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	metaPath := filepath.Join(sdir, SnapshotMetaName)
+	// Check existing snapshot BEFORE source volume lookup so CSI idempotency
+	// retries succeed even after the source volume has been deleted.
+	if m, mErr := readJSON[snapshotMeta](metaPath); mErr == nil {
+		if m.SourceVolume != vid.String() {
+			return nil, status.Errorf(codes.AlreadyExists, "snapshot %s exists for volume %s", name, m.SourceVolume)
+		}
+		return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
+	} else if !errors.Is(mErr, os.ErrNotExist) {
+		return nil, status.Error(codes.Internal, mErr.Error())
+	}
+
 	srcImg, err := c.verifySourceImage(pool, vid)
 	if err != nil {
 		return nil, err
@@ -1764,28 +1997,13 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 		srcFSType = vm.FSType
 		srcEncrypted = vm.Encrypted
 	} else if errors.Is(vmErr, os.ErrNotExist) {
-		volDir := volumeDir(pool, vid.Name)
-		if filepath.Dir(volDir) != filepath.Clean(pool.Path) {
+		if isShardedVolumeDir(pool, volumeDir(pool, vid.Name)) {
 			return nil, status.Errorf(codes.NotFound, "source volume %s metadata does not exist", vid)
 		}
 	} else {
 		return nil, status.Error(codes.Internal, vmErr.Error())
 	}
 	log := c.Log.WithValues("sourceVolumeID", vid.String(), "snapshot", name, "strategy", sp.Strategy)
-
-	sdir := fileSnapshotDir(pool, name)
-	if err := ensurePoolPathSafe(pool.Path, sdir); err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	metaPath := filepath.Join(sdir, SnapshotMetaName)
-	if m, mErr := readJSON[snapshotMeta](metaPath); mErr == nil {
-		if m.SourceVolume != vid.String() {
-			return nil, status.Errorf(codes.AlreadyExists, "snapshot %s exists for volume %s", name, m.SourceVolume)
-		}
-		return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
-	} else if !errors.Is(mErr, os.ErrNotExist) {
-		return nil, status.Error(codes.Internal, mErr.Error())
-	}
 
 	start := time.Now()
 	strategy, use, err := c.resolveSnapshotStrategy(pool, vid, sp)
@@ -1798,21 +2016,57 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 	if err := c.checkPoolReserve(pool); err != nil {
 		return nil, err
 	}
-	if err := mkdirShardParents(sdir); err != nil {
+	createdDir, err := ensureVolumeDir(sdir, false)
+	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if err := os.Mkdir(sdir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, status.Error(codes.Internal, err.Error())
+	createLock, lockErr := tryAcquireCreateLock(sdir)
+	if lockErr != nil {
+		if errors.Is(lockErr, ErrLocked) {
+			return nil, status.Errorf(codes.Aborted, "snapshot %s creation is already in progress on another replica", name)
+		}
+		if createdDir {
+			_ = os.RemoveAll(sdir)
+		}
+		return nil, status.Error(codes.Internal, lockErr.Error())
+	}
+	releaseCreateLock := func() {
+		if createLock != nil {
+			_ = os.Remove(filepath.Join(sdir, createLockName))
+			_ = createLock.Close()
+			createLock = nil
+		}
+	}
+	// Re-check after acquiring .create.lock in case another HA replica finished
+	// committing meta.json before we entered.
+	if !createdDir {
+		if m, mErr := readJSON[snapshotMeta](metaPath); mErr == nil {
+			releaseCreateLock()
+			if m.SourceVolume != vid.String() {
+				return nil, status.Errorf(codes.AlreadyExists, "snapshot %s exists for volume %s", name, m.SourceVolume)
+			}
+			return snapshotResponse(sid, vid, m.SizeBytes, m.Created), nil
+		}
+	}
+	cleanupOnErr := func() {
+		releaseCreateLock()
+		if !createdDir {
+			return
+		}
+		if _, mErr := os.Lstat(metaPath); mErr == nil {
+			return
+		}
+		_ = os.RemoveAll(sdir)
 	}
 	snapImg := filepath.Join(sdir, ImageName)
-	method, frozen, err := c.copySnapshotImage(ctx, pool, vid, srcImg, snapImg, strategy, use.writer && sp.AllowLiveCopy, log)
+	method, frozen, err := c.copySnapshotImage(ctx, pool, vid, srcImg, snapImg, strategy, use.writer, sp.AllowLiveCopy, log)
 	if err != nil {
-		_ = os.RemoveAll(sdir)
+		cleanupOnErr()
 		return nil, c.handleSnapshotCopyError(err, strategy, vid, use, time.Since(start))
 	}
 	st, err := os.Lstat(snapImg)
 	if err != nil {
-		_ = os.RemoveAll(sdir)
+		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	m := snapshotMeta{
@@ -1826,9 +2080,10 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 		Encrypted:    srcEncrypted,
 	}
 	if err := writeJSON(metaPath, m); err != nil {
-		_ = os.RemoveAll(sdir)
+		cleanupOnErr()
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	releaseCreateLock()
 	c.Metrics.ObserveSnapshot(string(method), use.writer, snapResultSuccess, time.Since(start))
 	c.snapshotIndex().add(pool.Name, name)
 	log.Info("Created snapshot", "copyMethod", method, "bytes", st.Size(), "live", use.writer, "frozen", frozen)
@@ -1836,6 +2091,12 @@ func (c *ControllerServer) createFileSnapshot(ctx context.Context, pool Pool, vi
 }
 
 func (c *ControllerServer) handleSnapshotCopyError(err error, strategy SnapshotStrategy, vid VolumeID, use volumeUse, elapsed time.Duration) error {
+	if errors.Is(err, ErrLocked) {
+		c.Metrics.IncLockConflict(lockRoleController)
+		c.Metrics.ObserveSnapshot(string(strategy), true, snapResultRefused, elapsed)
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s became active read-write during snapshot; retry or set %s", vid, ParamAllowLiveCopy)
+	}
 	if errors.Is(err, errReflinkUnsupported) && use.writer {
 		c.Metrics.IncLockConflict(lockRoleController)
 		c.Metrics.ObserveSnapshot(string(strategy), true, snapResultRefused, elapsed)
@@ -1865,8 +2126,14 @@ func (c *ControllerServer) resolveSnapshotStrategy(pool Pool, vid VolumeID, sp S
 	return strategy, use, nil
 }
 
-func (c *ControllerServer) copySnapshotImage(ctx context.Context, pool Pool, vid VolumeID, srcImg, snapImg string, strategy SnapshotStrategy, freeze bool, log logr.Logger) (CopyMethod, bool, error) {
-	if !freeze {
+func (c *ControllerServer) copySnapshotImage(ctx context.Context, pool Pool, vid VolumeID, srcImg, snapImg string, strategy SnapshotStrategy, liveWriter, allowLiveCopy bool, log logr.Logger) (CopyMethod, bool, error) {
+	if !liveWriter {
+		method, err := copyImageLocked(ctx, srcImg, snapImg, c.stagingFor(snapImg), strategy, c.CopyBandwidthLimit, func() error {
+			return c.verifyNoLiveWriterLease(pool, vid.Name)
+		})
+		return method, false, err
+	}
+	if !allowLiveCopy {
 		method, err := copyImageWithContext(ctx, srcImg, snapImg, c.stagingFor(snapImg), strategy, c.CopyBandwidthLimit)
 		return method, false, err
 	}
@@ -2036,7 +2303,7 @@ func (c *ControllerServer) appendPoolFileSnapshots(
 				if fileSnapshotEntry(p, r.Name) != nil {
 					return out, token, true, nil
 				}
-				ix.remove(p.Name, r.Name)
+				ix.removeIfGen(p.Name, r.Name, r.Gen)
 			}
 			if !more {
 				return out, token, false, nil
@@ -2059,7 +2326,7 @@ func (c *ControllerServer) appendPoolFileSnapshots(
 			if snap := fileSnapshotEntry(p, r.Name); snap != nil {
 				out = append(out, snap)
 			} else {
-				ix.remove(p.Name, r.Name)
+				ix.removeIfGen(p.Name, r.Name, r.Gen)
 			}
 		}
 		if !more {
