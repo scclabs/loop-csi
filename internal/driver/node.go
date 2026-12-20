@@ -3632,7 +3632,7 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if v == nil || !v.hasTarget(path) {
+	if !hasStatsTarget(v, path) {
 		return nil, status.Errorf(codes.NotFound, "volume %s is not published at %s", rawID, path)
 	}
 	ms, err := n.Host.MountState(path)
@@ -3683,6 +3683,55 @@ func (n *NodeServer) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolum
 		},
 		VolumeCondition: cond,
 	}, nil
+}
+
+// hasStatsTarget reports whether path is an active stats path for v. For raw
+// block volumes, kubelet calls NodePublishVolume with
+// .../volumeDevices/publish/<vol>/<podUID>, bind-mounts that path to
+// .../volumeDevices/<vol>/dev/<podUID> (MapBlockVolume), and passes the global
+// map path to NodeGetVolumeStats.
+func hasStatsTarget(v *nodeVolume, path string) bool {
+	if v == nil {
+		return false
+	}
+	if v.hasTarget(path) {
+		return true
+	}
+	if v.Mode != ModeBlock {
+		return false
+	}
+	publishPath, ok := kubeletBlockPublishPath(path)
+	if !ok || !v.hasTarget(publishPath) {
+		return false
+	}
+	tInfo, tErr := os.Lstat(publishPath)
+	if tErr != nil {
+		return false
+	}
+	if isBlockDevice(tInfo.Mode()) {
+		pInfo, pErr := os.Lstat(path)
+		if pErr != nil || !isBlockDevice(pInfo.Mode()) || !os.SameFile(pInfo, tInfo) {
+			return false
+		}
+	}
+	return true
+}
+
+func kubeletBlockPublishPath(path string) (string, bool) {
+	podUID := filepath.Base(path)
+	devDir := filepath.Dir(path)
+	if filepath.Base(devDir) != "dev" {
+		return "", false
+	}
+	volDir := filepath.Dir(devDir)
+	specName := filepath.Base(volDir)
+	rootDir := filepath.Dir(volDir)
+	if podUID == "" || podUID == "." || podUID == "/" ||
+		specName == "" || specName == "." || specName == "/" ||
+		rootDir == "" || rootDir == "." || rootDir == "/" {
+		return "", false
+	}
+	return filepath.Join(rootDir, "publish", specName, podUID), true
 }
 
 // MetricSnapshot summarizes published volumes, abnormal conditions, and the

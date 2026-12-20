@@ -702,3 +702,81 @@ func TestDeepReviewReleaseLoopsPropagatesFindError(t *testing.T) {
 		t.Fatalf("releaseLoops error = %v, want %v", err, injected)
 	}
 }
+
+func TestDeepReviewBlockNodeGetVolumeStatsKubeletGlobalMapPath(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	a, fh := e.node(testNodeA)
+	blkCap := newBlockCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)
+
+	vol, err := e.ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:               "blk-stats",
+		CapacityRange:      &csi.CapacityRange{RequiredBytes: 64 << 20},
+		VolumeCapabilities: []*csi.VolumeCapability{blkCap},
+		Parameters:         map[string]string{ParamVolumeMode: string(VolModeBlock)},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	volDevices := filepath.Join(t.TempDir(), "volumeDevices")
+	publishPath := filepath.Join(volDevices, "publish", "pvc-blk-1", "pod-uid-1")
+	globalMapPath := filepath.Join(volDevices, "pvc-blk-1", "dev", "pod-uid-1")
+	if _, err := a.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+		VolumeId:         vol.GetVolume().GetVolumeId(),
+		TargetPath:       publishPath,
+		VolumeCapability: blkCap,
+		VolumeContext:    vol.GetVolume().GetVolumeContext(),
+	}); err != nil {
+		t.Fatalf("NodePublishVolume: %v", err)
+	}
+
+	// Before kubelet bind-mounts the global map path, NodeGetVolumeStats must return NotFound.
+	_, err = a.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   vol.GetVolume().GetVolumeId(),
+		VolumePath: globalMapPath,
+	})
+	wantCode(t, err, codes.NotFound, "unmounted kubelet global block map path")
+
+	// Simulate kubelet's MapBlockVolume bind-mounting publishPath onto globalMapPath.
+	if err := os.MkdirAll(filepath.Dir(globalMapPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalMapPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.BindMount(publishPath, globalMapPath, false); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := a.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   vol.GetVolume().GetVolumeId(),
+		VolumePath: globalMapPath,
+	})
+	if err != nil {
+		t.Fatalf("NodeGetVolumeStats(globalMapPath): %v", err)
+	}
+	if stats.GetVolumeCondition().GetAbnormal() {
+		t.Fatalf("expected healthy block volume condition, got %+v", stats.GetVolumeCondition())
+	}
+	if len(stats.GetUsage()) == 0 || stats.GetUsage()[0].GetTotal() != vol.GetVolume().GetCapacityBytes() {
+		t.Fatalf("unexpected block usage: %+v (want total=%d)", stats.GetUsage(), vol.GetVolume().GetCapacityBytes())
+	}
+
+	// Mismatched specName or podUID must still be rejected with NotFound.
+	otherMapPath := filepath.Join(volDevices, "pvc-other", "dev", "pod-uid-1")
+	_ = os.MkdirAll(filepath.Dir(otherMapPath), 0o750)
+	_ = os.WriteFile(otherMapPath, nil, 0o600)
+	_ = fh.BindMount(publishPath, otherMapPath, false)
+	_, err = a.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   vol.GetVolume().GetVolumeId(),
+		VolumePath: otherMapPath,
+	})
+	wantCode(t, err, codes.NotFound, "mismatched specName block map path")
+
+	// kubeletBlockPublishPath rejects degenerate paths.
+	for _, bad := range []string{"/dev/nbd0", "/a/dev/b", "/x/y/notdev/pod"} {
+		if got, ok := kubeletBlockPublishPath(bad); ok {
+			t.Fatalf("kubeletBlockPublishPath(%q) = %q, want ok=false", bad, got)
+		}
+	}
+}
