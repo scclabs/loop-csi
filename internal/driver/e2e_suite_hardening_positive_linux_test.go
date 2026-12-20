@@ -345,10 +345,12 @@ func TestE2EPoolMounterSubprocessAndColdStartWait(t *testing.T) {
 		"--pool="+testPoolE2E+"="+pvcSrc, "--allow-unshared-pools",
 		"--lease-interval=300ms", "--lease-ttl=2s",
 	)
-	_ = startE2ESubprocess(t, bin, "node-a", nodeSock,
+	nodeProc := startE2ESubprocess(t, bin, "node-a", nodeSock,
 		"--driver-name="+subDriver, "--mode=node", "--node-id="+testNodeA,
 		"--endpoint=unix://"+nodeSock, "--state-dir="+stateA,
-		"--pool="+testPoolE2E+"="+nodePoolPath, "--allow-unshared-pools",
+		"--pool="+testPoolE2E+"="+nodePoolPath,
+		"--pool=broken="+filepath.Join(base, "nonexistent-broken-pool"),
+		"--wait-pool="+testPoolE2E, "--allow-unshared-pools",
 		"--pool-wait-timeout=15s", "--lease-interval=300ms", "--lease-ttl=2s",
 	)
 
@@ -405,6 +407,30 @@ func TestE2EPoolMounterSubprocessAndColdStartWait(t *testing.T) {
 	pmProc.killHard()
 	if err := os.WriteFile(filepath.Join(tp, "after-kill.txt"), []byte("still-writable-2"), 0o644); err != nil {
 		t.Fatalf("workload disrupted after pool-mounter SIGKILL: %v", err)
+	}
+
+	// Restart node-a with --pool-wait-timeout=15s and an unusable pool included
+	// in wait scope (no --wait-pool filter): active volume recovery must run
+	// immediately and skip the cold-start wait so neither CSI serving nor lease
+	// renewal (2s TTL) is stalled into self-fencing.
+	nodeProc.stopGraceful()
+	restartAt := time.Now()
+	nodeRestarted := startE2ESubprocess(t, bin, "node-a-restarted", nodeSock,
+		"--driver-name="+subDriver, "--mode=node", "--node-id="+testNodeA,
+		"--endpoint=unix://"+nodeSock, "--state-dir="+stateA,
+		"--pool="+testPoolE2E+"="+nodePoolPath,
+		"--pool=broken="+filepath.Join(base, "nonexistent-broken-pool"),
+		"--allow-unshared-pools",
+		"--pool-wait-timeout=15s", "--lease-interval=300ms", "--lease-ttl=2s",
+	)
+	nodeConn2 := dialUnixCSI(t, nodeSock)
+	waitForCSIReady(t, csi.NewIdentityClient(nodeConn2), 5*time.Second)
+	if elapsed := time.Since(restartAt); elapsed > 5*time.Second {
+		t.Fatalf("node restart stalled in pool-wait-timeout despite active volume (%s)", elapsed)
+	}
+	nodeA = csi.NewNodeClient(nodeConn2)
+	if err := os.WriteFile(filepath.Join(tp, "after-node-restart.txt"), []byte("still-writable-after-restart"), 0o644); err != nil {
+		t.Fatalf("workload disrupted or self-fenced after node restart: %v (log:\n%s)", err, nodeRestarted.readLog())
 	}
 
 	// Restart pool-mounter, unpublish workload, detach anchor externally, and prove watch loop heals it.

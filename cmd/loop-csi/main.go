@@ -75,6 +75,21 @@ func (p *poolFlags) Set(v string) error {
 	return nil
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return fmt.Errorf("value must not be empty")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
 type runConfig struct {
 	driverName             string
 	endpoint               string
@@ -84,6 +99,7 @@ type runConfig struct {
 	logLevel               string
 	allowLocal             bool
 	pools                  poolFlags
+	waitPools              stringSliceFlag
 	metricsAddr            string
 	enableTopology         bool
 	maxVolumesPerNode      int64
@@ -213,8 +229,10 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
 		"Cgroup v2 filesystem root used for per-pod block I/O QoS limits.")
 	flag.DurationVar(&cfg.poolWaitTimeout, "pool-wait-timeout", 0,
-		"How long node mode waits for configured pools to become usable before starting "+
-			"(useful with PVC pool-mounter anchors; 0 disables waiting).")
+		"How long node mode waits on cold start (no recovered active volumes) for pools to become usable "+
+			"before serving CSI (useful with PVC pool-mounter anchors; 0 disables waiting).")
+	flag.Var(&cfg.waitPools, "wait-pool",
+		"Pool name to wait for during --pool-wait-timeout (repeatable; defaults to all configured --pool entries).")
 	flag.DurationVar(&cfg.nbdDeadConnTimeout, "nbd-dead-conn-timeout", 0,
 		"Kernel NBD netlink dead-connection pause window across node plugin restarts "+
 			"(0 = auto: min(60s, 2/3 * --lease-ttl); explicit value must be < --lease-ttl).")
@@ -386,6 +404,17 @@ func validateRunConfig(cfg *runConfig, node *driver.NodeServer) (int64, error) {
 	if len(cfg.pools) == 0 {
 		return 0, errors.New(poolRequiredMsg)
 	}
+	if len(cfg.waitPools) > 0 {
+		known := make(map[string]struct{}, len(cfg.pools))
+		for _, p := range cfg.pools {
+			known[p.Name] = struct{}{}
+		}
+		for _, name := range cfg.waitPools {
+			if _, ok := known[name]; !ok {
+				return 0, fmt.Errorf("--wait-pool %q does not match any configured --pool", name)
+			}
+		}
+	}
 	if err := validateModeLeaseConfig(cfg, node); err != nil {
 		return 0, err
 	}
@@ -483,6 +512,32 @@ func validateFreezeAndLimitsConfig(cfg *runConfig, node *driver.NodeServer) erro
 	return nil
 }
 
+func selectWaitPools(pools driver.Pools, names []string) (driver.Pools, error) {
+	if len(names) == 0 {
+		return pools, nil
+	}
+	selected := make(driver.Pools, len(names))
+	for _, name := range names {
+		p, ok := pools[name]
+		if !ok {
+			return nil, fmt.Errorf("--wait-pool %q does not match any configured --pool", name)
+		}
+		selected[name] = p
+	}
+	return selected, nil
+}
+
+func logUnusablePools(pools driver.Pools, allowLocal bool, log logr.Logger) {
+	// A pool that is not mounted yet is reported, not fatal: every operation
+	// on it re-checks and is refused until the mount appears, and the other
+	// pools keep working.
+	for _, p := range pools {
+		if err := driver.CheckPool(p, allowLocal); err != nil {
+			log.Error(err, "Pool is not usable; operations on it are refused until it is fixed", "pool", p.Name)
+		}
+	}
+}
+
 func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	log := logr.FromContextOrDiscard(ctx)
 	copyBW, err := validateRunConfig(cfg, node)
@@ -492,20 +547,6 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	pools, err := driver.NewPools(cfg.pools)
 	if err != nil {
 		return err
-	}
-	if cfg.mode == modeNode && cfg.poolWaitTimeout > 0 {
-		driver.WaitForPools(ctx, pools, cfg.allowLocal, cfg.poolWaitTimeout, log)
-		if ctx.Err() != nil {
-			return nil
-		}
-	}
-	// A pool that is not mounted yet is reported, not fatal: every operation
-	// on it re-checks and is refused until the mount appears, and the other
-	// pools keep working.
-	for _, p := range pools {
-		if err := driver.CheckPool(p, cfg.allowLocal); err != nil {
-			log.Error(err, "Pool is not usable; operations on it are refused until it is fixed", "pool", p.Name)
-		}
 	}
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
@@ -532,6 +573,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	}
 	switch cfg.mode {
 	case modeController:
+		logUnusablePools(pools, cfg.allowLocal, log)
 		ctrl := &driver.ControllerServer{
 			DriverName:            cfg.driverName,
 			Pools:                 pools,
@@ -633,6 +675,26 @@ func runNodeMode(
 	if ctx.Err() != nil {
 		return nil
 	}
+	// Recover active volumes and resume NBD/lease renewal FIRST; only wait for
+	// slow pool-mounter anchors on cold start when no active volumes exist, so
+	// an unrelated or degraded pool can never stall restart recovery into NBD
+	// dead-conn expiry or self-fencing.
+	if cfg.poolWaitTimeout > 0 {
+		if active := node.ActiveVolumeCount(); active > 0 {
+			log.Info("Skipping pool wait timeout because active volumes were recovered on restart",
+				"activeVolumes", active, "timeout", cfg.poolWaitTimeout.String())
+		} else {
+			waitPools, wErr := selectWaitPools(pools, cfg.waitPools)
+			if wErr != nil {
+				return wErr
+			}
+			driver.WaitForPools(ctx, waitPools, cfg.allowLocal, cfg.poolWaitTimeout, log)
+			if ctx.Err() != nil {
+				return nil
+			}
+		}
+	}
+	logUnusablePools(pools, cfg.allowLocal, log)
 	metrics.RegisterNodeCollector(node.MetricSnapshot)
 	return driver.ServeWithOptions(ctx, cfg.endpoint, identity, nil, node,
 		driver.ServeOptions{Metrics: metrics})

@@ -498,6 +498,14 @@ func (n *NodeServer) Start(ctx context.Context) error {
 	return nil
 }
 
+// ActiveVolumeCount returns the number of volumes currently tracked in memory
+// by the node plugin, including active volumes recovered during Start.
+func (n *NodeServer) ActiveVolumeCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return len(n.vols)
+}
+
 // recoverAll restores persisted volume states concurrently, prioritizing NBD
 // volumes first so paused kernel NBD devices reconnect well within
 // DeadConnTimeout even when other volumes or pools are slow.

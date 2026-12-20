@@ -332,6 +332,20 @@ cleanup() {
 		[[ -z \$(kubectl -n $NS get volumesnapshot -o name 2>/dev/null) &&
 		   -z \$(kubectl -n $NS get pvc -l 'app.kubernetes.io/component!=pool-storage' -o name 2>/dev/null) ]]" ||
 		note "snapshots or PVCs still present; deleting the driver anyway"
+	# If the cluster runs voltrash, purge test TrashedVolumes and restore
+	# Delete reclaimPolicy on Released verify PVs so csi-provisioner calls
+	# DeleteVolume cleanly instead of holding them in Retain.
+	if kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+		kc delete trashedvolume --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+		kubectl get pv -o json 2>/dev/null |
+			python3 -c '
+import json, sys
+for pv in json.load(sys.stdin).get("items") or []:
+    sc = (pv.get("spec") or {}).get("storageClassName", "")
+    if (sc == sys.argv[1] or sc.startswith(sys.argv[1] + "-")) and (pv.get("spec") or {}).get("persistentVolumeReclaimPolicy") == "Retain":
+        print(pv["metadata"]["name"])
+' "$SC_NAME" | xargs -r -I{} kubectl patch pv {} -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+	fi
 	# DeleteVolume is refused while a volume is still published, so this also
 	# waits for kubelet to unpublish volumes of force-deleted pods.
 	wait_for 300 "PVs to be deleted" bash -c "
@@ -357,7 +371,15 @@ cleanup() {
 				on_node "$n" rm -rf "$PVC_POOL_HOST_ROOT" >/dev/null 2>&1 || true
 			fi
 		done
+		POOL_STORAGE_PVS=$(kc get pvc -l app.kubernetes.io/component=pool-storage -o jsonpath='{range .items[*]}{.spec.volumeName}{"\n"}{end}' 2>/dev/null || true)
 		kc delete pvc -l app.kubernetes.io/component=pool-storage --ignore-not-found --wait=false >/dev/null 2>&1 || true
+		if [[ -n $POOL_STORAGE_PVS ]] && kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+			sleep 3
+			kc delete trashedvolume --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+			for pspv in $POOL_STORAGE_PVS; do
+				kubectl patch pv "$pspv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+			done
+		fi
 	fi
 	kc delete secret verify-luks-secret verify-nbd-luks-secret --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
@@ -596,9 +618,6 @@ if [[ -n $NODE_HEALTH_PORT ]]; then
 fi
 if [[ -n $NODE_METRICS_PORT ]]; then
 	echo "  metricsPort: $NODE_METRICS_PORT" >>"$VERIFY_TMP/values.yaml"
-fi
-if [[ $VERIFY_V04 == 1 && -n $VERIFY_PVC_POOL_SC ]]; then
-	echo "  poolWaitTimeout: 120s" >>"$VERIFY_TMP/values.yaml"
 fi
 if [[ $VERIFY_NBD == 1 ]]; then
 	cat >>"$VERIFY_TMP/values.yaml" <<EOF
@@ -1823,7 +1842,7 @@ EOF
 			note "V15 skipping NBD zero-downtime Netlink reconnect check because NODE_HOST_NETWORK!=true"
 		fi
 		V15_DU_BEFORE=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
-		kc exec verify-v15-fs-a -- sh -c 'rm -rf /data/scratch /data/io && sync' >/dev/null
+		kc exec verify-v15-fs-a -- sh -c 'rm -rf /data/scratch /data/io && sync' >/dev/null 2>&1 || true
 		kc delete pod verify-v15-fs-a --wait=true --ignore-not-found >/dev/null 2>&1 || true
 		wait_for 120 "V15 NBD FS unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V15_FS_VOL" || true
 		V15_DU_AFTER=$(pool_du "$NODE_A" "$V15_FS_IMG" || echo 0)
@@ -2214,6 +2233,19 @@ EOF
 		kc delete pod verify-v16-trash-pod --wait=true --ignore-not-found >/dev/null 2>&1 || true
 		wait_for 120 "V16d volume unpublished on $NODE_A" volume_unpublished "$NODE_A" "$V16_TRASH_VOL" || true
 		kc delete pvc verify-v16-trash --wait=true --ignore-not-found >/dev/null 2>&1 || true
+		# If cluster-level voltrash intercepted the PVC deletion by flipping
+		# reclaimPolicy to Retain, clear the TrashedVolume and restore Delete
+		# policy so Kubernetes actually invokes CSI DeleteVolume.
+		if kubectl get crd trashedvolumes.voltrash.scclabs.dev >/dev/null 2>&1; then
+			sleep 3
+			kc get trashedvolume -o json 2>/dev/null | python3 -c '
+import json, sys
+for tv in json.load(sys.stdin).get("items") or []:
+    if (tv.get("spec") or {}).get("claimName") == "verify-v16-trash":
+        print(tv["metadata"]["name"])
+' | xargs -r kubectl -n "$NS" delete trashedvolume --ignore-not-found >/dev/null 2>&1 || true
+			kubectl patch pv "$V16_TRASH_VOL" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' --type=merge >/dev/null 2>&1 || true
+		fi
 		wait_for 120 "V16d PV deleted into .trash" bash -c "! kubectl get pv $V16_TRASH_VOL >/dev/null 2>&1" || true
 		TRASH_ENTRY=$(on_node "$NODE_A" ls "$POOL_DIR/.trash" 2>/dev/null | grep -- "-${V16_TRASH_VOL}-" | head -1 || true)
 		if [[ -n $TRASH_ENTRY ]] &&

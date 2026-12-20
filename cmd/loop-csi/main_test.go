@@ -97,6 +97,7 @@ func TestValidateRunConfig(t *testing.T) {
 			n.LeaseTTL = 60 * time.Second
 		}},
 		{"invalid nbd coalesce memory limit", func(c *runConfig, _ *driver.NodeServer) { c.nbdCoalesceMemoryLimit = "-1Mi" }},
+		{"unknown wait pool", func(c *runConfig, _ *driver.NodeServer) { c.waitPools = stringSliceFlag{"nonexistent"} }},
 	}
 	for _, tc := range cases {
 		c, n := validTestRunConfig()
@@ -106,9 +107,38 @@ func TestValidateRunConfig(t *testing.T) {
 		}
 	}
 
+	// Valid --wait-pool referencing a configured pool succeeds.
+	c, n := validTestRunConfig()
+	c.waitPools = stringSliceFlag{"shared"}
+	if _, err := validateRunConfig(c, n); err != nil {
+		t.Fatalf("valid --wait-pool unexpectedly failed: %v", err)
+	}
+
+	// selectWaitPools defaults to all pools when empty, or returns only the named subset.
+	const pvcPool = "pvcpool"
+	pools, err := driver.NewPools([]driver.Pool{
+		{Name: "gpfs", Path: "/mnt/gpfs"},
+		{Name: pvcPool, Path: "/var/lib/loop-csi/pools/pvcpool"},
+		{Name: "local", Path: "/var/lib/local"},
+	})
+	if err != nil {
+		t.Fatalf("NewPools: %v", err)
+	}
+	allSelected, err := selectWaitPools(pools, nil)
+	if err != nil || len(allSelected) != 3 {
+		t.Fatalf("selectWaitPools(nil) = (%d, %v), want (3, nil)", len(allSelected), err)
+	}
+	pvcOnly, err := selectWaitPools(pools, []string{pvcPool})
+	if err != nil || len(pvcOnly) != 1 || pvcOnly[pvcPool].Name != pvcPool {
+		t.Fatalf("selectWaitPools([%s]) = (%+v, %v), want only %s", pvcPool, pvcOnly, err, pvcPool)
+	}
+	if _, err := selectWaitPools(pools, []string{"missing"}); err == nil {
+		t.Fatal("selectWaitPools([missing]) unexpectedly succeeded")
+	}
+
 	// Controller mode allows leaseTTL <= default leaseInterval (10s) because
 	// controller does not renew leases itself.
-	c, n := validTestRunConfig()
+	c, n = validTestRunConfig()
 	c.mode = modeController
 	n.LeaseInterval = driver.DefaultLeaseInterval
 	n.LeaseTTL = 8 * time.Second

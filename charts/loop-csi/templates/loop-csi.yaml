@@ -735,6 +735,12 @@ spec:
             - --self-fence={{ $selfFence }}
             {{- if $poolWaitTimeout }}
             - --pool-wait-timeout={{ $poolWaitTimeout }}
+            {{- range .Values.pools }}
+            {{- $hasPvc := and (hasKey . "pvc") (kindIs "map" .pvc) (gt (len .pvc) 0) }}
+            {{- if $hasPvc }}
+            - --wait-pool={{ .name }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- range .Values.pools }}
             - --pool={{ .name }}={{ include "loop-csi.poolPath" (dict "root" $ "pool" .) }}
