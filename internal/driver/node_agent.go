@@ -54,16 +54,17 @@ const (
 // agentPool is the node agent's view of one pool with active read-write
 // volumes.
 type agentPool struct {
-	root          string
-	vols          map[string]*nodeVolume // by volume name (non-ephemeral only)
-	active        int
-	mu            sync.Mutex // guards lastRenewMono, lastMtime, lastScan
-	leased        atomic.Bool
-	renewInFlight atomic.Bool
-	scanInFlight  atomic.Bool
-	lastRenewMono int64
-	lastMtime     time.Time
-	lastScan      time.Time
+	root             string
+	vols             map[string]*nodeVolume // by volume name (non-ephemeral only)
+	active           int
+	mu               sync.Mutex // guards lastRenewMono, lastMtime, lastScan
+	leased           atomic.Bool
+	renewInFlight    atomic.Bool
+	renewStartedMono atomic.Int64
+	scanInFlight     atomic.Bool
+	lastRenewMono    int64
+	lastMtime        time.Time
+	lastScan         time.Time
 }
 
 // agentSettings is the configuration the agent reads, captured at Start so
@@ -123,7 +124,7 @@ func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<
 		n.rebuildAgentPools(pools)
 	}
 	rebuild()
-	n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
+	n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now(), false)
 	for {
 		select {
 		case <-ctx.Done():
@@ -131,11 +132,11 @@ func (n *NodeServer) runAgent(ctx context.Context, cfg agentSettings, done chan<
 		case <-n.agentKick:
 			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
-			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
+			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now(), true)
 		case <-leaseT.C:
 			n.agentLastBeat.Store(n.monoNow())
 			rebuild()
-			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now())
+			n.renewNodeLeasesAsync(ctx, &workerWG, pools, started, cfg.now(), false)
 		case <-fenceT.C:
 			n.agentLastBeat.Store(n.monoNow())
 			if n.SelfFence {
@@ -284,14 +285,25 @@ func (n *NodeServer) poolByRoot(root string) (Pool, bool) {
 // tests and callers expecting completion before return).
 func (n *NodeServer) renewNodeLeases(pools map[string]*agentPool, started, now time.Time) {
 	var wg sync.WaitGroup
-	n.renewNodeLeasesAsync(context.Background(), &wg, pools, started, now)
+	n.renewNodeLeasesAsync(context.Background(), &wg, pools, started, now, false)
 	wg.Wait()
+}
+
+// recoveryRenewGrace bounds how long an initial post-restart lease renewal
+// already in flight on a recovered pool is allowed to complete before the
+// self-fence watchdog treats it as stalled (never extending past LeaseTTL).
+func (n *NodeServer) recoveryRenewGrace() time.Duration {
+	interval := n.LeaseInterval
+	if interval <= 0 {
+		interval = DefaultLeaseInterval
+	}
+	return min(max(interval/2, 250*time.Millisecond), 2*time.Second)
 }
 
 // renewNodeLeasesAsync schedules asynchronous per-pool node lease renewal for
 // every pool with active volumes and drops the lease of pools that no longer
 // have any.
-func (n *NodeServer) renewNodeLeasesAsync(ctx context.Context, wg *sync.WaitGroup, pools map[string]*agentPool, started, now time.Time) {
+func (n *NodeServer) renewNodeLeasesAsync(ctx context.Context, wg *sync.WaitGroup, pools map[string]*agentPool, started, now time.Time, fromKick bool) {
 	if !validNodeName(n.NodeID) {
 		return
 	}
@@ -309,11 +321,18 @@ func (n *NodeServer) renewNodeLeasesAsync(ctx context.Context, wg *sync.WaitGrou
 			continue
 		}
 		if !p.renewInFlight.CompareAndSwap(false, true) {
+			// A volume-recovery kick arriving milliseconds after a sibling
+			// volume kicked off the first renewal must not treat that healthy
+			// in-flight renewal as stalled storage.
+			if fromKick && time.Duration(n.monoNow()-p.renewStartedMono.Load()) < n.recoveryRenewGrace() {
+				continue
+			}
 			// Prior renewal is still in flight (e.g. stalled storage); check
 			// self-fence immediately without spawning duplicate workers.
-			n.maybeSelfFencePool(root, p)
+			n.maybeSelfFencePoolWithReason(root, p, false)
 			continue
 		}
+		p.renewStartedMono.Store(n.monoNow())
 		active := p.active
 		wasLeased := p.leased.Load()
 		r, pool := root, p
@@ -332,7 +351,7 @@ func (n *NodeServer) renewOnePool(ctx context.Context, root string, p *agentPool
 		if err := CheckPool(pool, n.AllowUnsharedPools); err != nil {
 			n.Metrics.IncLeaseRenewalFailure()
 			n.Log.Error(err, "Pool is not on a shared filesystem; skipping node lease renewal", "pool", root)
-			n.maybeSelfFencePool(root, p)
+			n.maybeSelfFencePoolWithReason(root, p, true)
 			return
 		}
 	}
@@ -354,7 +373,7 @@ func (n *NodeServer) renewOnePool(ctx context.Context, root string, p *agentPool
 	if err != nil {
 		n.Metrics.IncLeaseRenewalFailure()
 		n.Log.Error(err, "Failed to renew node lease", "pool", root)
-		n.maybeSelfFencePool(root, p)
+		n.maybeSelfFencePoolWithReason(root, p, true)
 		return
 	}
 	p.leased.Store(true)
@@ -369,16 +388,29 @@ func (n *NodeServer) renewOnePool(ctx context.Context, root string, p *agentPool
 // that delayed local writes cannot corrupt the volume after another node
 // legally takes over on lease expiry.
 func (n *NodeServer) maybeSelfFencePool(root string, p *agentPool) {
+	n.maybeSelfFencePoolWithReason(root, p, false)
+}
+
+func (n *NodeServer) maybeSelfFencePoolWithReason(root string, p *agentPool, renewFailed bool) {
 	if !n.SelfFence || n.startedAt.IsZero() {
 		return
 	}
 	p.mu.Lock()
 	last := p.lastRenewMono
 	p.mu.Unlock()
-	age := time.Duration(n.monoNow() - last)
+	nowMono := n.monoNow()
+	age := time.Duration(nowMono - last)
 	threshold := n.selfFenceThreshold()
 	if age < threshold {
 		return
+	}
+	// On recovery, give the first in-flight lease renewal a brief window to
+	// complete on healthy storage before fencing, as long as the old lease is
+	// still below LeaseTTL and the renewal has not returned an error.
+	if !renewFailed && p.renewInFlight.Load() && !p.leased.Load() && age < n.leaseTTL() {
+		if time.Duration(nowMono-p.renewStartedMono.Load()) < n.recoveryRenewGrace() {
+			return
+		}
 	}
 	n.fencePoolVolumes(root, age, threshold)
 }

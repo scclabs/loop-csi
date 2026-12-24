@@ -54,8 +54,10 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		--set maxEphemeralVolumeSize=1073741824 --set maxConcurrentTrims=1000000 \
 		--set node.hostNetwork=true --set node.healthPort=19808 --set node.metricsPort=19809 \
 		--set trashRetention=24h --set selfFence=true \
-		--set nbd.deadConnTimeout=60s --set nbd.requestTimeout=120s \
+		--set nbd.deadConnTimeout=60s --set nbd.requestTimeout=30s \
 		--set nbd.coalesceMemoryLimit=256Mi --set nbd.requireNetlink=true \
+		--set controller.extraEnv[0].name=GOMEMLIMIT --set controller.extraEnv[0].value=400MiB \
+		--set node.extraEnv[0].name=GOMEMLIMIT --set node.extraEnv[0].value=800MiB \
 		--set controller.terminationGracePeriodSeconds=75 --set node.terminationGracePeriodSeconds=120 \
 		--set controller.topologySpreadConstraints[0].maxSkew=1 \
 		--set controller.topologySpreadConstraints[0].topologyKey=topology.kubernetes.io/zone \
@@ -81,6 +83,8 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		&& printf '%s\n' "$$out" | grep -q -- '--trash-retention=24h' \
 		&& printf '%s\n' "$$out" | grep -q -- '--nbd-require-netlink=true' \
 		&& printf '%s\n' "$$out" | grep -q -- '--self-fence=true' \
+		&& printf '%s\n' "$$out" | grep -q -- '--udev-rules-dir=/run/udev/rules.d' \
+		&& printf '%s\n' "$$out" | grep -q 'value: 800MiB' \
 		&& printf '%s\n' "$$out" | grep -q 'writeCoalesce: "sync"' \
 		&& printf '%s\n' "$$out" | grep -q 'preallocate: "true"' \
 		&& printf '%s\n' "$$out" | grep -q 'and (loop_csi_pool_usable == 1)' \
@@ -96,11 +100,13 @@ helm-lint: ## Lint and render charts/loop-csi across configuration matrix.
 		'maxVolumesPerNode: 1000000' \
 		'maxEphemeralVolumeSize: 1073741824' \
 		'maxConcurrentTrims: 1000000' \
-		'node: {hostNetwork: "false", updateStrategy: {type: OnDelete}}' \
+		'node: {hostNetwork: "false", udevRules: {enabled: "false"}, updateStrategy: {type: OnDelete}}' \
 		'storageClasses: [{name: sc-off, pool: gpfs, ioBackend: nbd, writeCoalesce: off}]' \
 		| helm template loop-csi charts/loop-csi -f -); \
 	test -n "$$out" \
 		&& printf '%s\n' "$$out" | grep -q 'writeCoalesce: "off"' \
+		&& printf '%s\n' "$$out" | grep -q -- '--udev-rules-dir=$$' \
+		&& ! printf '%s\n' "$$out" | grep -q 'name: udev-rules' \
 		&& printf '%s\n' "$$out" | grep -q -- '--image-templates=false' \
 		&& printf '%s\n' "$$out" | grep -q -- '--pool-reserve-percent=0' \
 		&& ! printf '%s\n' "$$out" | grep -q -- '--allow-unshared-pools' \

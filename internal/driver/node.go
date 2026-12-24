@@ -97,6 +97,7 @@ const (
 
 	defaultMaxConcurrentTrims = 2
 	recoverWorkers            = 16
+	recoveryThawSyncWait      = 100 * time.Millisecond
 )
 
 // Default lease timing. DefaultLeaseTTL (90s) intentionally exceeds NBD's
@@ -272,10 +273,15 @@ type NodeServer struct {
 	MaxEphemeralVolumeSize int64
 	PoolReservePercent     int
 	MaxConcurrentTrims     int
-	CgroupRoot             string
-	LeaseInterval          time.Duration
-	LeaseTTL               time.Duration
-	FreezePollInterval     time.Duration
+	// CgroupRoot is the cgroup v2 filesystem root used for per-pod QoS.
+	CgroupRoot string
+	// UdevRulesDir is the host runtime udev rules directory (e.g.
+	// /run/udev/rules.d) where loop-csi installs its nowatch/UDISKS_IGNORE
+	// rule on startup. Empty disables udev rule management.
+	UdevRulesDir       string
+	LeaseInterval      time.Duration
+	LeaseTTL           time.Duration
+	FreezePollInterval time.Duration
 	// LegacyFreezeWindow is how long after Start the node also polls the
 	// v0.x per-volume freeze.req files (DefaultLegacyFreezeWindow if zero,
 	// never if negative).
@@ -358,6 +364,12 @@ func (n *NodeServer) nbdRequestTimeout() time.Duration {
 		return n.NBDRequestTimeout
 	}
 	return time.Duration(nbddev.DefaultRequestTimeoutSeconds) * time.Second
+}
+
+// SelfFenceThreshold returns the monotonic lease-renewal outage duration after
+// which local RW volumes are actively self-fenced before LeaseTTL expires.
+func (n *NodeServer) SelfFenceThreshold() time.Duration {
+	return n.selfFenceThreshold()
 }
 
 func (n *NodeServer) selfFenceThreshold() time.Duration {
@@ -487,15 +499,34 @@ func (n *NodeServer) Start(ctx context.Context) error {
 		}
 	}
 	registerAnchorRoot(n.StateDir)
+	n.syncHostUdevRules()
 	files, err := filepath.Glob(filepath.Join(n.StateDir, stateSubdir, "*.json"))
 	if err != nil {
 		return err
 	}
-	n.recoverAll(ctx, files)
+	// Start the lease agent BEFORE recoverAll() so healthy volumes begin
+	// renewing node leases as soon as each recovers, instead of starving
+	// behind any slow or stalled volume recovery.
 	n.agentLastBeat.Store(n.monoNow())
 	n.agentDone = make(chan struct{})
 	go n.runAgent(n.stopCtx, n.agentConfig(), n.agentDone)
+	n.recoverAll(ctx, files)
 	return nil
+}
+
+func (n *NodeServer) syncHostUdevRules() {
+	if n.UdevRulesDir == "" || len(n.Pools) == 0 {
+		return
+	}
+	changed, path, err := syncUdevRules(n.UdevRulesDir, n.DriverName, n.Pools)
+	if err != nil {
+		n.Log.Info("Could not sync host udev rules; continuing without udev rule management",
+			"dir", n.UdevRulesDir, "err", err.Error())
+		return
+	}
+	if changed {
+		n.Log.Info("Synced host udev rules", "path", path)
+	}
 }
 
 // ActiveVolumeCount returns the number of volumes currently tracked in memory
@@ -678,11 +709,12 @@ func (n *NodeServer) recoverModeState(ctx context.Context, v *nodeVolume, live [
 		}
 		if v.Mode == ModeReadWrite {
 			// A previous loop-csi-node process may have been SIGKILLed mid-freeze;
-			// issue an idempotent FITHAW so the mount is never left frozen, and
-			// clear any freeze ack/request files so the controller cannot mistake
-			// an interrupted freeze for an intact copy.
-			_ = n.Host.Thaw(v.Mount)
+			// clear any freeze ack/request files synchronously so the controller
+			// cannot mistake an interrupted freeze for an intact copy, and bound
+			// waiting on the idempotent FITHAW so in-flight writes stalled on a
+			// crashed NBD socket cannot block recoverAll() until nbd_xmit_timeout.
 			n.clearStaleFreezeFiles(v)
+			n.thawOnRecover(v.Mount, log)
 		}
 	case ModeRaw:
 		if v.Mount == "" {
@@ -755,6 +787,23 @@ func (n *NodeServer) recoverDroppedFS(ctx context.Context, v *nodeVolume, live [
 	_ = os.Remove(v.Mount)
 	n.cleanupEphemeralDir(v, log)
 	return os.Remove(file)
+}
+
+func (n *NodeServer) thawOnRecover(mount string, log logr.Logger) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if tErr := n.Host.Thaw(mount); tErr != nil {
+			log.V(1).Info("Recovery thaw returned error", "mount", mount, "err", tErr.Error())
+		}
+	}()
+	timer := time.NewTimer(recoveryThawSyncWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Info("Recovery thaw is still blocked; continuing recovery in background", "mount", mount)
+	}
 }
 
 func (n *NodeServer) clearStaleFreezeFiles(v *nodeVolume) {

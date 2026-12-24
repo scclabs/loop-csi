@@ -52,10 +52,16 @@ const (
 	// all NBD volumes on one node to prevent OOMKills under multi-volume burst
 	// sequential writes (128 MiB default; configurable via Manager).
 	DefaultGlobalCoalesceBudgetBytes int64 = 128 << 20
-	// DefaultRequestTimeoutSeconds is the kernel NBD per-request timeout. Set
-	// above typical GPFS/NFS failover durations so transient storage hiccups do
-	// not prematurely fail bios and trigger ext4 errors=remount-ro.
-	DefaultRequestTimeoutSeconds = 120
+	// DefaultGlobalInFlightBudgetBytes bounds total bytes held by in-flight
+	// NBD request buffers across all sessions and connections on one node,
+	// applying socket backpressure before request queuing can OOMKill the
+	// process under burst I/O.
+	DefaultGlobalInFlightBudgetBytes int64 = 128 << 20
+	// DefaultRequestTimeoutSeconds is the kernel NBD per-request timeout. Kept
+	// well below the default self-fence threshold (~66s at leaseTTL=90s) so
+	// in-flight writes stalled on a crashed socket requeue onto reconnected
+	// sockets promptly while still tolerating transient storage failovers.
+	DefaultRequestTimeoutSeconds = 30
 	// MinAutoCoalesceBlockSize is the backing filesystem block size threshold
 	// above which contiguous write coalescing is enabled automatically (e.g.
 	// GPFS 4 MiB blocks).

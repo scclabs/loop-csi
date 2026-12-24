@@ -10,7 +10,7 @@
 * **多连接用户态 NBD 后端（`ioBackend: nbd` / `auto`，GPFS 强烈推荐）**：
   * 在节点进程内通过 **8 条 `AF_UNIX` socket × 16 workers** 安全执行用户态 `O_DIRECT`（`current->mm != NULL`），实测将 GPFS Raw Block 4K 随机读提升 **28.6×**（35,276 IOPS）、Filesystem 4K 随机读达原生 GPFS **1.24×**（49,835 IOPS）；
   * 内置 **GPFS 4 MiB 对齐写合并器**（支持 `writeCoalesce: auto | sync | off`；全局节点脏内存预算上限默认 `128Mi`，写失败锁存防陈旧读，瞬时错误自动重试，`ESTALE` 透明重开句柄），消除 4 MiB 未写入区段 RMW 惩罚；
-  * 配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件并行优雅刷盘 + 3–4 ms 零中断重连**（单次请求超时默认 `120s` 容忍存储抖动；可启用 `--nbd-require-netlink` 禁止静默降级）。
+  * 配合 `node.hostNetwork: true` 使用 Linux Generic Netlink，支持**无上限动态 `/dev/nbdN`**、**在线扩容不中断 socket** 与**节点插件并行优雅刷盘 + 3–4 ms 零中断重连**（单次请求超时默认 `30s` 兼顾存储抖动容忍与异常重启后快速重发；自动安装宿主机 udev `nowatch`/`UDISKS_IGNORE` 规则防 `udisksd`/MMP 事件风暴；可启用 `--nbd-require-netlink` 禁止静默降级）。
 
 ---
 

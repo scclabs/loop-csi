@@ -200,9 +200,11 @@ metrics:
 | `controller.strategy` / `controller.affinity` / `controller.topologySpreadConstraints` | `{}` / `[]` | 可选策略、亲和性与跨故障域拓扑分散约束（`affinity` 为空时默认按 `kubernetes.io/hostname` 软性 `podAntiAffinity`） |
 | `controller.pdb` | `{enabled: true, minAvailable: 1}` | 当 `enabled` 且 `controller.replicas > 1` 时渲染 `PodDisruptionBudget` |
 | `node.terminationGracePeriodSeconds` | `90` | 节点 Pod 优雅退出宽限期（秒），确保升级时并行 NBD 写合并器刷盘与在途 socket 排空完成而不被 `SIGKILL` |
-| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；高 IOPS / 多卷 NBD 并发场景建议提高 `node.resources.limits.cpu`（例如 `4`–`16` 核，避免 CFS 限流压制并发随机读）与 `node.resources.limits.memory`（`512Mi`–`1Gi`） |
-| `nbd.deadConnTimeout` / `nbd.requestTimeout` | `""`（自动：`min(60s, 2/3 × leaseTTL)`） / `120s` | 内核 NBD 断连重连宽限期（默认随 `leaseTTL=90s` 自动取 `60s`，旧版 `leaseTTL=45s` 自动降为 `30s` 防止脑裂与升级冲突；显式配置时必须严格小于 `leaseTTL`）与单次 NBD 请求超时（容忍底层存储瞬时抖动） |
-| `nbd.coalesceMemoryLimit` / `nbd.requireNetlink` | `128Mi` / `false` | 节点级 NBD 写合并器全局脏内存预算上限；`requireNetlink: true`（要求 `node.hostNetwork: true`）拒绝降级为传统 ioctl 模式 |
+| `node.hostNetwork` | `false` | 使用 `ioBackend: nbd` / `auto` 时建议设为 `true`，以访问宿主机 Generic Netlink `nbd` 家族；为 `false` 时自动回退 `/dev/nbd0..15` ioctl 模式。开启时会在宿主机监听探针与指标端口，如与集群内其他 `hostNetwork` CSI 驱动端口冲突可通过 `node.healthPort` / `node.metricsPort` 覆盖；高 IOPS / 多卷 NBD 并发场景建议提高 `node.resources.limits.cpu`（例如 `4`–`16` 核，避免 CFS 限流压制并发随机读）与 `node.resources.limits.memory`（默认 `1Gi`，多卷突发写建议 `2Gi`） |
+| `node.udevRules.enabled` | `true` | 启动时自动向宿主机 `/run/udev/rules.d/` 写入 `ENV{UDISKS_IGNORE}="1", OPTIONS:="nowatch"` 规则（匹配本驱动管理的 NBD/loop 卷），防止 `udisksd` + `dumpe2fs`（ext4 MMP）与 `systemd-udevd` watch 形成无限事件/刷盘风暴 |
+| `controller.extraEnv` / `node.extraEnv` | `[]` | 可选追加环境变量（如覆盖 `GOMEMLIMIT`/`GOGC`；未显式设置 `GOMEMLIMIT` 时进程自动按 cgroup 内存上限的 80% 配置） |
+| `nbd.deadConnTimeout` / `nbd.requestTimeout` | `""`（自动：`min(60s, 2/3 × leaseTTL)`） / `30s` | 内核 NBD 断连重连宽限期（默认随 `leaseTTL=90s` 自动取 `60s`，旧版 `leaseTTL=45s` 自动降为 `30s` 防止脑裂与升级冲突；显式配置时必须严格小于 `leaseTTL`）与单次 NBD 请求超时（应小于自隔离阈值，避免崩溃重启后旧 socket 在途写阻塞至自隔离） |
+| `nbd.coalesceMemoryLimit` / `nbd.requireNetlink` | `128Mi` / `false` | 节点级 NBD 写合并器脏条带与在途请求缓冲内存预算上限；`requireNetlink: true`（要求 `node.hostNetwork: true`）拒绝降级为传统 ioctl 模式 |
 | `selfFence` | `true` | 节点 `--self-fence`：当某存储池聚合租约持续续期失败逼近失效阈值时，自动阻塞该池活跃 NBD 写/Flush 或将 Loop 读写挂载降为只读，防止脑裂 |
 | `trashRetention` | `"0"` | 控制器 `--trash-retention`：`DeleteVolume` 软删除进入 `<pool>/.trash/` 的保留时长（如 `24h`）；`"0"` 表示立即物理删除 |
 | `node.healthPort` / `node.metricsPort` | `""`（继承顶层） | 节点 DaemonSet 独立的健康检查与指标端口覆盖，避免 `node.hostNetwork: true` 下与宿主机 9808/9809 端口冲突 |
