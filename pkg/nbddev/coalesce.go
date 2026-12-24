@@ -28,6 +28,7 @@ import (
 const (
 	pageAlign              = 4096
 	smallBufSize           = 64 << 10
+	quarterBufSize         = 256 << 10
 	medBufSize             = 1 << 20
 	largeBufSize           = 4 << 20
 	coalesceBypassMax      = 64 << 10
@@ -37,6 +38,73 @@ const (
 	coalesceSyncIdleExpire = 2 * time.Millisecond
 	coalesceMaxRetries     = 3
 )
+
+// ioMemLimiter bounds total bytes held by in-flight NBD request buffers across
+// all sessions and connections in a Manager, backpressuring socket reads before
+// burst I/O can OOMKill the node plugin.
+type ioMemLimiter struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	limit int64 // <= 0 means unlimited
+	used  int64
+}
+
+func newIOMemLimiter(limitBytes int64) *ioMemLimiter {
+	l := &ioMemLimiter{limit: limitBytes}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *ioMemLimiter) setLimit(limitBytes int64) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.limit = limitBytes
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+func (l *ioMemLimiter) wakeAll() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+func (l *ioMemLimiter) acquire(n int64, closed *atomic.Bool) (int64, bool) {
+	if l == nil || n <= 0 {
+		return 0, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for {
+		if closed != nil && closed.Load() {
+			return 0, false
+		}
+		if l.limit <= 0 {
+			return 0, true
+		}
+		want := min(n, l.limit)
+		if l.used+want <= l.limit {
+			l.used += want
+			return want, true
+		}
+		l.cond.Wait()
+	}
+}
+
+func (l *ioMemLimiter) release(n int64) {
+	if l == nil || n <= 0 {
+		return
+	}
+	l.mu.Lock()
+	l.used = max(l.used-n, 0)
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
 
 // coalesceBudget caps total dirty stripe bytes held in memory across all
 // writeCoalescer instances in a single node plugin process.
@@ -114,16 +182,35 @@ func allocAligned(size int) []byte {
 
 // alignedBufPool reuses 4096-byte aligned buffers across NBD requests.
 type alignedBufPool struct {
-	small sync.Pool // 64 KiB
-	med   sync.Pool // 1 MiB
-	large sync.Pool // 4 MiB
+	small   sync.Pool // 64 KiB
+	quarter sync.Pool // 256 KiB
+	med     sync.Pool // 1 MiB
+	large   sync.Pool // 4 MiB
 }
 
 func newAlignedBufPool() *alignedBufPool {
 	return &alignedBufPool{
-		small: sync.Pool{New: func() any { b := allocAligned(smallBufSize); return &b }},
-		med:   sync.Pool{New: func() any { b := allocAligned(medBufSize); return &b }},
-		large: sync.Pool{New: func() any { b := allocAligned(largeBufSize); return &b }},
+		small:   sync.Pool{New: func() any { b := allocAligned(smallBufSize); return &b }},
+		quarter: sync.Pool{New: func() any { b := allocAligned(quarterBufSize); return &b }},
+		med:     sync.Pool{New: func() any { b := allocAligned(medBufSize); return &b }},
+		large:   sync.Pool{New: func() any { b := allocAligned(largeBufSize); return &b }},
+	}
+}
+
+func (p *alignedBufPool) allocSize(n int) int {
+	switch {
+	case n <= 0:
+		return 0
+	case n <= smallBufSize:
+		return smallBufSize
+	case n <= quarterBufSize:
+		return quarterBufSize
+	case n <= medBufSize:
+		return medBufSize
+	case n <= largeBufSize:
+		return largeBufSize
+	default:
+		return n
 	}
 }
 
@@ -131,6 +218,9 @@ func (p *alignedBufPool) get(n int) (*[]byte, []byte) {
 	switch {
 	case n <= smallBufSize:
 		bp := p.small.Get().(*[]byte)
+		return bp, (*bp)[:n]
+	case n <= quarterBufSize:
+		bp := p.quarter.Get().(*[]byte)
 		return bp, (*bp)[:n]
 	case n <= medBufSize:
 		bp := p.med.Get().(*[]byte)
@@ -150,6 +240,8 @@ func (p *alignedBufPool) put(bp *[]byte) {
 	switch cap(*bp) {
 	case smallBufSize:
 		p.small.Put(bp)
+	case quarterBufSize:
+		p.quarter.Put(bp)
 	case medBufSize:
 		p.med.Put(bp)
 	case largeBufSize:

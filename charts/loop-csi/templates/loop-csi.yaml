@@ -22,7 +22,7 @@
 {{- if and (hasKey $nbd "deadConnTimeout") (ne (kindOf $nbd.deadConnTimeout) "invalid") (ne (toString $nbd.deadConnTimeout) "") }}
 {{- $nbdDeadConnTimeout = include "loop-csi.numOrStr" $nbd.deadConnTimeout }}
 {{- end }}
-{{- $nbdRequestTimeout := "120s" }}
+{{- $nbdRequestTimeout := "30s" }}
 {{- if and (hasKey $nbd "requestTimeout") (ne (kindOf $nbd.requestTimeout) "invalid") (ne (toString $nbd.requestTimeout) "") }}
 {{- $nbdRequestTimeout = include "loop-csi.numOrStr" $nbd.requestTimeout }}
 {{- end }}
@@ -45,6 +45,10 @@
 {{- $nodeHostNetwork := false }}
 {{- if and .Values.node (hasKey .Values.node "hostNetwork") (ne (kindOf .Values.node.hostNetwork) "invalid") (ne (toString .Values.node.hostNetwork) "") }}
 {{- $nodeHostNetwork = eq (include "loop-csi.boolParam" .Values.node.hostNetwork) "true" }}
+{{- end }}
+{{- $nodeUdevRulesEnabled := true }}
+{{- if and .Values.node .Values.node.udevRules (hasKey .Values.node.udevRules "enabled") (ne (kindOf .Values.node.udevRules.enabled) "invalid") (ne (toString .Values.node.udevRules.enabled) "") }}
+{{- $nodeUdevRulesEnabled = eq (include "loop-csi.boolParam" .Values.node.udevRules.enabled) "true" }}
 {{- end }}
 {{- if and $nbdRequireNetlink (not $nodeHostNetwork) }}
 {{- fail "nbd.requireNetlink=true requires node.hostNetwork=true so the node plugin can reach the host Linux Generic Netlink nbd family" }}
@@ -441,6 +445,10 @@ spec:
             {{- if $allowUnsharedPools }}
             - --allow-unshared-pools
             {{- end }}
+          {{- with .Values.controller.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: healthz
               containerPort: {{ $healthPort }}
@@ -728,6 +736,11 @@ spec:
             - --legacy-freeze-window={{ .Values.legacyFreezeWindow | default "10m" }}
             - --max-concurrent-trims={{ $maxConcurrentTrims }}
             - --cgroup-root=/sys/fs/cgroup
+            {{- if $nodeUdevRulesEnabled }}
+            - --udev-rules-dir=/run/udev/rules.d
+            {{- else }}
+            - --udev-rules-dir=
+            {{- end }}
             - --nbd-dead-conn-timeout={{ $nbdDeadConnTimeout }}
             - --nbd-request-timeout={{ $nbdRequestTimeout }}
             - --nbd-coalesce-memory-limit={{ $nbdCoalesceMemoryLimit }}
@@ -753,6 +766,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- with .Values.node.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: healthz
               containerPort: {{ $nodeHealthPort }}
@@ -798,6 +814,10 @@ spec:
               mountPath: /dev
             - name: cgroup
               mountPath: /sys/fs/cgroup
+            {{- if $nodeUdevRulesEnabled }}
+            - name: udev-rules
+              mountPath: /run/udev/rules.d
+            {{- end }}
             - name: run-cryptsetup
               mountPath: /run/cryptsetup
             - name: tmp
@@ -877,6 +897,12 @@ spec:
           hostPath:
             path: /sys/fs/cgroup
             type: DirectoryOrCreate
+        {{- if $nodeUdevRulesEnabled }}
+        - name: udev-rules
+          hostPath:
+            path: /run/udev/rules.d
+            type: DirectoryOrCreate
+        {{- end }}
         - name: run-cryptsetup
           emptyDir:
             medium: Memory

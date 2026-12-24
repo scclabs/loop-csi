@@ -35,7 +35,7 @@ func validTestRunConfig() (*runConfig, *driver.NodeServer) {
 		overprovisionRatio:     1.0,
 		maxConcurrentTrims:     2,
 		nbdDeadConnTimeout:     60 * time.Second,
-		nbdRequestTimeout:      120 * time.Second,
+		nbdRequestTimeout:      30 * time.Second,
 		nbdCoalesceMemoryLimit: "128Mi",
 		selfFence:              true,
 	}
@@ -92,6 +92,9 @@ func TestValidateRunConfig(t *testing.T) {
 		{"negative trash retention", func(c *runConfig, _ *driver.NodeServer) { c.trashRetention = -time.Second }},
 		{"negative nbd dead conn timeout", func(c *runConfig, _ *driver.NodeServer) { c.nbdDeadConnTimeout = -time.Second }},
 		{"negative nbd request timeout", func(c *runConfig, _ *driver.NodeServer) { c.nbdRequestTimeout = -time.Second }},
+		{"sub-second nbd request timeout", func(c *runConfig, _ *driver.NodeServer) {
+			c.nbdRequestTimeout = 500 * time.Millisecond
+		}},
 		{"lease ttl <= nbd dead conn timeout", func(c *runConfig, n *driver.NodeServer) {
 			c.nbdDeadConnTimeout = 60 * time.Second
 			n.LeaseTTL = 60 * time.Second
@@ -155,6 +158,12 @@ func TestValidateRunConfig(t *testing.T) {
 	n.LeaseTTL = 45 * time.Second
 	if _, err := validateRunConfig(c, n); err != nil {
 		t.Fatalf("node mode with auto dead-conn timeout and leaseTTL=45s unexpectedly failed: %v", err)
+	}
+	if got := effectiveNBDRequestTimeout(0); got != 30*time.Second {
+		t.Fatalf("effectiveNBDRequestTimeout(0) = %s, want 30s", got)
+	}
+	if got := effectiveNBDRequestTimeout(45 * time.Second); got != 45*time.Second {
+		t.Fatalf("effectiveNBDRequestTimeout(45s) = %s, want 45s", got)
 	}
 }
 

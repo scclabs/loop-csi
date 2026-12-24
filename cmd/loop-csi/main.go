@@ -116,6 +116,7 @@ type runConfig struct {
 	imageTemplates         bool
 	maxConcurrentTrims     int
 	cgroupRoot             string
+	udevRulesDir           string
 	poolWaitTimeout        time.Duration
 	nbdDeadConnTimeout     time.Duration
 	nbdRequestTimeout      time.Duration
@@ -228,6 +229,9 @@ func bindMainFlags(cfg *runConfig, node *driver.NodeServer) {
 		"Maximum concurrent periodic FITRIM operations on a node.")
 	flag.StringVar(&cfg.cgroupRoot, "cgroup-root", driver.DefaultCgroupRoot,
 		"Cgroup v2 filesystem root used for per-pod block I/O QoS limits.")
+	flag.StringVar(&cfg.udevRulesDir, "udev-rules-dir", driver.DefaultUdevRulesDir,
+		"Host runtime udev rules directory where node mode installs nowatch/UDISKS_IGNORE rules "+
+			"for loop-csi NBD/loop devices (empty disables).")
 	flag.DurationVar(&cfg.poolWaitTimeout, "pool-wait-timeout", 0,
 		"How long node mode waits on cold start (no recovered active volumes) for pools to become usable "+
 			"before serving CSI (useful with PVC pool-mounter anchors; 0 disables waiting).")
@@ -509,7 +513,17 @@ func validateFreezeAndLimitsConfig(cfg *runConfig, node *driver.NodeServer) erro
 	if cfg.nbdRequestTimeout < 0 {
 		return fmt.Errorf("--nbd-request-timeout must not be negative")
 	}
+	if cfg.nbdRequestTimeout > 0 && cfg.nbdRequestTimeout < time.Second {
+		return fmt.Errorf("--nbd-request-timeout (%s) must be 0 or at least 1s", cfg.nbdRequestTimeout)
+	}
 	return nil
+}
+
+func effectiveNBDRequestTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return time.Duration(nbddev.DefaultRequestTimeoutSeconds) * time.Second
 }
 
 func selectWaitPools(pools driver.Pools, names []string) (driver.Pools, error) {
@@ -544,6 +558,7 @@ func run(ctx context.Context, cfg *runConfig, node *driver.NodeServer) error {
 	if err != nil {
 		return err
 	}
+	configureAutoMemLimit(cfg.cgroupRoot, log)
 	pools, err := driver.NewPools(cfg.pools)
 	if err != nil {
 		return err
@@ -637,10 +652,18 @@ func runNodeMode(
 	node.PoolReservePercent = cfg.poolReservePercent
 	node.MaxConcurrentTrims = cfg.maxConcurrentTrims
 	node.CgroupRoot = cfg.cgroupRoot
+	node.UdevRulesDir = cfg.udevRulesDir
 	node.NBDDeadConnTimeout = cfg.nbdDeadConnTimeout
 	node.NBDRequestTimeout = cfg.nbdRequestTimeout
 	node.NBDRequireNetlink = cfg.nbdRequireNetlink
 	node.SelfFence = cfg.selfFence
+	effReqTimeout := effectiveNBDRequestTimeout(cfg.nbdRequestTimeout)
+	if cfg.selfFence && effReqTimeout >= node.SelfFenceThreshold() {
+		log.Info("Warning: --nbd-request-timeout meets or exceeds self-fence threshold; "+
+			"in-flight NBD writes stalled on a crashed socket may not requeue before self-fencing",
+			"nbdRequestTimeout", effReqTimeout.String(),
+			"selfFenceThreshold", node.SelfFenceThreshold().String())
+	}
 	if cfg.nbdCoalesceMemoryLimit != "" {
 		memLim, err := driver.ParseByteRate(cfg.nbdCoalesceMemoryLimit)
 		if err != nil {

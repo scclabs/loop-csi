@@ -159,10 +159,13 @@ nbd:
   # leaseTTL=90s; 30s when upgrading with legacy leaseTTL=45s). Any explicit
   # value must be strictly less than leaseTTL.
   deadConnTimeout: ""
-  # Per-request kernel NBD timeout before aborting I/O (accommodates GPFS/NFS
-  # failover stalls without forcing filesystem remount-ro).
-  requestTimeout: 120s
-  # Global dirty write-coalescer memory cap across all NBD volumes on a node.
+  # Per-request kernel NBD timeout before requeuing/aborting I/O. Keep below the
+  # self-fence threshold (~66s at default leaseTTL=90s) so in-flight writes on a
+  # crashed socket requeue onto reconnected sockets promptly while tolerating
+  # transient GPFS/NFS failover blips.
+  requestTimeout: 30s
+  # Global dirty write-coalescer and in-flight NBD request buffer memory cap
+  # across all NBD volumes on a node.
   coalesceMemoryLimit: 128Mi
   # Refuse falling back to legacy /dev/nbd0..15 ioctl mode when Generic Netlink
   # is unavailable. Requires node.hostNetwork: true.
@@ -279,6 +282,9 @@ controller:
   # Defaults to soft podAntiAffinity (topologyKey: kubernetes.io/hostname) when empty.
   affinity: {}
   topologySpreadConstraints: []
+  # Optional extra environment variables for the controller driver container
+  # (e.g. GOMEMLIMIT / GOGC overrides).
+  extraEnv: []
   resources:
     requests:
       cpu: 10m
@@ -300,11 +306,20 @@ node:
   # override node.healthPort / node.metricsPort if another hostNetwork CSI
   # driver already uses 9808/9809, and raise node.resources.limits.cpu (e.g.
   # 4-16 cores to avoid CFS throttling on high-IOPS random reads) and
-  # node.resources.limits.memory (e.g. 512Mi-1Gi) when serving NBD workloads.
+  # node.resources.limits.memory (e.g. 1Gi-2Gi) when serving NBD workloads.
   hostNetwork: false
   # Optional node-only overrides (default to top-level healthPort / metrics.port).
   healthPort: ""
   metricsPort: ""
+  # Install a runtime host udev rule in /run/udev/rules.d disabling udev
+  # IN_CLOSE_WRITE watches and udisks2 probing on loop-csi NBD/loop devices to
+  # prevent ext4 MMP dumpe2fs feedback storms.
+  udevRules:
+    enabled: true
+  # Optional extra environment variables for the node driver container
+  # (e.g. GOMEMLIMIT / GOGC overrides; GOMEMLIMIT is auto-configured to 80% of
+  # the cgroup memory limit when unset).
+  extraEnv: []
   # How long the node plugin waits at startup for pools to become usable before
   # serving CSI and reporting topology. Empty defaults to "30s" when any pool
   # uses pvc and disables waiting when all pools are host-mounted.
@@ -321,7 +336,7 @@ node:
       memory: 128Mi
     limits:
       cpu: "2"
-      memory: 512Mi
+      memory: 1Gi
 
 # Anchor DaemonSet settings for PVC-backed pools (pools[].pvc). Only rendered
 # when at least one pool specifies `pvc`.

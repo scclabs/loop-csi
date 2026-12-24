@@ -162,29 +162,35 @@ func OpenBacking(path string, readOnly, dio bool) (*os.File, error) {
 
 // Manager tracks all active in-process NBD device servers in a node plugin.
 type Manager struct {
-	mu       sync.Mutex
-	closed   bool
-	sessions map[string]*session      // devPath (/dev/nbdN) -> session
-	pending  map[string]chan struct{} // in-flight attach/reconnect/detach per devPath
-	pool     *alignedBufPool
-	budget   *coalesceBudget
+	mu        sync.Mutex
+	closed    bool
+	sessions  map[string]*session      // devPath (/dev/nbdN) -> session
+	pending   map[string]chan struct{} // in-flight attach/reconnect/detach per devPath
+	pool      *alignedBufPool
+	budget    *coalesceBudget
+	ioLimiter *ioMemLimiter
 }
 
 // NewManager returns a new NBD device manager.
 func NewManager() *Manager {
 	return &Manager{
-		sessions: make(map[string]*session),
-		pending:  make(map[string]chan struct{}),
-		pool:     newAlignedBufPool(),
-		budget:   newCoalesceBudget(DefaultGlobalCoalesceBudgetBytes),
+		sessions:  make(map[string]*session),
+		pending:   make(map[string]chan struct{}),
+		pool:      newAlignedBufPool(),
+		budget:    newCoalesceBudget(DefaultGlobalCoalesceBudgetBytes),
+		ioLimiter: newIOMemLimiter(DefaultGlobalInFlightBudgetBytes),
 	}
 }
 
 // SetCoalesceMemoryLimit configures the process-wide dirty stripe memory cap
-// shared across all NBD write coalescers (<= 0 means unlimited).
+// and matching in-flight request buffer cap shared across all NBD sessions
+// (<= 0 means unlimited).
 func (m *Manager) SetCoalesceMemoryLimit(limitBytes int64) {
 	if m.budget != nil {
 		m.budget.setLimit(limitBytes)
+	}
+	if m.ioLimiter != nil {
+		m.ioLimiter.setLimit(limitBytes)
 	}
 }
 
@@ -412,6 +418,7 @@ type session struct {
 	devFD     int // ioctl mode only (-1 in netlink mode)
 	coalescer *writeCoalescer
 	pool      *alignedBufPool
+	ioLimiter *ioMemLimiter
 
 	opMu     sync.RWMutex // serializes Resize against detach/close
 	mu       sync.Mutex
@@ -419,6 +426,7 @@ type session struct {
 	wg       sync.WaitGroup
 	doItDone chan error
 	closed   bool
+	closing  atomic.Bool
 }
 
 func (s *session) acquireFD() *fdRef {
@@ -619,6 +627,7 @@ func (m *Manager) attach(file *os.File, reqIndex int, reconnect bool, opts Optio
 		curFD:         newFDRef(dupFD),
 		devFD:         -1,
 		pool:          m.pool,
+		ioLimiter:     m.ioLimiter,
 	}
 	if stripe > 0 {
 		s.coalescer = newWriteCoalescerWithConfig(
@@ -1178,6 +1187,8 @@ func (s *session) startServers(userFDs []int) {
 }
 
 func (s *session) stopReadUserSockets() {
+	s.closing.Store(true)
+	s.ioLimiter.wakeAll()
 	s.mu.Lock()
 	for fd := range s.userFDs {
 		_ = unix.Shutdown(fd, unix.SHUT_RD)
@@ -1186,6 +1197,8 @@ func (s *session) stopReadUserSockets() {
 }
 
 func (s *session) stopUserSockets() {
+	s.closing.Store(true)
+	s.ioLimiter.wakeAll()
 	s.mu.Lock()
 	for fd := range s.userFDs {
 		_ = unix.Shutdown(fd, unix.SHUT_RDWR)
@@ -1273,13 +1286,14 @@ func (s *session) detach(disconnect bool) error {
 }
 
 type nbdReq struct {
-	flags  uint16
-	cmd    uint16
-	handle uint64
-	from   uint64
-	length uint32
-	bp     *[]byte
-	data   []byte
+	flags   uint16
+	cmd     uint16
+	handle  uint64
+	from    uint64
+	length  uint32
+	bp      *[]byte
+	data    []byte
+	memAcct int64
 }
 
 func validNBDRange(from uint64, length uint32) bool {
@@ -1304,7 +1318,10 @@ func (s *session) execReq(rawIO sessionBlockIO, r nbdReq) (rbp *[]byte, rdata []
 		}
 		return rbp, rdata, opErr
 	case nbdCmdWrite:
-		defer s.pool.put(r.bp)
+		defer func() {
+			s.pool.put(r.bp)
+			s.ioLimiter.release(r.memAcct)
+		}()
 		if s.readOnly || s.fenced.Load() {
 			return nil, nil, unix.EROFS
 		}
@@ -1365,7 +1382,7 @@ func (s *session) serveConn(sfd int) {
 
 	rawIO := sessionBlockIO{s: s}
 	var writeMu sync.Mutex
-	reqCh := make(chan nbdReq, 256)
+	reqCh := make(chan nbdReq, max(s.workers*2, 32))
 	var workersWG sync.WaitGroup
 	for range s.workers {
 		workersWG.Go(func() {
@@ -1387,6 +1404,9 @@ func (s *session) serveConn(sfd int) {
 				if rbp != nil {
 					s.pool.put(rbp)
 				}
+				if r.cmd == nbdCmdRead && r.memAcct > 0 {
+					s.ioLimiter.release(r.memAcct)
+				}
 				if werr != nil {
 					s.shutdownUserFD(sfd)
 					continue
@@ -1396,6 +1416,7 @@ func (s *session) serveConn(sfd int) {
 	}
 
 	var hdr [28]byte
+readLoop:
 	for {
 		if err := readFull(sfd, hdr[:]); err != nil {
 			break
@@ -1412,14 +1433,29 @@ func (s *session) serveConn(sfd int) {
 			break
 		}
 		req := nbdReq{flags: flags, cmd: cmd, handle: handle, from: from, length: length}
-		if cmd == nbdCmdWrite {
+		switch cmd {
+		case nbdCmdWrite:
 			if length > maxNBDRequestBytes {
-				break
+				break readLoop
 			}
+			acct, ok := s.ioLimiter.acquire(int64(s.pool.allocSize(int(length))), &s.closing)
+			if !ok {
+				break readLoop
+			}
+			req.memAcct = acct
 			req.bp, req.data = s.pool.get(int(length))
 			if err := readFull(sfd, req.data); err != nil {
 				s.pool.put(req.bp)
-				break
+				s.ioLimiter.release(req.memAcct)
+				break readLoop
+			}
+		case nbdCmdRead:
+			if length > 0 && length <= maxNBDRequestBytes {
+				acct, ok := s.ioLimiter.acquire(int64(s.pool.allocSize(int(length))), &s.closing)
+				if !ok {
+					break readLoop
+				}
+				req.memAcct = acct
 			}
 		}
 		reqCh <- req

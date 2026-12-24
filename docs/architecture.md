@@ -110,11 +110,12 @@ flowchart LR
   * `auto`（默认）：将连续小于 4 MiB 的顺序写聚合成 4 MiB 整块对齐 `pwrite` 后下发，消除未写入区段的 4 MiB RMW 惩罚；单卷脏条带槽位上限 `8 × 4 MiB = 32 MiB`，空闲 `30 ms` 自动刷盘；
   * `sync`（零未落盘 ACK 组提交模式）：同条带并发写仍合并为 4 MiB 整块写入，但每个写请求均等待对应 `pwrite` 真正落盘完成后才向内核返回 ACK，兼顾大块写入聚合与严格 RPO=0；
   * `off`：关闭合并器，严格直通 `O_DIRECT` `pwrite`；
-  * **全局内存预算与故障安全**：节点级共享脏内存上限（`--nbd-coalesce-memory-limit`，默认 `128Mi`）避免多卷并发写引发 OOM；底层瞬时错误（`EINTR`/`EAGAIN`/`ESTALE`）自动重试最多 3 次而不丢弃脏缓冲；写失败条带会被锁存（`failedBlks`），在显式 `FLUSH` 报告错误前阻止读请求读到过期旧数据；
+  * **全局内存预算与故障安全**：节点级共享内存上限（`--nbd-coalesce-memory-limit`，默认 `128Mi`）同时约束写合并器脏条带与在途 NBD 请求缓冲（超限时在 socket 读侧反压），配合启动时按 cgroup 限额 80% 自动配置 `GOMEMLIMIT` 避免突发写引发 OOM；底层瞬时错误（`EINTR`/`EAGAIN`/`ESTALE`）自动重试最多 3 次而不丢弃脏缓冲；写失败条带会被锁存（`failedBlks`），在显式 `FLUSH` 报告错误前阻止读请求读到过期旧数据；
   * **句柄失效透明自愈（`ESTALE` Reopen）**：当底层 NFS/GPFS 发生句柄失效返回 `ESTALE` 时，NBD 会话在引用计数保护下通过回调复检自隔离、路径安全与租约状态后自动重开 `disk.img` 并重取 `F_OFD_SETLK` 锁，单次透明重试 I/O，不中断上层业务。
 * **Generic Netlink 无上限设备、在线扩容与零中断重启重连**：
   * 开启 `node.hostNetwork: true` 时，`pkg/nbddev` 直接访问宿主机 Linux Generic Netlink `nbd` 家族，支持**突破 `nbds_max=16` 动态分配任意 `/dev/nbdN`**；可通过 `--nbd-require-netlink=true` 禁止静默降级至 `/dev/nbd0..15` ioctl 模式。
-  * **请求超时宽限**：单次 NBD 请求超时默认提升至 `120s`（`--nbd-request-timeout`），可平滑吸收 GPFS/NFS 瞬时 failover 抖动而不触发内核中止 I/O 与文件系统只读重挂。
+  * **请求超时宽限**：单次 NBD 请求超时默认为 `30s`（`--nbd-request-timeout`，低于默认 `66s` 自隔离阈值），既可平滑吸收 GPFS/NFS 瞬时 failover 抖动，又确保异常重启后滞留在旧死 socket 上的在途写 I/O 能及时重发到新重连 socket 而不触发误自隔离。
+  * **宿主机 udev 规则防风暴**：节点启动时默认向 `/run/udev/rules.d/99-loop-csi.rules` 写入针对所管理存储池的 `ENV{UDISKS_IGNORE}="1", OPTIONS:="nowatch"` 规则，防止 Ubuntu/systemd 宿主机上 `udisksd`（`dumpe2fs -h` 读 ext4 MMP 块时 `O_RDWR|O_DIRECT` 打开/关闭）与 `systemd-udevd` `IN_CLOSE_WRITE` watch 形成死循环。
   * **在线扩容**：`Manager.Resize` 仅通过 `NBD_CMD_RECONFIGURE` 原地更新 `NBD_ATTR_SIZE_BYTES`（不替换活跃 socket），配合 `resize2fs` / `xfs_growfs` 实现零断流在线扩容。
   * **并行零中断插件重启恢复**：节点插件收到 `SIGTERM` 时立即标记停止态（跳过长耗时周期 `FITRIM` 等待），对全部 NBD 会话**并行**执行优雅半关闭（先 `SHUT_RD` 等待最多 5s 让在途回复写完，再全量刷盘与 `fdatasync`，不发送 `NBD_CMD_DISCONNECT`），配合默认 `terminationGracePeriodSeconds: 90` 彻底避免 kubelet `SIGKILL`；内核在 `NBD_ATTR_DEAD_CONN_TIMEOUT=60s`（严格小于 `leaseTTL=90s`）宽限期内保持挂载并暂停 I/O；新节点 Pod 启动后并发恢复（优先重连 NBD 卷，单次重连失败自动后台指数退避重试直至超时）并在 `readinessProbe` / `startupProbe` 通过后放行滚动升级下一节点：
 
